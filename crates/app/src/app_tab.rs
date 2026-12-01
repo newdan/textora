@@ -507,6 +507,8 @@ impl App {
             } else {
                 w.set_title("textora");
             }
+            // AppKit resets the standard button positions when the title changes.
+            self.sync_window_chrome();
         }
     }
 

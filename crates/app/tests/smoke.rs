@@ -65,11 +65,20 @@ fn launch_preparation_starts_before_event_loop_construction() {
     assert!(app_position < event_loop_position);
 }
 
-// ── Test: App window title is correct ───────────────────────────────────────
-
 #[test]
-fn test_window_title() {
-    let _app = textora_app::App::new(None);
+fn window_title_updates_realign_native_chrome_after_setting_the_title() {
+    let title_update = include_str!("../src/app_tab.rs")
+        .split_once("fn update_window_title(")
+        .expect("the app should handle native title updates")
+        .1
+        .split_once("\n    }")
+        .expect("the title update method should have a closing brace")
+        .0;
+    let title_write = title_update.rfind(".set_title(").expect("the window title must be written");
+    let chrome_sync = title_update.find("self.sync_window_chrome()").expect(
+        "updating the native title must reapply chrome alignment because AppKit resets the buttons",
+    );
+    assert!(title_write < chrome_sync, "align chrome after every title write");
 }
 
 // ── Test: 100 resize events without panic ───────────────────────────────────
