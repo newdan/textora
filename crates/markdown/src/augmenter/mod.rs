@@ -591,6 +591,13 @@ pub(crate) fn augment_selected_text(
         return Some(table_cell_text_augmentation(source, selection.start, text, cell_range));
     }
     if text.contains(['\r', '\n']) && !text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+        if let Some(mut augmentation) =
+            editable_paragraph_edit::fill_empty_paragraphs(source, selection.clone(), text)
+        {
+            // Selection augmentations use source coordinates after the selection is erased.
+            augmentation.replace_range.as_mut()?.end -= selection.len();
+            return Some(augmentation);
+        }
         let cursor = selection.start;
         return with_erased_selection(source, selection, erased_source, |candidate| {
             container_multiline_insert_text(candidate, cursor, text)

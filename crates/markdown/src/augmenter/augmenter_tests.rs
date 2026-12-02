@@ -1327,12 +1327,89 @@ fn insert_text_in_first_trailing_empty_line_preserves_every_slot_and_is_reversib
 }
 
 #[test]
-fn insert_text_with_source_newline_keeps_default_semantics_on_empty_lines() {
-    for text in ["\n", "\r\n", "新\n行"] {
+fn inserting_only_newlines_keeps_default_semantics_on_empty_lines() {
+    for text in ["\n", "\r\n", "\n\n"] {
         assert!(
             augment_edit("\n\nhead", 0, AugmentKind::InsertText(String::from(text))).is_none(),
             "newline insertion must not use empty-paragraph normalization: {text:?}"
         );
+    }
+}
+
+#[test]
+fn filling_an_empty_paragraph_with_multiline_text_preserves_adjacent_blocks() {
+    use crate::builder::BlockKind;
+
+    for newline in ["\n", "\r\n"] {
+        for (pasted, following) in [
+            ("联盟  三方\n\n2500w业绩", "---"),
+            ("新段落\n\n第二段", "原段落"),
+            ("新段落\n\n第二段", "原标题\n---"),
+            ("新段落\n\n第二段", "    code"),
+            ("新段落\n\n第二段", "2. 原项目\n3. 另一个项目"),
+            ("新段落\n\n第二段", "-"),
+            ("新段落\n\n| A | B |", "| --- | --- |\n| 原内容 | 原内容 |"),
+        ] {
+            let pasted = pasted.replace('\n', newline);
+            let following = following.replace('\n', newline);
+            let source = format!("{newline}{following}");
+            let augmentation = augment_edit(&source, 0, AugmentKind::InsertText(pasted.clone()))
+                .expect("multiline text must materialize the empty paragraph");
+            let edited = apply_augmentation_at(&source, 0, &augmentation);
+            assert_eq!(edited, format!("{pasted}{newline}{newline}{following}"));
+            assert_eq!(augmentation.cursor_byte_after, pasted.len());
+
+            let before = MarkdownSource::borrowed(&source);
+            let after = MarkdownSource::borrowed(&edited);
+            let original_blocks = &before.structure().blocks;
+            let [first, second, preserved @ ..] = after.structure().blocks.as_slice() else {
+                panic!("insertion must leave two paragraphs and the original blocks: {edited:?}");
+            };
+            assert_eq!(first.kind, BlockKind::Paragraph);
+            assert_eq!(second.kind, BlockKind::Paragraph);
+            assert_eq!(preserved.len(), original_blocks.len(), "{edited:?}");
+            for (preserved, original) in preserved.iter().zip(original_blocks) {
+                match (&preserved.kind, &original.kind) {
+                    (
+                        BlockKind::ListItem { bullet, tight, .. },
+                        BlockKind::ListItem {
+                            bullet: original_bullet, tight: original_tight, ..
+                        },
+                    ) => {
+                        assert_eq!((bullet, tight), (original_bullet, original_tight), "{edited:?}")
+                    }
+                    _ => assert_eq!(preserved.kind, original.kind, "{edited:?}"),
+                }
+                assert_eq!(
+                    &edited[preserved.block_range.clone()],
+                    &source[original.block_range.clone()]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn filling_an_empty_paragraph_counts_existing_and_pasted_line_breaks() {
+    for (source, cursor, pasted, expected, expected_cursor) in [
+        ("\n---", 0, "A\nB\n", "A\nB\n\n---", "A\nB\n".len()),
+        ("\n---", 0, "A\nB\n \t", "A\nB\n \t\n---", "A\nB\n \t".len()),
+        ("\r\n---", 0, "A\nB\n", "A\nB\n\r\n---", "A\nB\n".len()),
+        ("\n\n---", 0, "A\nB", "A\nB\n\n\n---", "A\nB".len()),
+        ("\n\n---", 0, "A\nB\n", "A\nB\n\n\n---", "A\nB\n".len()),
+        (
+            "before\n\n---",
+            "before\n".len(),
+            "\nA\nB",
+            "before\n\nA\nB\n\n---",
+            "before\n\nA\nB".len(),
+        ),
+        ("before\n\n", "before\n\n".len(), "A\nB", "before\n\nA\nB", "before\n\nA\nB".len()),
+    ] {
+        let augmentation = augment_edit(source, cursor, AugmentKind::InsertText(pasted.into()))
+            .expect("multiline text must materialize the empty paragraph");
+        assert_eq!(apply_augmentation_at(source, cursor, &augmentation), expected, "{source:?}");
+        assert_eq!(augmentation.cursor_byte_after, expected_cursor, "{source:?}");
     }
 }
 

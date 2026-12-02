@@ -8,6 +8,7 @@ use crate::builder::{
     BlockKind, BlockNode, EditableParagraphMap, EditableParagraphRun, InlineStyle,
 };
 use crate::source_snapshot::MarkdownSource;
+use std::ops::Range;
 use textora_core::unicode::grapheme_start_indices;
 
 pub(super) fn insert_text(
@@ -15,9 +16,23 @@ pub(super) fn insert_text(
     current_byte: usize,
     text: &str,
 ) -> Option<EditAugmentation> {
+    fill_empty_paragraphs(source, current_byte..current_byte, text)
+}
+
+pub(super) fn fill_empty_paragraphs(
+    source: &MarkdownSource<'_>,
+    target: Range<usize>,
+    text: &str,
+) -> Option<EditAugmentation> {
     if text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
         return None;
     }
+    if !target.is_empty()
+        && !source.get(target.clone())?.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+    {
+        return None;
+    }
+    let current_byte = target.start;
     let (line_start, _, line_end) = super::locate_snapshot_line_bounds(source, current_byte)?;
     if !source[line_start..line_end]
         .chars()
@@ -28,9 +43,6 @@ pub(super) fn insert_text(
     let document = source.structure();
     let paragraphs = EditableParagraphMap::from_blocks(&document.blocks, source);
     let run = paragraphs.run_at_byte(current_byte)?;
-    if text.contains(['\r', '\n']) && run.continuation_source_start.is_none() {
-        return None;
-    }
     let line_index = run.lines.iter().position(|line| {
         line.source_range.contains(&current_byte) || line.source_range.end == current_byte
     })?;
@@ -38,30 +50,41 @@ pub(super) fn insert_text(
     if current_byte < line.source_byte {
         return None;
     }
-    Some(materialize_paragraph(source, current_byte, text, run, line_index))
+    materialize_paragraph(source, target, text, run, line_index)
 }
 
 fn materialize_paragraph(
     source: &str,
-    current_byte: usize,
+    target: Range<usize>,
     text: &str,
     run: &EditableParagraphRun,
     line_index: usize,
-) -> EditAugmentation {
-    let line = &run.lines[line_index];
+) -> Option<EditAugmentation> {
+    let first_line = &run.lines[line_index];
+    let last_line =
+        run.lines[line_index..].iter().find(|line| target.end <= line.newline_range.end)?;
     let prefix = run
         .continuation_source_start
         .map(|start| canonical_container_prefix(source, start))
         .unwrap_or_default();
-    let newline = preferred_newline_sequence(source, current_byte);
+    let newline = preferred_newline_sequence(source, target.start);
     let formatted_text = if text.contains(['\r', '\n']) && !prefix.is_empty() {
         let blank_line_prefix = prefix.trim_end_matches([' ', '\t']);
         format_container_multiline_insertion(text, &prefix, blank_line_prefix)
     } else {
         text.to_owned()
     };
-    let needs_left_separator = line_index == 0 && run.has_preceding_block;
-    let needs_right_separator = !line.newline_range.is_empty();
+    // A blank edge in the inserted text can supply the separator itself.
+    // Keep the empty run's other source lines available as sibling slots.
+    let needs_left_separator = line_index == 0
+        && run.has_preceding_block
+        && !text.split_once('\n').is_some_and(|(first_line, _)| {
+            first_line.strip_suffix('\r').unwrap_or(first_line).trim_matches([' ', '\t']).is_empty()
+        });
+    let needs_right_separator = !last_line.newline_range.is_empty()
+        && !text
+            .rsplit_once('\n')
+            .is_some_and(|(_, last_line)| last_line.trim_matches([' ', '\t']).is_empty());
     let mut insertion = String::new();
     if needs_left_separator {
         insertion.push_str(&prefix);
@@ -69,16 +92,22 @@ fn materialize_paragraph(
     }
     insertion.push_str(&prefix);
     insertion.push_str(&formatted_text);
-    let cursor_byte_after = line.source_range.start + insertion.len();
+    let cursor_byte_after = first_line.source_range.start + insertion.len();
     if needs_right_separator {
         insertion.push_str(newline);
         insertion.push_str(&prefix);
     }
-    EditAugmentation {
-        replace_range: Some(line.source_range.clone()),
+    let mut replacement_end = last_line.source_range.end;
+    if target.end > replacement_end {
+        // A selection can include the final line ending. Preserve it as the right boundary.
+        insertion.push_str(&source[last_line.newline_range.clone()]);
+        replacement_end = last_line.newline_range.end;
+    }
+    Some(EditAugmentation {
+        replace_range: Some(first_line.source_range.start..replacement_end),
         insert_text: Some(insertion),
         cursor_byte_after,
-    }
+    })
 }
 
 pub(super) fn erase_range(

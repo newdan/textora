@@ -985,6 +985,41 @@ mod edit_tests {
         assert_eq!(clipboard.snapshot_reads, 1);
     }
 
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn markdown_paste_into_empty_paragraph_preserves_rule_and_is_atomic() {
+        let pasted = "联盟  三方\n\n2500w业绩";
+        for (source, selection, suffix) in [
+            ("\n---", None, "\n\n---"),
+            (" \n---", Some((0, 1)), "\n\n---"),
+            ("\n---", Some((1, 0)), "\n\n---"),
+            ("\n\n---", Some((0, 1)), "\n\n\n---"),
+            ("\n\n---", Some((2, 0)), "\n\n---"),
+            ("原段落\n\n---", Some(("原段落".len(), 0)), "\n\n---"),
+        ] {
+            for command in [EditCommand::Paste, EditCommand::PastePlainText] {
+                let mut app = app_with_markdown_editor(source);
+                if let Some((anchor, cursor)) = selection {
+                    set_active_selection(&mut app, anchor, cursor);
+                }
+                let mut clipboard = TestDocumentClipboard::with_plain(pasted);
+
+                let _ =
+                    app.dispatch_document_paste_with_clipboard_for_test(&command, &mut clipboard);
+
+                let expected = format!("{pasted}{suffix}");
+                assert_eq!(active_text(&app), expected, "{source:?}, {command:?}");
+                assert_eq!(active_cursor(&app), pasted.len());
+                assert_eq!(active_selection(&app), None);
+                dispatch_undo(&mut app);
+                assert_eq!(active_text(&app), source);
+                dispatch_redo(&mut app);
+                assert_eq!(active_text(&app), expected);
+                assert_eq!(active_cursor(&app), pasted.len());
+            }
+        }
+    }
+
     #[test]
     fn production_dispatch_routes_transactions_before_navigation_and_legacy_execution() {
         let source = include_str!("editor.rs");
