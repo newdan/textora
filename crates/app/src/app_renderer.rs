@@ -900,6 +900,8 @@ impl App {
                 );
 
                 let file_path = self.active_editor_file_path();
+                let unsaved_title =
+                    file_path.is_none().then(|| self.active_editor_title()).flatten();
                 let toggle_target = self.active_editor_toggle_target();
                 let can_toggle = toggle_target.is_some();
                 let toggled = self.active_is_toggled();
@@ -933,6 +935,7 @@ impl App {
                 );
                 self.ui_shell.set_title_bar_input(ui::title_bar::TitleBarInput {
                     file_path,
+                    unsaved_title,
                     sidebar_left,
                     titlebar_x,
                     can_toggle,

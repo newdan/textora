@@ -3367,6 +3367,7 @@ mod tests {
         let filename = "iiiiiiiiiiiiiiiiiiiiiiii.md";
         shell.set_title_bar_input(ui::title_bar::TitleBarInput {
             file_path: Some(std::path::Path::new("/docs").join(filename)),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,

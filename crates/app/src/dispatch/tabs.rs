@@ -1,6 +1,6 @@
 use crate::app::App;
 use crate::app_effect::AppEffect;
-use crate::workspace_tab_factory::ProductPreparedTab;
+use crate::workspace_tab_factory::{ProductPreparedTab, UNTITLED_TEXT_FILE_NAME};
 use appkit_core::tab_set::types::TabId;
 use appkit_shell::editor_runtime::{
     CloseConfirmation, EditorNotification, EditorOutcome, OpenDisposition,
@@ -269,7 +269,7 @@ impl App {
         let file_name = self
             .editor_save_context(id)
             .map(|context| context.title)
-            .unwrap_or_else(|| "未命名".to_owned());
+            .unwrap_or_else(|| UNTITLED_TEXT_FILE_NAME.to_owned());
         let mut dialog = rfd::MessageDialog::new()
             .set_title("未保存的更改")
             .set_description(format!("是否保存对「{file_name}」的更改？"))
@@ -491,10 +491,6 @@ impl App {
     ) -> Result<TabId, String> {
         let ProductPreparedTab { prepared, suggested_file_name } =
             self.prepare_editor_file(path, dimensions)?;
-        let title = format!("{} — textora", path.display());
-        if let Some(window) = self.editor_runtime.window() {
-            window.set_title(&title);
-        }
         let id = self.append_editor_tab(prepared, suggested_file_name);
         let appended_index = self
             .editor_tab_index(id)
@@ -838,7 +834,7 @@ mod tests {
         let replacement_title =
             app.editor_save_context(replacement_id).map(|context| context.title);
         let default_entry = app.active_tab_session().expect("a default document should remain");
-        assert_eq!(replacement_title.as_deref(), Some("untitled"));
+        assert_eq!(replacement_title.as_deref(), Some("未命名.txt"));
         assert_eq!(default_entry.document().buffer_len(), 0);
         assert!(default_entry.document().file_path.is_none());
         assert!(!default_entry.document().dirty);
@@ -850,6 +846,26 @@ mod tests {
         let edited_document = app.active_tab_session().expect("default document exists");
         assert_eq!(edited_document.document().buffer_len(), 1);
         assert!(edited_document.document().dirty);
+    }
+
+    #[test]
+    fn closing_all_tabs_uses_the_same_title_as_new_text_in_both_editions() {
+        for edition in [crate::Edition::Standard, crate::Edition::Lite] {
+            let home = tempfile::tempdir().expect("test home should be created");
+            let mut app = App::new_for_edition_with_test_home(home.path(), edition);
+            let _ = app.new_typed_untitled_doc(ui::sidebar::NewDocumentKind::Text);
+            let new_text_title = app.active_editor_title();
+            assert_eq!(new_text_title.as_deref(), Some("未命名.txt"));
+
+            let _ = app.new_untitled_doc();
+            let _ = app.try_close_multiple_with_prompt(
+                ui::popup_menu::ContextMenuAction::CloseAll,
+                app.active_tab_id().expect("second tab should be active"),
+            );
+
+            assert_eq!(app.editor_tab_count(), 1);
+            assert_eq!(app.active_editor_title(), new_text_title, "{edition:?}");
+        }
     }
 
     #[test]

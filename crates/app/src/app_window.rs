@@ -686,6 +686,8 @@ impl App {
                 untitled_started_at.elapsed(),
                 format_args!(""),
             );
+        } else {
+            self.update_window_title();
         }
         self.platform.log_startup_stage("init_window_done", _t0.elapsed(), format_args!(""));
         Ok(())
@@ -1064,6 +1066,7 @@ mod ui_shell_alignment_tests {
         let mut shell = UiShell::new();
         shell.set_title_bar_input(ui::title_bar::TitleBarInput {
             file_path: None,
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,

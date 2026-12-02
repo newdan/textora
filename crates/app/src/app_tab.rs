@@ -114,9 +114,8 @@ impl App {
         self.editor_runtime.toggle_target()
     }
 
-    pub(crate) fn active_editor_title(&mut self) -> Option<String> {
-        let tab_id = self.active_tab_id()?;
-        self.editor_save_context(tab_id).map(|context| context.title)
+    pub(crate) fn active_editor_title(&self) -> Option<String> {
+        self.editor_runtime.tab_title(self.active_tab_id()?)
     }
 
     pub(crate) fn prepare_editor_file(
@@ -258,12 +257,16 @@ impl App {
         tab_id: TabId,
         original_path: &std::path::Path,
     ) -> bool {
-        let file_name =
-            original_path.file_name().and_then(|name| name.to_str()).unwrap_or("untitled");
-        let suggested_file_name = Some(format!("恢复：{file_name}"));
+        let suggested_file_name =
+            Some(crate::workspace_product::recovery_title(Some(original_path)));
         let dirty_snapshot_id =
             Some(appkit_core::snapshot::snapshot_filename(&appkit_core::snapshot::untitled_id()));
-        self.editor_runtime.detach_document(tab_id, suggested_file_name, dirty_snapshot_id)
+        let detached =
+            self.editor_runtime.detach_document(tab_id, suggested_file_name, dirty_snapshot_id);
+        if detached && self.active_tab_id() == Some(tab_id) {
+            self.update_window_title();
+        }
+        detached
     }
 
     pub(crate) fn toggle_active_editor_pin(&mut self) -> appkit_core::navigator::NavEffect {
@@ -495,18 +498,17 @@ impl App {
 
     pub(crate) fn update_window_title(&self) {
         if let Some(w) = self.editor_runtime.window() {
-            if let Some(file_path) = self.active_editor_file_path() {
-                let title = format!(
-                    "{} — textora",
-                    file_path
-                        .file_name()
-                        .map(std::ffi::OsStr::to_string_lossy)
-                        .unwrap_or_else(|| "untitled".into())
-                );
-                w.set_title(&title);
-            } else {
-                w.set_title("textora");
-            }
+            let edition_name = self.product.edition().name();
+            let document_title = self
+                .active_editor_file_path()
+                .as_deref()
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .or_else(|| self.active_editor_title());
+            let title = document_title
+                .map(|title| format!("{title} — {edition_name}"))
+                .unwrap_or_else(|| edition_name.to_owned());
+            w.set_title(&title);
             // AppKit resets the standard button positions when the title changes.
             self.sync_window_chrome();
         }

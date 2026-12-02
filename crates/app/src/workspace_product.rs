@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::path::Path;
 
 use appkit_core::document::DocumentModel;
@@ -8,8 +7,13 @@ use appkit_core::file_history::FileHistoryEntry;
 #[cfg(test)]
 use appkit_shell::editor_tab_set::EditorTabSet;
 
-#[cfg(test)]
-const RECOVERY_TITLE_PREFIX: &str = "恢复：";
+pub(crate) fn recovery_title(original_path: Option<&Path>) -> String {
+    let file_name = original_path
+        .and_then(Path::file_name)
+        .map(std::ffi::OsStr::to_string_lossy)
+        .unwrap_or("未命名".into());
+    format!("恢复：{file_name}")
+}
 
 #[cfg(test)]
 pub(crate) fn hydrate_active_stub(workspace: &mut EditorTabSet) -> bool {
@@ -54,8 +58,7 @@ pub(crate) fn detach_deleted_document(
             Some(appkit_core::snapshot::snapshot_filename(&appkit_core::snapshot::untitled_id()));
     }
 
-    let file_name = original_path.file_name().and_then(|name| name.to_str()).unwrap_or("untitled");
-    workspace.set_suggested_file_name(index, Some(format!("{RECOVERY_TITLE_PREFIX}{file_name}")));
+    workspace.set_suggested_file_name(index, Some(recovery_title(Some(original_path))));
 }
 
 #[cfg(test)]

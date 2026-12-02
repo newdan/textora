@@ -7,7 +7,8 @@ use appkit_shell::editor_runtime::{
     EditorRuntime, EditorTabSnapshot, EditorWorkspaceSnapshot, RestoredEditorTab,
 };
 
-use crate::workspace_tab_factory::ViewportDimensions;
+use crate::workspace_product::recovery_title;
+use crate::workspace_tab_factory::{UNTITLED_TEXT_FILE_NAME, ViewportDimensions};
 use appkit_shell::document_presentation::DocumentPresentation;
 #[cfg(test)]
 use appkit_shell::editor_tab_set::EditorTabSet;
@@ -19,8 +20,6 @@ use appkit_shell::tab_session::TabSession;
 use ui::plugin::PLUGIN_EDITOR;
 
 const WORKSPACE_VERSION: u32 = 1;
-const RECOVERY_TITLE_PREFIX: &str = "恢复：";
-const UNNAMED_RECOVERY_TITLE: &str = "恢复：未命名";
 
 struct PersistedDirtyState {
     snapshot_filename: Option<String>,
@@ -391,18 +390,17 @@ fn restore_document(
     (document, legacy_without_baseline)
 }
 
-fn recovery_name(tab: &PersistedTab, legacy_without_baseline: bool) -> Option<String> {
-    if !legacy_without_baseline {
-        return None;
+fn restored_suggested_file_name(
+    tab: &PersistedTab,
+    legacy_without_baseline: bool,
+) -> Option<String> {
+    if let Some(name) = &tab.suggested_file_name {
+        return Some(name.clone());
     }
-    Some(
-        tab.file_path
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .map(|name| format!("{RECOVERY_TITLE_PREFIX}{name}"))
-            .unwrap_or_else(|| UNNAMED_RECOVERY_TITLE.to_owned()),
-    )
+    if legacy_without_baseline {
+        return Some(recovery_title(tab.file_path.as_deref()));
+    }
+    tab.file_path.is_none().then(|| UNTITLED_TEXT_FILE_NAME.to_owned())
 }
 
 pub(crate) fn restore_workspace(
@@ -434,10 +432,10 @@ pub(crate) fn restore_workspace(
             ),
             route_path: persisted_tab.file_path.as_deref(),
             active_plugin: persisted_tab.active_plugin.as_deref(),
-            suggested_file_name: persisted_tab
-                .suggested_file_name
-                .clone()
-                .or_else(|| recovery_name(persisted_tab, legacy_without_baseline)),
+            suggested_file_name: restored_suggested_file_name(
+                persisted_tab,
+                legacy_without_baseline,
+            ),
             scroll_anchor: ui::viewport::ScrollAnchor::new(
                 persisted_tab.scroll_anchor_line.unwrap_or(0),
                 persisted_tab.scroll_anchor_offset.unwrap_or(0.0),
@@ -510,6 +508,37 @@ dirty = false
             toml::from_str(serialized).expect("legacy workspace snapshot should deserialize");
 
         assert_eq!(parsed.entries[0].suggested_file_name, None);
+    }
+
+    #[test]
+    fn restores_legacy_untitled_text_with_the_current_default_name() {
+        let serialized = r#"
+version = 1
+active_index = 1
+
+[[tabs]]
+cursor_offset = 0
+dirty = false
+
+[[tabs]]
+cursor_offset = 5
+dirty = true
+unsaved_lines = ["draft"]
+"#;
+        let snapshot = toml::from_str(serialized).expect("legacy workspace should deserialize");
+        let snapshots = tempfile::tempdir().expect("snapshot directory should be created");
+        let dimensions = ViewportDimensions { visible_rows: 10, viewport_height: 160.0 };
+        let runtime = restore_workspace_for_test(snapshot, dimensions, snapshots.path());
+
+        let tab_ids = runtime.tab_ids_in_order();
+        assert_eq!(tab_ids.len(), 2);
+        for tab_id in tab_ids {
+            assert_eq!(runtime.tab_title(tab_id).as_deref(), Some("未命名.txt"));
+        }
+        let active_id = runtime.active_tab_id().expect("draft should be active after restore");
+        let active = runtime.tab_session(active_id).expect("restored draft should have a session");
+        assert_eq!(active.document().full_text(), "draft");
+        assert!(active.document().dirty);
     }
 
     #[test]

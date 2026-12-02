@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::app_effect::AppEffect;
 use crate::dispatch::chrome::SettingsDispatchAction;
-use crate::workspace_tab_factory::ProductPreparedTab;
+use crate::workspace_tab_factory::{ProductPreparedTab, UNTITLED_TEXT_FILE_NAME};
 use appkit_shell::canvas_viewport::CanvasViewportAction;
 use appkit_shell::editor_runtime::OpenDisposition;
 use winit::event_loop::ActiveEventLoop;
@@ -36,7 +36,7 @@ impl RecentFileViewState {
 }
 
 fn save_dialog_default_name(title: Option<String>) -> String {
-    title.unwrap_or_else(|| "未命名".to_owned())
+    title.unwrap_or_else(|| UNTITLED_TEXT_FILE_NAME.to_owned())
 }
 
 impl App {
@@ -659,6 +659,6 @@ mod tests {
 
     #[test]
     fn save_dialog_default_name_falls_back_when_title_is_absent() {
-        assert_eq!(save_dialog_default_name(None), "未命名");
+        assert_eq!(save_dialog_default_name(None), "未命名.txt");
     }
 }

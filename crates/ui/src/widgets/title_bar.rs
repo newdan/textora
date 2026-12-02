@@ -50,6 +50,8 @@ pub fn title_bar_height(dpi_scale: f32) -> f32 {
 pub struct TitleBarInput {
     /// 当前文件路径（None 表示未命名文档）。
     pub file_path: Option<PathBuf>,
+    /// 未保存文档的显示名，由宿主提供。
+    pub unsaved_title: Option<String>,
     /// titlebar 左侧偏移（sidebar 宽度或 hamburger 按钮右边缘）。
     pub sidebar_left: f32,
     /// titlebar 在屏幕上的 x 坐标（＝ sidebar 厚度），用于将 sidebar_left
@@ -201,12 +203,10 @@ fn background_start(input: &TitleBarInput, title_bar_width: f32) -> f32 {
 
 fn title_parts(input: &TitleBarInput) -> (String, String) {
     let Some(file_path) = input.file_path.as_ref() else {
-        return ("untitled".to_owned(), String::new());
+        return (input.unsaved_title.clone().unwrap_or_default(), String::new());
     };
-    let filename = file_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "untitled".to_owned());
+    let filename =
+        file_path.file_name().unwrap_or(file_path.as_os_str()).to_string_lossy().into_owned();
     let parent_path =
         file_path.parent().map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default();
     (filename, parent_path)
@@ -684,12 +684,12 @@ impl Widget for TitleBarWidget {
                 .map(|label| TooltipHint { label: label.clone(), target_rect: self.toggle_rect });
         }
         if self.text_hit_rect.w > 0.0 && self.text_hit_rect.contains(px, py) {
-            let label = self
-                .input
-                .as_ref()
-                .and_then(|input| input.file_path.as_ref())
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "untitled".to_owned());
+            let input = self.input.as_ref()?;
+            let label = if let Some(path) = &input.file_path {
+                path.to_string_lossy().into_owned()
+            } else {
+                input.unsaved_title.clone()?
+            };
             return Some(TooltipHint { label, target_rect: self.text_hit_rect });
         }
         None
@@ -725,6 +725,7 @@ mod tests {
     fn test_title_bar_input() -> TitleBarInput {
         TitleBarInput {
             file_path: Some(PathBuf::from("/test.mmap")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1062,6 +1063,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/home/user/project/src/main.rs")),
+            unsaved_title: None,
             sidebar_left: 220.0,
             titlebar_x: 220.0,
             can_toggle: false,
@@ -1100,38 +1102,36 @@ mod tests {
 
     #[test]
     fn paint_untitled_has_no_path_text() {
-        let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
-        let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        let theme = test_theme();
+        let widget = laid_out_title_bar_at(
+            TitleBarInput {
+                file_path: None,
+                unsaved_title: Some("未命名.md".to_owned()),
+                can_toggle: false,
+                ..test_title_bar_input()
+            },
+            1200.0,
+            36.0,
+            1.0,
+            &theme,
+        );
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let title_rect = widget.text_hit_rect;
+        let tooltip = widget
+            .tooltip_at(title_rect.x + title_rect.w * 0.5, title_rect.y + title_rect.h * 0.5)
+            .expect("document title should show a tooltip");
+        assert_eq!(tooltip.label, "未命名.md");
 
-        // FillRect (bg) + clip + Text ("untitled") + unclip — no path
-        assert_eq!(dl.cmds.len(), 4);
+        let draw_list = paint_title_bar(&widget, &theme, 1.0);
+        let painted_text: Vec<_> = draw_list
+            .cmds
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::TextLayout { layout, .. } => Some(layout.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted_text, ["未命名.md"]);
     }
 
     #[test]
@@ -1151,6 +1151,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 220.0,
             titlebar_x: 220.0,
             can_toggle: false,
@@ -1192,6 +1193,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1241,6 +1243,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1269,6 +1272,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1296,6 +1300,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1327,6 +1332,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1355,6 +1361,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1383,6 +1390,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1412,6 +1420,7 @@ mod tests {
         assert!(w.input.is_none());
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/home/user/test.rs")),
+            unsaved_title: None,
             sidebar_left: 220.0,
             titlebar_x: 220.0,
             can_toggle: false,
@@ -1437,6 +1446,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,
@@ -1460,6 +1470,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1484,6 +1495,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1513,6 +1525,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1543,6 +1556,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1573,6 +1587,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1603,6 +1618,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1632,6 +1648,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1667,6 +1684,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1702,6 +1720,7 @@ mod tests {
         let mut w1 = TitleBarWidget::new();
         w1.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1716,6 +1735,7 @@ mod tests {
         let mut w2 = TitleBarWidget::new();
         w2.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1773,6 +1793,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1801,6 +1822,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1829,6 +1851,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.md")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: true,
@@ -1854,6 +1877,7 @@ mod tests {
         let mut w = TitleBarWidget::new();
         w.set_input(TitleBarInput {
             file_path: Some(PathBuf::from("/test.rs")),
+            unsaved_title: None,
             sidebar_left: 0.0,
             titlebar_x: 0.0,
             can_toggle: false,

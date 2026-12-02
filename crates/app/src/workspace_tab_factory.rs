@@ -11,6 +11,8 @@ use appkit_shell::document_presentation::DocumentPresentation;
 use appkit_shell::editor_tab_set::EditorTabSet;
 use appkit_shell::tab_runtime::TabRuntime;
 
+pub(crate) const UNTITLED_TEXT_FILE_NAME: &str = "未命名.txt";
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ViewportDimensions {
     pub(crate) visible_rows: usize,
@@ -33,7 +35,7 @@ struct TypedUntitledSpec {
 fn typed_untitled_spec(kind: NewDocumentKind) -> TypedUntitledSpec {
     match kind {
         NewDocumentKind::Text => TypedUntitledSpec {
-            suggested_file_name: "未命名.txt",
+            suggested_file_name: UNTITLED_TEXT_FILE_NAME,
             #[cfg(test)]
             plugin_name: PLUGIN_EDITOR,
             initial_text: "",
@@ -129,9 +131,7 @@ pub(crate) fn prepare_untitled_with_plugin(
     dimensions: ViewportDimensions,
     plugin: Box<dyn ui::plugin::ViewPluginCapabilities>,
 ) -> ProductPreparedTab {
-    let mut document = DocumentModel::from_lines(&[String::new()]);
-    assign_untitled_snapshot(&mut document);
-    prepare_document(document, dimensions, plugin, None)
+    prepare_typed_untitled_with_plugin(NewDocumentKind::Text, dimensions, plugin)
 }
 
 #[cfg(test)]
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(prepared.runtime.plugin.name(), PLUGIN_EDITOR);
         assert_eq!(prepared.runtime.presentation.display.viewport.visible_rows, 22);
         assert_eq!(prepared.runtime.presentation.display.viewport.viewport_height, 440.0);
-        assert_eq!(suggested_file_name, None);
+        assert_eq!(suggested_file_name.as_deref(), Some("未命名.txt"));
         assert!(snapshot_name.ends_with(".dirty"));
 
         let tab_id = workspace.append_prepared_tab(&mut runtimes, prepared, suggested_file_name);
@@ -273,6 +273,7 @@ mod tests {
             .expect("untitled document should remain installed");
         assert_eq!(installed_document.dirty_snapshot_id.as_deref(), Some(snapshot_name.as_str()));
         assert_eq!(persisted.entries.len(), 1);
+        assert_eq!(persisted.entries[0].suggested_file_name.as_deref(), Some("未命名.txt"));
         assert_eq!(persisted.entries[0].snapshot_filename, None);
         assert_eq!(persisted.entries[0].clean_untitled_content.as_deref(), Some(""));
     }
