@@ -453,10 +453,15 @@ impl App {
         }
         #[cfg(target_os = "windows")]
         {
-            use winit::platform::windows::WindowAttributesExtWindows;
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 
             let (window_icon, taskbar_icon) = windows_window_icons();
-            attrs = attrs.with_window_icon(Some(window_icon)).with_taskbar_icon(Some(taskbar_icon));
+            // The undecorated shadow leaves a thin non-client border for DWM rounding.
+            attrs = attrs
+                .with_window_icon(Some(window_icon))
+                .with_taskbar_icon(Some(taskbar_icon))
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
         }
         if let (Some(w), Some(h)) = (persisted.window_width, persisted.window_height) {
             let scale_factor =
@@ -694,6 +699,20 @@ mod build_shell_inputs_tests {
 
     use ui::plugin::ViewPlugin;
     use ui::sidebar::Visibility;
+
+    #[test]
+    fn windows_custom_titlebar_opts_into_native_rounding() {
+        let source = include_str!("app_window.rs");
+        let initialization = source
+            .split_once("pub(crate) fn init_window(")
+            .and_then(|(_, initialization)| initialization.split_once("#[cfg(test)]"))
+            .map(|(initialization, _)| initialization)
+            .expect("window initialization must precede the test module");
+
+        assert!(initialization.contains(".with_decorations(!cfg!(target_os = \"windows\"))"));
+        assert!(initialization.contains(".with_undecorated_shadow(true)"));
+        assert!(initialization.contains(".with_corner_preference(CornerPreference::Round)"));
+    }
 
     #[test]
     fn startup_does_not_hide_the_window_before_surface_acquisition() {
