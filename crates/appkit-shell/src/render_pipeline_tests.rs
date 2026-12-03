@@ -1,7 +1,10 @@
+use std::path::Path;
+
 use crate::document_presentation::DocumentPresentation;
 use crate::snap_tree::DisplayLineEntry;
 use appkit_core::document::DocumentModel;
 use textora_core::buffer::TextBuffer;
+use textora_core::highlight::HighlightKind;
 use ui::layout::{
     build_advance_cache_entries, compute_visual_lines, is_cjk_char, is_whitespace_cluster,
     pick_char_width, ws_cluster_advance,
@@ -33,6 +36,31 @@ fn editing_an_earlier_line_keeps_plain_text_layout_keys_stable() {
     let before = layout_key(&document, &mut presentation);
     document.replace_range(0..0, "前缀");
     assert_eq!(before, layout_key(&document, &mut presentation));
+}
+
+#[test]
+fn svg_files_render_xml_highlights_regardless_of_extension_case() {
+    let source = "<svg>\n  <!-- icon -->\n  <path fill=\"red\" d='M0 0'/>\n</svg>";
+    for name in ["icon.svg", "icon.SVG", "icon.SvG"] {
+        let document = DocumentModel::from_external_content(Path::new(name), source);
+        let mut presentation = DocumentPresentation::new(10, 120.0);
+
+        for (line, token, kind) in [
+            (0, "svg", HighlightKind::ConstantLanguage),
+            (1, "icon", HighlightKind::Comment),
+            (2, "path", HighlightKind::ConstantLanguage),
+            (2, "fill", HighlightKind::Variable),
+            (2, "red", HighlightKind::String),
+            (2, "M0 0", HighlightKind::String),
+            (3, "svg", HighlightKind::ConstantLanguage),
+        ] {
+            let line_text = source.lines().nth(line).expect("SVG fixture line must exist");
+            let offset = line_text.find(token).expect("SVG fixture token must exist");
+            let highlights = super::highlights_for_line(&document, &mut presentation, line);
+            let actual_kind = highlights.iter().rfind(|span| span.start <= offset);
+            assert_eq!(actual_kind.map(|span| span.kind), Some(kind), "{name}: {token}");
+        }
+    }
 }
 
 #[test]

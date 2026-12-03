@@ -158,6 +158,7 @@ impl App {
             "sass",
             "json",
             "xml",
+            "svg",
             "yaml",
             "yml",
             "toml",

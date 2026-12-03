@@ -15,6 +15,7 @@ pub const EXTERNAL_TEXT_FILE_EXTENSIONS: &[&str] = &[
     "json",
     "jsonc",
     "xml",
+    "svg",
     "yaml",
     "yml",
     "toml",
@@ -369,12 +370,17 @@ mod tests {
             DocumentKind::from_external_path(Path::new("NOTES.MD")),
             Some(DocumentKind::Markdown)
         );
+        assert_eq!(
+            DocumentKind::from_external_path(Path::new("icon.SVG")),
+            Some(DocumentKind::Text)
+        );
         assert_eq!(DocumentKind::from_external_path(Path::new("asset.png")), None);
     }
 
     #[test]
     fn workspace_document_recognition_remains_limited_to_native_note_formats() {
         assert_eq!(DocumentKind::from_path(Path::new("settings.json")), None);
+        assert_eq!(DocumentKind::from_path(Path::new("icon.svg")), None);
         assert_eq!(DocumentKind::from_path(Path::new("main.rs")), None);
     }
 

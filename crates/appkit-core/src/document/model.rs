@@ -286,7 +286,10 @@ impl DocumentModel {
                 FILE_ASSOCIATIONS
                     .iter()
                     .find(|(pattern, _)| {
-                        *pattern == extension || pattern.ends_with(&format!(".{extension}"))
+                        pattern.eq_ignore_ascii_case(extension)
+                            || pattern.rsplit_once('.').is_some_and(|(_, candidate)| {
+                                candidate.eq_ignore_ascii_case(extension)
+                            })
                     })
                     .map(|(_, language)| *language)
             });
