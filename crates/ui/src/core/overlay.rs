@@ -16,29 +16,45 @@ pub enum OverlayLayout {
         max_width_ratio: f32,
         max_height_ratio: f32,
     },
+    /// Both the minimum margin and the maximum ratios limit the panel size.
+    CenteredWithinBounds {
+        preferred_size: (f32, f32),
+        min_margin: f32,
+        max_width_ratio: f32,
+        max_height_ratio: f32,
+    },
 }
 
 impl OverlayLayout {
     pub fn resolve(&self, screen_rect: Rect, dpi: f32) -> Rect {
         match *self {
             Self::Fixed(rect) => sanitize_rect(rect),
-            Self::Centered { preferred_size, min_margin, max_width_ratio, max_height_ratio } => {
+            Self::Centered { preferred_size, min_margin, max_width_ratio, max_height_ratio }
+            | Self::CenteredWithinBounds {
+                preferred_size,
+                min_margin,
+                max_width_ratio,
+                max_height_ratio,
+            } => {
                 let screen_rect = sanitize_rect(screen_rect);
                 let dpi = sanitize_dpi_scale(dpi);
                 let preferred_width = scale_logical_dimension(preferred_size.0, dpi);
                 let preferred_height = scale_logical_dimension(preferred_size.1, dpi);
                 let min_margin = scale_logical_dimension(min_margin, dpi);
+                let require_both_bounds = matches!(self, Self::CenteredWithinBounds { .. });
                 let width_cap = resolve_centered_dimension_cap(
                     screen_rect.w,
                     min_margin,
                     max_width_ratio,
                     DEFAULT_MAX_WIDTH_RATIO,
+                    require_both_bounds,
                 );
                 let height_cap = resolve_centered_dimension_cap(
                     screen_rect.h,
                     min_margin,
                     max_height_ratio,
                     DEFAULT_MAX_HEIGHT_RATIO,
+                    require_both_bounds,
                 );
                 let resolved_width = preferred_width.min(width_cap);
                 let resolved_height = preferred_height.min(height_cap);
@@ -74,11 +90,16 @@ fn resolve_centered_dimension_cap(
     min_margin: f32,
     ratio: f32,
     fallback_ratio: f32,
+    require_both_bounds: bool,
 ) -> f32 {
     let margin_limited_dimension = (screen_dimension - min_margin * 2.0).max(0.0);
     let ratio_limited_dimension = screen_dimension * sanitize_ratio(ratio, fallback_ratio);
 
-    margin_limited_dimension.max(ratio_limited_dimension).min(screen_dimension)
+    if require_both_bounds {
+        margin_limited_dimension.min(ratio_limited_dimension)
+    } else {
+        margin_limited_dimension.max(ratio_limited_dimension)
+    }
 }
 
 fn sanitize_rect(rect: Rect) -> Rect {

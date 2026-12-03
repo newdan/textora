@@ -6,23 +6,17 @@ use ui::core::{
     AccessibilityActionRequest, AccessibilityContext, AccessibilityNode, Event, EventCtx,
     LayoutCtx, PaintCtx, Rect, Widget, WidgetAction,
 };
+use ui::modal_frame::SettingsPanelColumns;
 use ui::settings_view::{SettingsView, SettingsViewInput};
 use ui::theme::SettingsTheme;
 
 use crate::sync_settings_page::SyncSettingsPage;
 use crate::sync_settings_types::{SyncSettingsAction, SyncSettingsInput};
 
-const SETTINGS_SIDEBAR_WIDTH_LOGICAL: f32 = 152.0;
-const SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL: f32 = 104.0;
-const SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL: f32 = 520.0;
 const SETTINGS_SIDEBAR_TOP_INSET_LOGICAL: f32 = 12.0;
-const SETTINGS_FORM_INSET_LOGICAL: f32 = 20.0;
-const SETTINGS_COMPACT_FORM_INSET_LOGICAL: f32 = 12.0;
 const SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL: f32 = 10.0;
 const SETTINGS_CATEGORY_BUTTON_HEIGHT_LOGICAL: f32 = 34.0;
 const SETTINGS_CATEGORY_BUTTON_GAP_LOGICAL: f32 = 4.0;
-const SETTINGS_FORM_GAP_LOGICAL: f32 = 12.0;
-const SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 
 const APPEARANCE_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6170_7065);
 const EDITOR_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6564_6974);
@@ -39,7 +33,6 @@ enum ProductSettingsCategory {
 
 pub(crate) struct TextoraSettingsOverlay {
     rect: Rect,
-    sidebar_width: f32,
     active_category: ProductSettingsCategory,
     category_buttons: ButtonCollection,
     category_rects: Vec<Rect>,
@@ -58,7 +51,6 @@ impl TextoraSettingsOverlay {
         settings_view.set_category_navigation_visible(false);
         let mut overlay = Self {
             rect: Rect::ZERO,
-            sidebar_width: 0.0,
             active_category,
             category_buttons: ButtonCollection::new(Vec::new()),
             category_rects: Vec::new(),
@@ -222,7 +214,7 @@ impl TextoraSettingsOverlay {
         self.dispatch_active_page_event(event, ctx).or(category_action)
     }
 
-    fn layout_category_buttons(&mut self, ctx: &mut LayoutCtx) {
+    fn layout_category_buttons(&mut self, sidebar_width: f32, ctx: &mut LayoutCtx) {
         let mut category_rects = Vec::with_capacity(self.category_buttons.buttons().len());
         let mut category_y = SETTINGS_SIDEBAR_TOP_INSET_LOGICAL * ctx.dpi;
         for button in self.category_buttons.buttons_mut() {
@@ -230,7 +222,7 @@ impl TextoraSettingsOverlay {
             let category_rect = Rect::new(
                 SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL * ctx.dpi,
                 category_y,
-                (self.sidebar_width - 2.0 * SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL * ctx.dpi)
+                (sidebar_width - 2.0 * SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL * ctx.dpi)
                     .max(0.0),
                 SETTINGS_CATEGORY_BUTTON_HEIGHT_LOGICAL * ctx.dpi,
             );
@@ -241,26 +233,15 @@ impl TextoraSettingsOverlay {
         self.category_rects = category_rects;
     }
 
-    fn layout_pages(&mut self, compact_layout: bool, ctx: &mut LayoutCtx) {
-        let form_gap = SETTINGS_FORM_GAP_LOGICAL * ctx.dpi;
+    fn layout_pages(&mut self, columns: SettingsPanelColumns, ctx: &mut LayoutCtx) {
+        let SettingsPanelColumns { sidebar_width, form_inset, form_gap } = columns;
         let page_rect = Rect::new(
-            self.sidebar_width + form_gap,
+            sidebar_width + form_gap,
             0.0,
-            (self.rect.w - self.sidebar_width - form_gap).max(0.0),
+            (self.rect.w - sidebar_width - form_gap).max(0.0),
             self.rect.h,
         );
-        let form_inset_logical = if compact_layout {
-            SETTINGS_COMPACT_FORM_INSET_LOGICAL
-        } else {
-            SETTINGS_FORM_INSET_LOGICAL
-        };
-        let form_inset = form_inset_logical * ctx.dpi;
-        let internal_settings_inset =
-            if page_rect.w < SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL * ctx.dpi {
-                SETTINGS_COMPACT_FORM_INSET_LOGICAL * ctx.dpi
-            } else {
-                SETTINGS_FORM_INSET_LOGICAL * ctx.dpi
-            };
+        let internal_settings_inset = SettingsPanelColumns::new(page_rect.w, ctx.dpi).form_inset;
         let settings_wrapper_inset = (form_inset - internal_settings_inset).max(0.0);
         self.generic_page_rect = inset_rect(page_rect, settings_wrapper_inset);
         self.settings_view
@@ -276,32 +257,12 @@ impl Widget for TextoraSettingsOverlay {
     fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
         self.rect = Rect::new(0.0, 0.0, rect.w.max(0.0), rect.h.max(0.0));
         self.settings_theme = ctx.theme.settings_theme();
-        let compact_layout = self.rect.w < SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL * ctx.dpi;
-        let sidebar_width_logical = if compact_layout {
-            SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL
-        } else {
-            SETTINGS_SIDEBAR_WIDTH_LOGICAL
-        };
-        self.sidebar_width = (sidebar_width_logical * ctx.dpi).min(self.rect.w);
-        self.layout_category_buttons(ctx);
-        self.layout_pages(compact_layout, ctx);
+        let columns = SettingsPanelColumns::new(self.rect.w, ctx.dpi);
+        self.layout_category_buttons(columns.sidebar_width, ctx);
+        self.layout_pages(columns, ctx);
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
-        ctx.list.fill(
-            Rect::new(0.0, 0.0, self.sidebar_width, self.rect.h),
-            self.settings_theme.sidebar_surface,
-        );
-        let separator_width = SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL * ctx.dpi;
-        ctx.list.fill(
-            Rect::new(
-                (self.sidebar_width - separator_width).max(0.0),
-                0.0,
-                separator_width,
-                self.rect.h,
-            ),
-            self.settings_theme.separator,
-        );
         self.category_buttons.paint(ctx);
 
         let page_rect = self.active_page_rect();
@@ -531,11 +492,7 @@ mod tests {
             assert_eq!(overlay.sync_page_rect, expected_content_rect);
 
             let generic_page_inset =
-                if overlay.generic_page_rect.w < SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL {
-                    SETTINGS_COMPACT_FORM_INSET_LOGICAL
-                } else {
-                    SETTINGS_FORM_INSET_LOGICAL
-                };
+                SettingsPanelColumns::new(overlay.generic_page_rect.w, 1.0).form_inset;
             assert_eq!(overlay.generic_page_rect.x + generic_page_inset, expected_content_rect.x,);
             assert_eq!(
                 overlay.generic_page_rect.w - 2.0 * generic_page_inset,

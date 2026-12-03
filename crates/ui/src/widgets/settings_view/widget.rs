@@ -12,6 +12,7 @@ use crate::widgets::button::{Button, ButtonStyle};
 use crate::widgets::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView};
 use crate::widgets::inline_group::{InlineChild, InlineGroup};
 use crate::widgets::label::{Label, LabelStyle};
+use crate::widgets::modal_frame::SettingsPanelColumns;
 use crate::widgets::switch::Switch;
 use crate::widgets::text_box::TextBox;
 
@@ -22,16 +23,10 @@ use super::types::{
 use crate::settings::ThemeMode;
 use crate::view_mode::ViewMode;
 
-const SETTINGS_SIDEBAR_WIDTH_LOGICAL: f32 = 152.0;
-const SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL: f32 = 104.0;
-const SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL: f32 = 520.0;
 const SETTINGS_SIDEBAR_TOP_INSET_LOGICAL: f32 = 12.0;
-const SETTINGS_FORM_INSET_LOGICAL: f32 = 20.0;
-const SETTINGS_COMPACT_FORM_INSET_LOGICAL: f32 = 12.0;
 const SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL: f32 = 10.0;
 const SETTINGS_CATEGORY_BUTTON_HEIGHT_LOGICAL: f32 = 34.0;
 const SETTINGS_CATEGORY_BUTTON_GAP_LOGICAL: f32 = 4.0;
-const SETTINGS_FORM_GAP_LOGICAL: f32 = 12.0;
 const SETTINGS_BUTTON_WIDTH_LOGICAL: f32 = crate::button::ButtonMetrics::text_width(4);
 const SETTINGS_TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
 const SETTINGS_CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
@@ -49,7 +44,6 @@ const SETTINGS_ROW_HORIZONTAL_INSET_LOGICAL: f32 = 16.0;
 const SETTINGS_SECTION_TITLE_GAP_LOGICAL: f32 = 6.0;
 const SETTINGS_SECTION_DESCRIPTION_GAP_LOGICAL: f32 = 14.0;
 const SETTINGS_SECTION_CORNER_RADIUS_LOGICAL: f32 = 10.0;
-const SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 
 const APPEARANCE_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6170_7065);
 const EDITOR_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6564_6974);
@@ -90,7 +84,6 @@ enum SettingsChildTarget {
 
 pub struct SettingsView {
     rect: Rect,
-    sidebar_width: f32,
     input: SettingsViewInput,
     active_category: SettingsCategory,
     category_navigation_visible: bool,
@@ -115,7 +108,6 @@ impl SettingsView {
         let settings_theme = fallback_settings_theme();
         let mut view = Self {
             rect: Rect::ZERO,
-            sidebar_width: 0.0,
             input,
             active_category,
             category_navigation_visible: true,
@@ -830,18 +822,8 @@ impl Widget for SettingsView {
                 self.refresh_persistence_banner();
             }
         }
-        let compact_layout = self.rect.w < SETTINGS_COMPACT_LAYOUT_THRESHOLD_LOGICAL * ctx.dpi;
-        let sidebar_width_logical = if compact_layout {
-            SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL
-        } else {
-            SETTINGS_SIDEBAR_WIDTH_LOGICAL
-        };
-        let sidebar_width = if self.category_navigation_visible {
-            (sidebar_width_logical * ctx.dpi).min(self.rect.w)
-        } else {
-            0.0
-        };
-        self.sidebar_width = sidebar_width;
+        let SettingsPanelColumns { sidebar_width, form_inset, form_gap } =
+            SettingsPanelColumns::new(self.rect.w, ctx.dpi);
         self.category_rects.clear();
         if self.category_navigation_visible {
             let mut category_y = SETTINGS_SIDEBAR_TOP_INSET_LOGICAL * ctx.dpi;
@@ -867,14 +849,6 @@ impl Widget for SettingsView {
             .unwrap_or(0.0);
         let banner_gap =
             if banner_height > 0.0 { SETTINGS_BANNER_GAP_LOGICAL * ctx.dpi } else { 0.0 };
-        let form_inset_logical = if compact_layout {
-            SETTINGS_COMPACT_FORM_INSET_LOGICAL
-        } else {
-            SETTINGS_FORM_INSET_LOGICAL
-        };
-        let form_gap_logical = SETTINGS_FORM_GAP_LOGICAL;
-        let form_inset = form_inset_logical * ctx.dpi;
-        let form_gap = form_gap_logical * ctx.dpi;
         self.form_rect = if self.category_navigation_visible {
             Rect::new(
                 sidebar_width + form_gap + form_inset,
@@ -918,24 +892,7 @@ impl Widget for SettingsView {
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
-        let settings_theme = ctx.theme.settings_theme();
         if self.category_navigation_visible {
-            ctx.list.fill(
-                Rect::new(0.0, 0.0, self.sidebar_width, self.rect.h),
-                settings_theme.sidebar_surface,
-            );
-
-            let sidebar_separator_width = SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL * ctx.dpi;
-            ctx.list.fill(
-                Rect::new(
-                    (self.sidebar_width - sidebar_separator_width).max(0.0),
-                    0.0,
-                    sidebar_separator_width,
-                    self.rect.h,
-                ),
-                settings_theme.separator,
-            );
-
             for ((_, button), rect) in self.category_buttons.iter().zip(&self.category_rects) {
                 let saved_offset = ctx.list.offset;
                 ctx.list.offset = (saved_offset.0 + rect.x, saved_offset.1 + rect.y);
@@ -1559,7 +1516,7 @@ mod tests {
         let theme = crate::theme::test_theme();
         layout_settings_view(&mut view, &theme, Rect::new(0.0, 0.0, 680.0, 480.0));
 
-        assert_eq!(view.sidebar_width, 152.0);
+        assert_eq!(view.category_rects[0], Rect::new(10.0, 12.0, 132.0, 34.0));
         assert_eq!(view.form_rect, Rect::new(184.0, 20.0, 476.0, 440.0));
     }
 
@@ -1574,14 +1531,13 @@ mod tests {
         layout_settings_view(&mut view, &theme, Rect::new(0.0, 0.0, 600.0, 400.0));
 
         assert!(view.category_rects.is_empty());
-        assert_eq!(view.sidebar_width, 0.0);
         assert_eq!(
             view.category_index_at(former_editor_category_rect.x, former_editor_category_rect.y),
             None
         );
         let draw_list = paint_settings_view_for_test(&view, &theme);
         assert!(!draw_list.cmds.iter().any(|command| {
-            matches!(command, DrawCmd::FillRect { rect, .. } if *rect == Rect::new(0.0, 0.0, 152.0, 400.0))
+            matches!(command, DrawCmd::TextLayout { layout, .. } if layout.text == "编辑器")
         }));
 
         click_at(&mut view, former_editor_category_rect.x, former_editor_category_rect.y);
@@ -1657,10 +1613,11 @@ mod tests {
 
         let mut draw_list = DrawList::new();
         view.paint(&mut PaintCtx::new(&mut draw_list, &theme, 1.0));
-        assert!(matches!(
-            draw_list.cmds.first(),
-            Some(DrawCmd::FillRect { rect, .. }) if rect.w == 152.0
-        ));
+        assert!(draw_list.cmds.iter().any(|command| matches!(
+            command,
+            DrawCmd::FillRect { rect, color, .. }
+                if *rect == view.category_rects[0] && *color == category_style.selected_background
+        )));
     }
 
     #[test]

@@ -1593,7 +1593,7 @@ impl UiShell {
     fn overlay_policy_requests_dismiss(overlay: &OverlayEntry, ev: &Event) -> bool {
         match ev {
             Event::KeyDown(KeyCode::Escape, _) => Self::dismisses_on_escape(overlay.dismiss_policy),
-            Event::MouseDown { px, py, .. } => {
+            Event::MouseDown { px, py, button: ui::MouseButton::Left } => {
                 Self::dismisses_on_backdrop(overlay.dismiss_policy)
                     && !overlay.layout_rect.contains(*px, *py)
             }

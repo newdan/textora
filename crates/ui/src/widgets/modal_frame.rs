@@ -17,6 +17,20 @@ const DEFAULT_MODAL_CONTENT_PADDING_LOGICAL: f32 = H_PADDING;
 const DEFAULT_MODAL_HEADER_GAP_LOGICAL: f32 = SMALL_GAP;
 const DEFAULT_MODAL_HEADER_HEIGHT_LOGICAL: f32 = BAR_HEIGHT;
 const DEFAULT_MODAL_TITLE_FONT_SIZE_LOGICAL: f32 = BODY_FONT_SIZE;
+const SETTINGS_PANEL_CORNER_RADIUS_LOGICAL: f32 = 12.0;
+const SETTINGS_PANEL_HEADER_HEIGHT_LOGICAL: f32 = 48.0;
+const SETTINGS_TITLE_INSET_LOGICAL: f32 = 20.0;
+const SETTINGS_TITLE_FONT_SIZE_LOGICAL: f32 = 16.0;
+const SETTINGS_CLOSE_BUTTON_SIZE_LOGICAL: f32 = 32.0;
+const SETTINGS_CLOSE_BUTTON_INSET_LOGICAL: f32 = 12.0;
+const SETTINGS_CLOSE_ICON_SIZE_LOGICAL: f32 = 16.0;
+const SETTINGS_SIDEBAR_WIDTH_LOGICAL: f32 = 152.0;
+const SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL: f32 = 104.0;
+const SETTINGS_COMPACT_THRESHOLD_LOGICAL: f32 = 520.0;
+const SETTINGS_FORM_INSET_LOGICAL: f32 = 20.0;
+const SETTINGS_COMPACT_FORM_INSET_LOGICAL: f32 = 12.0;
+const SETTINGS_FORM_GAP_LOGICAL: f32 = 12.0;
+const SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 const MODAL_FRAME_CLOSE_BUTTON_ID: WidgetId = WidgetId(0x6d6f_6461_6c5f_636c);
 const MODAL_FRAME_ACCESSIBILITY_ID: AccessibilityId = AccessibilityId(0x6d6f_6461_6c5f_726f);
 
@@ -28,6 +42,35 @@ enum ModalChildTarget {
 
 impl ModalChildTarget {
     const ALL: [Self; 2] = [Self::CloseButton, Self::Content];
+}
+
+/// Shared physical dimensions for a settings panel and its child views.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsPanelColumns {
+    pub sidebar_width: f32,
+    pub form_inset: f32,
+    pub form_gap: f32,
+}
+
+impl SettingsPanelColumns {
+    pub fn new(width: f32, dpi: f32) -> Self {
+        let (sidebar_width, form_inset) = if width < SETTINGS_COMPACT_THRESHOLD_LOGICAL * dpi {
+            (SETTINGS_COMPACT_SIDEBAR_WIDTH_LOGICAL, SETTINGS_COMPACT_FORM_INSET_LOGICAL)
+        } else {
+            (SETTINGS_SIDEBAR_WIDTH_LOGICAL, SETTINGS_FORM_INSET_LOGICAL)
+        };
+        Self {
+            sidebar_width: (sidebar_width * dpi).min(width),
+            form_inset: form_inset * dpi,
+            form_gap: SETTINGS_FORM_GAP_LOGICAL * dpi,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalFrameLayout {
+    Dialog,
+    Settings,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +110,7 @@ pub struct ModalFrame {
     title: Label,
     close_button: Button,
     content: Box<dyn Widget>,
+    layout: ModalFrameLayout,
     style: ModalFrameStyle,
     event_router: ChildEventRouter<ModalChildTarget>,
 }
@@ -74,6 +118,25 @@ pub struct ModalFrame {
 impl ModalFrame {
     pub fn new(title: impl Into<String>, content: Box<dyn Widget>) -> Self {
         Self::with_style(title, content, ModalFrameStyle::default())
+    }
+
+    /// Hosts settings content with a full-height sidebar beside the form surface.
+    pub fn settings(content: Box<dyn Widget>) -> Self {
+        let mut frame = Self::with_style(
+            "设置",
+            content,
+            ModalFrameStyle {
+                header_height_logical: SETTINGS_PANEL_HEADER_HEIGHT_LOGICAL,
+                corner_radius_logical: SETTINGS_PANEL_CORNER_RADIUS_LOGICAL,
+                close_button_size_logical: SETTINGS_CLOSE_BUTTON_SIZE_LOGICAL,
+                close_icon_size_logical: SETTINGS_CLOSE_ICON_SIZE_LOGICAL,
+                title_font_size_logical: SETTINGS_TITLE_FONT_SIZE_LOGICAL,
+                ..ModalFrameStyle::default()
+            },
+        );
+        frame.layout = ModalFrameLayout::Settings;
+        frame.close_button.set_accessibility_label(Some("关闭设置".into()));
+        frame
     }
 
     pub fn with_style(
@@ -106,6 +169,7 @@ impl ModalFrame {
             title,
             close_button,
             content,
+            layout: ModalFrameLayout::Dialog,
             style,
             event_router,
         }
@@ -160,6 +224,100 @@ impl ModalFrame {
 
     fn logical_to_px(logical_value: f32, dpi: f32) -> f32 {
         logical_value.max(0.0) * dpi
+    }
+
+    fn layout_settings_panel(&mut self, header_height: f32, dpi: f32) {
+        let size = (self.style.close_button_size_logical * dpi).min(header_height).min(self.rect.w);
+        let inset = SETTINGS_CLOSE_BUTTON_INSET_LOGICAL * dpi;
+        let close_x = self.rect.w - size - inset.min((self.rect.w - size) * 0.5);
+        let close_y = inset.min((self.rect.h - size) * 0.5);
+        self.close_button_rect = Rect::new(close_x, close_y, size, size);
+
+        let title_x = SETTINGS_TITLE_INSET_LOGICAL * dpi;
+        let title_width = (close_x - title_x).max(0.0);
+        self.title_rect = Rect::new(title_x, 0.0, title_width, header_height);
+        self.content_rect = Rect::new(0.0, header_height, self.rect.w, self.rect.h - header_height);
+    }
+
+    fn layout_dialog(&mut self, header_height: f32, dpi: f32) {
+        let content_padding = Self::logical_to_px(self.style.content_padding_logical, dpi);
+        let header_gap = Self::logical_to_px(self.style.header_gap_logical, dpi);
+        let close_button_size =
+            Self::logical_to_px(self.style.close_button_size_logical, dpi).min(header_height);
+        let close_x = (self.rect.w - content_padding - close_button_size).max(0.0);
+        let close_y = (header_height - close_button_size) * 0.5;
+        self.close_button_rect = Rect::new(close_x, close_y, close_button_size, close_button_size);
+
+        let title_width = (close_x - content_padding - header_gap).max(0.0);
+        self.title_rect = Rect::new(content_padding, 0.0, title_width, header_height);
+
+        let content_y = header_height + content_padding;
+        let content_width = (self.rect.w - content_padding * 2.0).max(0.0);
+        let content_height = (self.rect.h - content_y - content_padding).max(0.0);
+        self.content_rect = Rect::new(content_padding, content_y, content_width, content_height);
+    }
+
+    fn paint_settings_panel(&self, ctx: &mut PaintCtx, corner_radius: f32) {
+        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
+            return;
+        }
+        let settings = ctx.theme.settings_theme();
+        let sidebar_width = SettingsPanelColumns::new(self.rect.w, ctx.dpi).sidebar_width;
+        let sidebar_rect = Rect::new(0.0, 0.0, sidebar_width, self.rect.h);
+        let form_rect = Rect::new(sidebar_width, 0.0, self.rect.w - sidebar_width, self.rect.h);
+        for (clip, surface) in
+            [(sidebar_rect, settings.sidebar_surface), (form_rect, settings.modal_surface)]
+        {
+            ctx.list.clip(clip, |list| list.fill_rounded(self.rect, surface, corner_radius));
+        }
+
+        if form_rect.w > 0.0 {
+            let separator_width =
+                (SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL * ctx.dpi).min(sidebar_width);
+            ctx.list.fill(
+                Rect::new(sidebar_width - separator_width, 0.0, separator_width, self.rect.h),
+                settings.separator,
+            );
+        }
+    }
+
+    fn paint_dialog(&self, ctx: &mut PaintCtx, corner_radius: f32) {
+        let settings = ctx.theme.settings_theme();
+        let border_width = Self::logical_to_px(self.style.border_width_logical, ctx.dpi);
+        let header_corner_radius =
+            corner_radius.min(self.header_rect.h).min(self.header_rect.w * 0.5);
+
+        ctx.list.fill_rounded(self.rect, settings.modal_surface, corner_radius);
+        ctx.list.fill_rounded(self.header_rect, settings.sidebar_surface, header_corner_radius);
+        if self.header_rect.h > header_corner_radius {
+            ctx.list.fill(
+                Rect::new(
+                    self.header_rect.x,
+                    self.header_rect.y + header_corner_radius,
+                    self.header_rect.w,
+                    self.header_rect.h - header_corner_radius,
+                ),
+                settings.sidebar_surface,
+            );
+        }
+        if self.header_rect.h > 0.0 && self.header_rect.w > 0.0 {
+            let separator_y = (self.header_rect.y + self.header_rect.h - border_width).max(0.0);
+            ctx.list.fill(
+                Rect::new(
+                    self.header_rect.x,
+                    separator_y,
+                    self.header_rect.w,
+                    border_width.max(1.0),
+                ),
+                settings.separator,
+            );
+        }
+        ctx.list.stroke_rounded(
+            self.rect,
+            settings.section_border,
+            corner_radius,
+            border_width.max(1.0),
+        );
     }
 
     fn local_event<'a>(event: &'a Event, child_rect: Rect) -> Cow<'a, Event> {
@@ -268,81 +426,28 @@ impl Widget for ModalFrame {
 
         let header_height =
             Self::logical_to_px(self.style.header_height_logical, ctx.dpi).min(self.rect.h);
-        let content_padding = Self::logical_to_px(self.style.content_padding_logical, ctx.dpi);
-        let header_gap = Self::logical_to_px(self.style.header_gap_logical, ctx.dpi);
-        let close_button_size =
-            Self::logical_to_px(self.style.close_button_size_logical, ctx.dpi).min(header_height);
-
         self.header_rect = Rect::new(0.0, 0.0, self.rect.w, header_height);
-
-        let close_x = (self.rect.w - content_padding - close_button_size).max(0.0);
-        let close_y = (header_height - close_button_size) * 0.5;
-        self.close_button_rect = Rect::new(close_x, close_y, close_button_size, close_button_size);
-        self.close_button.set_rect(Rect::new(0.0, 0.0, close_button_size, close_button_size), ctx);
-
-        let title_width = (close_x - content_padding - header_gap).max(0.0);
-        self.title_rect = Rect::new(content_padding, 0.0, title_width, header_height);
-        self.title.set_rect(Rect::new(0.0, 0.0, title_width, header_height), ctx);
-
-        let content_y = header_height + content_padding;
-        let content_width = (self.rect.w - content_padding * 2.0).max(0.0);
-        let content_height = (self.rect.h - content_y - content_padding).max(0.0);
-        self.content_rect = Rect::new(content_padding, content_y, content_width, content_height);
-        self.content.set_rect(Rect::new(0.0, 0.0, content_width, content_height), ctx);
+        match self.layout {
+            ModalFrameLayout::Dialog => self.layout_dialog(header_height, ctx.dpi),
+            ModalFrameLayout::Settings => self.layout_settings_panel(header_height, ctx.dpi),
+        }
+        let local_rect = |rect: Rect| Rect::new(0.0, 0.0, rect.w, rect.h);
+        self.close_button.set_rect(local_rect(self.close_button_rect), ctx);
+        self.title.set_rect(local_rect(self.title_rect), ctx);
+        self.content.set_rect(local_rect(self.content_rect), ctx);
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
-        let saved_offset = ctx.list.offset;
-        let settings = ctx.theme.settings_theme();
         let corner_radius = Self::logical_to_px(self.style.corner_radius_logical, ctx.dpi);
-        let border_width = Self::logical_to_px(self.style.border_width_logical, ctx.dpi);
-        let header_corner_radius =
-            corner_radius.min(self.header_rect.h).min(self.header_rect.w * 0.5);
-
-        ctx.list.offset = saved_offset;
-        ctx.list.fill_rounded(self.rect, settings.modal_surface, corner_radius);
-        ctx.list.fill_rounded(self.header_rect, settings.sidebar_surface, header_corner_radius);
-        if self.header_rect.h > header_corner_radius {
-            ctx.list.fill(
-                Rect::new(
-                    self.header_rect.x,
-                    self.header_rect.y + header_corner_radius,
-                    self.header_rect.w,
-                    self.header_rect.h - header_corner_radius,
-                ),
-                settings.sidebar_surface,
-            );
+        match self.layout {
+            ModalFrameLayout::Dialog => self.paint_dialog(ctx, corner_radius),
+            ModalFrameLayout::Settings => self.paint_settings_panel(ctx, corner_radius),
         }
-        if self.header_rect.h > 0.0 && self.header_rect.w > 0.0 {
-            let separator_y = (self.header_rect.y + self.header_rect.h - border_width).max(0.0);
-            ctx.list.fill(
-                Rect::new(
-                    self.header_rect.x,
-                    separator_y,
-                    self.header_rect.w,
-                    border_width.max(1.0),
-                ),
-                settings.separator,
-            );
-        }
-        ctx.list.stroke_rounded(
-            self.rect,
-            settings.section_border,
-            corner_radius,
-            border_width.max(1.0),
-        );
-
-        ctx.list.offset = (saved_offset.0 + self.title_rect.x, saved_offset.1 + self.title_rect.y);
-        self.title.paint(ctx);
-
-        ctx.list.offset =
-            (saved_offset.0 + self.close_button_rect.x, saved_offset.1 + self.close_button_rect.y);
-        self.close_button.paint(ctx);
-
-        ctx.list.offset =
-            (saved_offset.0 + self.content_rect.x, saved_offset.1 + self.content_rect.y);
-        self.content.paint(ctx);
-        ctx.list.offset = saved_offset;
+        ctx.with_offset(self.title_rect.x, self.title_rect.y, |ctx| self.title.paint(ctx));
+        ctx.with_offset(self.close_button_rect.x, self.close_button_rect.y, |ctx| {
+            self.close_button.paint(ctx)
+        });
+        ctx.with_offset(self.content_rect.x, self.content_rect.y, |ctx| self.content.paint(ctx));
     }
 
     fn hit(&self, px: f32, py: f32) -> bool {

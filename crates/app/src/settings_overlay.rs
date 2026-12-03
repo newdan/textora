@@ -9,7 +9,7 @@ const SETTINGS_OVERLAY_MAX_WIDTH_RATIO: f32 = 0.92;
 const SETTINGS_OVERLAY_MAX_HEIGHT_RATIO: f32 = 0.90;
 
 fn settings_overlay_layout() -> ui::OverlayLayout {
-    ui::OverlayLayout::Centered {
+    ui::OverlayLayout::CenteredWithinBounds {
         preferred_size: (
             SETTINGS_OVERLAY_PREFERRED_WIDTH_LOGICAL,
             SETTINGS_OVERLAY_PREFERRED_HEIGHT_LOGICAL,
@@ -51,13 +51,13 @@ impl App {
     }
 
     pub(crate) fn open_settings_overlay(&mut self) -> AppEffect {
-        let frame = ui::modal_frame::ModalFrame::new("设置", self.settings_widget());
+        let frame = ui::modal_frame::ModalFrame::settings(self.settings_widget());
         self.ui_shell.clear_overlays();
         self.ui_shell.push_overlay_with_policy(
             Box::new(frame),
             settings_overlay_layout(),
             ui::OverlayInputPolicy::Modal,
-            ui::DismissPolicy::EscapeOrExplicit,
+            ui::DismissPolicy::EscapeBackdropOrExplicit,
         );
         AppEffect::REDRAW
     }
@@ -163,6 +163,128 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::core::paint::DrawCmd;
+    use ui::core::{
+        AccessibilityRole, Event, EventCtx, KeyCode, Modifiers, MouseButton, Rect, Screen,
+        WidgetAction,
+    };
+
+    fn open_and_layout_settings(app: &mut App, window_size: (f32, f32), dpi: f32) {
+        let _ = app.open_settings_overlay();
+        let mut inputs = app.build_shell_inputs();
+        inputs.metrics.dpi = dpi;
+        app.ui_shell.mark_layout_initialized_for_test();
+        app.ui_shell.update_frame(
+            Screen::new(window_size.0 * dpi, window_size.1 * dpi),
+            &ui::theme::test_theme(),
+            &mut ui::core::measure::NoopMeasure,
+            &inputs,
+        );
+    }
+
+    fn assert_panel_surfaces(app: &App, panel: Rect, sidebar_width: f32, dpi: f32) {
+        let theme = ui::theme::test_theme();
+        let draws = app.ui_shell.paint_chrome(&theme, dpi, None);
+        let settings = theme.settings_theme();
+        let sidebar = Rect::new(panel.x, panel.y, sidebar_width, panel.h);
+        let form = Rect::new(sidebar.right(), panel.y, panel.w - sidebar_width, panel.h);
+        for (side, surface) in [(sidebar, settings.sidebar_surface), (form, settings.modal_surface)]
+        {
+            assert!(draws.cmds.windows(3).any(|commands| matches!(
+                commands,
+                [DrawCmd::PushClip(clip), DrawCmd::FillRect { rect, color, radius }, DrawCmd::PopClip]
+                    if *clip == side && *rect == panel && *color == surface && *radius == 12.0 * dpi
+            )));
+        }
+        assert!(!draws.cmds.iter().any(|command| matches!(
+            command,
+            DrawCmd::FillRect { rect, color, radius } if *radius == 0.0
+                && *color == settings.sidebar_surface && rect.x == panel.x
+                && rect.bottom() == panel.bottom()
+        )));
+    }
+
+    #[test]
+    fn settings_overlay_uses_notora_panel_geometry_and_split_surfaces() {
+        let home = tempfile::tempdir().expect("settings test needs a temporary home");
+        for edition in [crate::Edition::Standard, crate::Edition::Lite] {
+            let mut app = App::new_for_edition_with_test_home(home.path(), edition);
+            for (window_size, panel, sidebar_width, dpi) in [
+                ((1200.0, 800.0), Rect::new(240.0, 120.0, 720.0, 560.0), 152.0, 1.0),
+                ((750.0, 600.0), Rect::new(30.0, 30.0, 690.0, 540.0), 152.0, 1.0),
+                ((500.0, 400.0), Rect::new(48.0, 48.0, 904.0, 704.0), 208.0, 2.0),
+            ] {
+                open_and_layout_settings(&mut app, window_size, dpi);
+                let tree = app.ui_shell.accessibility_tree("Textora");
+                let dialog = &tree.root.children[0];
+                assert_eq!(dialog.role, AccessibilityRole::Dialog);
+                assert_eq!(dialog.bounds, panel);
+                let close = &dialog.children[1];
+                assert_eq!(close.role, AccessibilityRole::Button);
+                assert_eq!(close.name.as_deref(), Some("关闭设置"));
+                assert_eq!(
+                    close.bounds,
+                    Rect::new(
+                        panel.right() - 44.0 * dpi,
+                        panel.y + 12.0 * dpi,
+                        32.0 * dpi,
+                        32.0 * dpi
+                    ),
+                );
+                let appearance = &dialog.children[2];
+                assert_eq!(appearance.name.as_deref(), Some("外观"));
+                assert_eq!(
+                    appearance.bounds,
+                    Rect::new(
+                        panel.x + 10.0 * dpi,
+                        panel.y + 60.0 * dpi,
+                        sidebar_width - 20.0 * dpi,
+                        34.0 * dpi
+                    ),
+                );
+
+                assert_panel_surfaces(&app, panel, sidebar_width, dpi);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_overlay_supports_notora_dismissal_gestures() {
+        let mut app = App::new(None);
+        open_and_layout_settings(&mut app, (1200.0, 800.0), 1.0);
+        let theme = ui::theme::test_theme();
+        let mut context = EventCtx::new(&theme, 1.0);
+        let dismiss = WidgetAction::Overlay(ui::OverlayAction::DismissRequested);
+        for (event, expected) in [
+            (
+                Event::MouseDown { px: 250.0, py: 130.0, button: MouseButton::Left },
+                WidgetAction::Consumed,
+            ),
+            (
+                Event::MouseDown { px: 200.0, py: 130.0, button: MouseButton::Right },
+                WidgetAction::Consumed,
+            ),
+            (
+                Event::MouseDown { px: 200.0, py: 130.0, button: MouseButton::Middle },
+                WidgetAction::Consumed,
+            ),
+            (Event::MouseDown { px: 200.0, py: 130.0, button: MouseButton::Left }, dismiss.clone()),
+            (Event::KeyDown(KeyCode::Escape, Modifiers::NONE), dismiss.clone()),
+        ] {
+            assert_eq!(app.ui_shell.dispatch(&event, &mut context), Some(expected));
+        }
+        let (px, py) = (932.0, 148.0);
+        assert_ne!(
+            app.ui_shell
+                .dispatch(&Event::MouseDown { px, py, button: MouseButton::Left }, &mut context),
+            Some(dismiss.clone()),
+        );
+        assert_eq!(
+            app.ui_shell
+                .dispatch(&Event::MouseUp { px, py, button: MouseButton::Left }, &mut context),
+            Some(dismiss),
+        );
+    }
 
     fn has_direct_sync_controller_field_access(compact_source: &str) -> bool {
         let sync_controller_field = ["self.sync_", "controller"].concat();
