@@ -4719,3 +4719,63 @@ fn sync_followup_redraw_to_pacer_requeues_pending_redraw_without_dropping_tick()
     app.sync_followup_redraw_to_pacer(start + Duration::from_millis(25));
     assert!(app.window_runtime.frame_pacer.take_tick(start + Duration::from_millis(45), false));
 }
+
+#[test]
+fn markdown_tab_applies_vertical_scrollbar_drag_action() {
+    let directory = tempfile::tempdir().expect("markdown fixture directory should exist");
+    let path = directory.path().join("long_doc.md");
+    let contents = (0..180)
+        .map(|idx| {
+            format!("## Heading {idx}\n\nParagraph {idx} with enough text for scrolling.\n\n")
+        })
+        .collect::<String>();
+    std::fs::write(&path, contents).expect("markdown fixture should be written");
+    let paths = NotoraPaths::from_config_directory(directory.path().join("notora"))
+        .expect("test should create isolated product paths");
+    let mut app = NotoraRuntime::with_paths(paths).expect("test runtime should initialize");
+    app.receive_system_open_paths(vec![path]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let tab_id = loop {
+        app.drain_product_events();
+        if let Some(identity) = app.state().library.selected_card
+            && let Some(tab_id) = app.document_tab_for(identity)
+        {
+            break tab_id;
+        }
+        assert!(Instant::now() < deadline, "external markdown fixture should open promptly");
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    app.set_window_size(1200, 800);
+    app.render().expect("headless markdown frame should record painted bounds");
+    let bounds = app.shell_layout().editor_body_rect;
+    let mut shaper = shaping::Shaper::new().expect("markdown scrollbar test requires fonts");
+    let _ = app
+        .document_runtime
+        .editor_runtime
+        .tab_session_mut(tab_id)
+        .expect("markdown tab must stay active")
+        .render_plugin(bounds, &ui::theme::test_theme(), &mut shaper, 1.0);
+    app.render().expect("headless markdown frame should sync scrollbar input");
+
+    let scrollbar_input = app
+        .editor_runtime_mut()
+        .active_editor_scrollbars_input()
+        .expect("long markdown document must expose active scrollbar input");
+    assert!(scrollbar_input.vertical.is_some());
+
+    let outcome = app.editor_runtime_mut().apply_active_scrollbar_action(
+        ui::canvas_scrollbars::CanvasScrollbarsAction {
+            axis: ui::canvas::CanvasAxis::Vertical,
+            action: ui::scrollbar::ScrollbarAction::DragTo(420.0),
+        },
+    );
+    assert!(outcome.shell_effect.redraw);
+    let scroll_y = app
+        .document_runtime
+        .editor()
+        .tab_session(tab_id)
+        .expect("markdown tab must stay active")
+        .scroll_y();
+    assert!((scroll_y - 420.0).abs() < 0.01, "expected scroll_y=420.0, got {scroll_y}");
+}

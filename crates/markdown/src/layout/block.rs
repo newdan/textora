@@ -123,6 +123,385 @@ pub(in crate::layout::block) fn layout_doc_with_options(
     }
 }
 
+pub(crate) struct EstimatedDocLayout {
+    pub(crate) positions: Vec<f32>,
+    pub(crate) heights: Vec<f32>,
+    pub(crate) total_height: f32,
+}
+
+struct EstimationCursor<'a> {
+    doc: &'a dyn textora_core::document::DocView,
+    style: &'a MarkdownStyle,
+    viewport_w: f32,
+    y: f32,
+    indent: f32,
+    previous_spacing_block: Option<super::spacing::BlockSpacing>,
+    font_size_override: Option<f32>,
+    list_depth: usize,
+    positions: Vec<f32>,
+    heights: Vec<f32>,
+}
+
+impl<'a> EstimationCursor<'a> {
+    fn available_width(&self) -> f32 {
+        (self.viewport_w - self.indent).max(20.0)
+    }
+
+    fn advance_to_block(&mut self, next: super::spacing::BlockSpacing) {
+        let gap = self.previous_spacing_block.map_or_else(
+            || super::spacing::document_start_gap(next, self.style),
+            |previous| super::spacing::resolve_block_gap(previous, next, self.style),
+        );
+        self.y += gap;
+    }
+
+    fn finish_block(&mut self, block: super::spacing::BlockSpacing) {
+        self.previous_spacing_block = Some(block);
+    }
+
+    fn finish_document_spacing(&mut self) {
+        if let Some(last_block) = self.previous_spacing_block {
+            self.y += super::spacing::document_end_gap(last_block, self.style);
+        }
+    }
+
+    fn push_block(&mut self, h: f32, record_top_level: bool) {
+        if record_top_level {
+            self.positions.push(self.y);
+            self.heights.push(h);
+        }
+        self.y += h;
+    }
+}
+
+pub(crate) fn estimate_doc_layout(
+    blocks: &[BlockNode],
+    style: &MarkdownStyle,
+    viewport_w: f32,
+    text_doc: &dyn textora_core::document::DocView,
+) -> EstimatedDocLayout {
+    let mut cursor = EstimationCursor {
+        doc: text_doc,
+        style,
+        viewport_w,
+        y: 0.0,
+        indent: 0.0,
+        previous_spacing_block: None,
+        font_size_override: None,
+        list_depth: 0,
+        positions: Vec::with_capacity(blocks.len()),
+        heights: Vec::with_capacity(blocks.len()),
+    };
+    for block in blocks {
+        estimate_block_with_placement(block, &mut cursor, BlockPlacement::InFlow, true);
+    }
+    cursor.finish_document_spacing();
+    EstimatedDocLayout {
+        positions: cursor.positions,
+        heights: cursor.heights,
+        total_height: cursor.y,
+    }
+}
+
+fn estimate_block_with_placement(
+    block: &BlockNode,
+    cursor: &mut EstimationCursor<'_>,
+    placement: BlockPlacement,
+    record_top_level: bool,
+) -> bool {
+    let Some(spacing_block) = super::spacing::BlockSpacing::from_block_kind(&block.kind) else {
+        let mut next_placement = placement;
+        let mut produced_output = false;
+        for child in &block.children {
+            if estimate_block_with_placement(child, cursor, next_placement, record_top_level) {
+                next_placement = BlockPlacement::InFlow;
+                produced_output = true;
+            }
+        }
+        return produced_output;
+    };
+    if matches!(placement, BlockPlacement::InFlow) {
+        cursor.advance_to_block(spacing_block);
+    }
+    let height = estimate_block_content_height(block, cursor);
+    cursor.push_block(height, record_top_level);
+    cursor.finish_block(spacing_block);
+    true
+}
+
+fn estimate_block_content_height(block: &BlockNode, cursor: &mut EstimationCursor<'_>) -> f32 {
+    match &block.kind {
+        BlockKind::Container | BlockKind::TableRow_ | BlockKind::TableCell_ { .. } => {
+            unreachable!("transparent containers are handled before content estimation")
+        }
+        BlockKind::Paragraph | BlockKind::DisplayMath => {
+            let font_size = cursor.font_size_override.unwrap_or(cursor.style.body_font_size);
+            estimate_text_block_height(block, cursor, font_size)
+        }
+        BlockKind::Heading { level } => {
+            let idx = (*level as usize).saturating_sub(1).min(5);
+            let font_size = cursor.style.heading_font_sizes[idx];
+            estimate_text_block_height(block, cursor, font_size)
+        }
+        BlockKind::CodeBlock { .. } => estimate_code_block_height(block, cursor),
+        BlockKind::BlockQuote => estimate_quote_block_height(block, cursor),
+        BlockKind::ListItem { .. } => estimate_list_item_height(block, cursor),
+        BlockKind::TableWrapper { columns, .. } => estimate_table_height(
+            block,
+            *columns,
+            cursor.available_width(),
+            cursor.style,
+            cursor.doc,
+        ),
+        BlockKind::HorizontalRule => cursor.style.rule_thickness,
+        BlockKind::MetadataBlock => estimate_metadata_block_height(block, cursor.style),
+    }
+}
+
+fn estimate_text_block_height(
+    block: &BlockNode,
+    cursor: &EstimationCursor<'_>,
+    font_size: f32,
+) -> f32 {
+    let line_h = if matches!(block.kind, BlockKind::Heading { .. })
+        || font_size >= cursor.style.heading_font_sizes[1]
+    {
+        font_size * HEADING_LINE_HEIGHT_RATIO
+    } else {
+        cursor.style.line_height
+    };
+    let available_w = cursor.available_width();
+    let first_line_char_is_ws = if !block.text_lines.is_empty() {
+        block
+            .text_lines
+            .first()
+            .and_then(|line| line.chars().next())
+            .is_some_and(char::is_whitespace)
+    } else {
+        let raw_lines = collect_text_lines(block, cursor.doc);
+        raw_lines.first().and_then(|line| line.chars().next()).is_some_and(char::is_whitespace)
+    };
+    let first_line_indent = estimate_paragraph_first_line_indent(
+        block,
+        cursor,
+        font_size,
+        available_w,
+        first_line_char_is_ws,
+    );
+
+    let mut total_lines = 0usize;
+    if !block.text_lines.is_empty() {
+        for (line_idx, raw) in block.text_lines.iter().enumerate() {
+            let line_indent = if line_idx == 0 { first_line_indent } else { 0.0 };
+            let styles = block.text_styles.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
+            total_lines += estimated_wrapped_line_count(
+                EstimatedLineSpec {
+                    block,
+                    line_idx,
+                    raw_text: raw,
+                    styles,
+                    max_w: available_w,
+                    font_size,
+                    first_line_indent: line_indent,
+                    text_color: cursor.style.text_color,
+                },
+                cursor.doc,
+            );
+        }
+    } else {
+        let raw_lines = collect_text_lines(block, cursor.doc);
+        for (line_idx, raw) in raw_lines.iter().enumerate() {
+            let line_indent = if line_idx == 0 { first_line_indent } else { 0.0 };
+            let styles = block.text_styles.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
+            total_lines += estimated_wrapped_line_count(
+                EstimatedLineSpec {
+                    block,
+                    line_idx,
+                    raw_text: raw,
+                    styles,
+                    max_w: available_w,
+                    font_size,
+                    first_line_indent: line_indent,
+                    text_color: cursor.style.text_color,
+                },
+                cursor.doc,
+            );
+        }
+    }
+
+    if total_lines == 0 { line_h } else { total_lines as f32 * line_h }
+}
+
+fn estimate_paragraph_first_line_indent(
+    block: &BlockNode,
+    cursor: &EstimationCursor<'_>,
+    font_size: f32,
+    available_w: f32,
+    first_line_char_is_ws: bool,
+) -> f32 {
+    if cursor.style.paragraph_first_line_indent <= 0.0
+        || !matches!(block.kind, BlockKind::Paragraph)
+        || cursor.indent != 0.0
+        || cursor.list_depth != 0
+        || cursor.font_size_override.is_some()
+        || first_line_char_is_ws
+    {
+        return 0.0;
+    }
+
+    let mut lower_line = 0;
+    let mut upper_line = cursor.doc.line_count();
+    while lower_line < upper_line {
+        let middle_line = lower_line + (upper_line - lower_line) / 2;
+        if cursor.doc.line_byte_offset(middle_line) <= block.block_range.start {
+            lower_line = middle_line + 1;
+        } else {
+            upper_line = middle_line;
+        }
+    }
+    if lower_line > 0
+        && cursor.doc.doc_line_text(lower_line - 1).chars().next().is_some_and(char::is_whitespace)
+    {
+        return 0.0;
+    }
+
+    cursor.style.paragraph_first_line_indent.min((available_w - font_size).max(0.0))
+}
+
+fn estimate_code_block_height(block: &BlockNode, cursor: &EstimationCursor<'_>) -> f32 {
+    let line_h = cursor.style.code_line_height;
+    let pad = cursor.style.code_block_padding;
+    let line_count = if empty_fenced_code_content_start(block, cursor.doc).is_some() {
+        1
+    } else if !block.text_lines.is_empty() {
+        block.text_lines.iter().map(|l| l.bytes().filter(|&b| b == b'\n').count() + 1).sum()
+    } else {
+        let raw = collect_text_lines(block, cursor.doc);
+        raw.iter().map(|l| l.bytes().filter(|&b| b == b'\n').count() + 1).sum()
+    };
+    line_count as f32 * line_h + pad * 2.0
+}
+
+fn estimate_metadata_block_height(block: &BlockNode, style: &MarkdownStyle) -> f32 {
+    let line_count: usize = block
+        .projected_lines
+        .iter()
+        .map(|projected| projected.text.bytes().filter(|&b| b == b'\n').count() + 1)
+        .sum();
+    line_count as f32 * style.code_line_height + style.code_block_padding * 2.0
+}
+
+fn estimate_quote_block_height(block: &BlockNode, cursor: &mut EstimationCursor<'_>) -> f32 {
+    let saved_indent = cursor.indent;
+    let saved_y = cursor.y;
+    let saved_font_size_override = cursor.font_size_override;
+    let saved_previous_spacing_block = cursor.previous_spacing_block.take();
+
+    cursor.indent += cursor.style.blockquote_padding;
+    cursor.y += cursor.style.blockquote_padding;
+    cursor.font_size_override = Some(cursor.style.code_font_size);
+
+    let mut child_placement = BlockPlacement::AtContentOrigin;
+    for child in &block.children {
+        if estimate_block_with_placement(child, cursor, child_placement, false) {
+            child_placement = BlockPlacement::InFlow;
+        }
+    }
+
+    let content_h = cursor.y - saved_y + cursor.style.blockquote_padding;
+    cursor.y = saved_y;
+    cursor.indent = saved_indent;
+    cursor.font_size_override = saved_font_size_override;
+    cursor.previous_spacing_block = saved_previous_spacing_block;
+    content_h
+}
+
+fn estimate_list_item_height(block: &BlockNode, cursor: &mut EstimationCursor<'_>) -> f32 {
+    let font_size = cursor.font_size_override.unwrap_or(cursor.style.body_font_size);
+    let line_h = cursor.style.line_height;
+    let saved_indent = cursor.indent;
+    let saved_y = cursor.y;
+    let current_depth = cursor.list_depth;
+    let available_w = cursor.available_width();
+
+    let mut item_lines_empty = false;
+    if !block.children.is_empty() && block.text_lines.is_empty() && block.text_styles.is_empty() {
+        item_lines_empty = true;
+    } else if block.text_lines.len() == 1 && block.text_lines[0].is_empty() {
+        cursor.y += line_h;
+    } else if !block.projected_lines.is_empty() {
+        for (line_idx, projected) in block.projected_lines.iter().enumerate() {
+            let styles = block.text_styles.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
+            let has_math = styles.iter().any(|s| s.style == crate::builder::InlineStyle::Math);
+            let n = if has_math {
+                estimated_fallback_wrapped_line_count(
+                    EstimatedLineSpec {
+                        block,
+                        line_idx,
+                        raw_text: &projected.text,
+                        styles,
+                        max_w: available_w,
+                        font_size,
+                        first_line_indent: 0.0,
+                        text_color: cursor.style.text_color,
+                    },
+                    cursor.doc,
+                )
+            } else {
+                count_fallback_wrapped_lines(&projected.text, available_w, font_size)
+            };
+            cursor.y += n as f32 * line_h;
+        }
+    } else {
+        let lines = block.lines(cursor.doc);
+        if lines.is_empty() {
+            item_lines_empty = true;
+        } else {
+            for (line_idx, line) in lines.iter().enumerate() {
+                let styles = block.text_styles.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let n = estimated_fallback_wrapped_line_count(
+                    EstimatedLineSpec {
+                        block,
+                        line_idx,
+                        raw_text: line,
+                        styles,
+                        max_w: available_w,
+                        font_size,
+                        first_line_indent: 0.0,
+                        text_color: cursor.style.text_color,
+                    },
+                    cursor.doc,
+                );
+                cursor.y += n as f32 * line_h;
+            }
+        }
+    }
+
+    cursor.indent += cursor.style.list_indent;
+    cursor.list_depth = current_depth + 1;
+    let saved_previous_spacing_block = cursor.previous_spacing_block.take();
+    let mut child_placement = BlockPlacement::AtContentOrigin;
+    for (child_index, child) in block.children.iter().enumerate() {
+        if child_index == 0
+            && !item_lines_empty
+            && let Some(child_spacing_block) = first_spacing_block(child)
+        {
+            cursor.y += super::spacing::list_item_child_gap(child_spacing_block, cursor.style);
+        }
+        if estimate_block_with_placement(child, cursor, child_placement, false) {
+            child_placement = BlockPlacement::InFlow;
+        }
+    }
+    cursor.previous_spacing_block = saved_previous_spacing_block;
+
+    let content_h = (cursor.y - saved_y).max(line_h);
+    cursor.y = saved_y;
+    cursor.indent = saved_indent;
+    cursor.list_depth = current_depth;
+    content_h
+}
+
+#[cfg(test)]
 pub(crate) fn layout_doc_for_estimation(
     blocks: &[BlockNode],
     style: &MarkdownStyle,

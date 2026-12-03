@@ -35,6 +35,9 @@ fn refresh_source_spacing_state(editor: &mut EditorRuntime) {
     let Some(mut tab) = editor.tab_session_mut(tab_id) else {
         return;
     };
+    if tab.handles_own_rendering() {
+        return;
+    }
     source_spacing::refresh(&mut tab, Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR), |document| {
         textora_markdown::typography::source_spacing_protected_ranges(&document.full_text())
     });

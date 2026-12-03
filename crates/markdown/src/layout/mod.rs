@@ -64,9 +64,14 @@ pub fn apply_deltas(y_delta: &mut [f32], height_deltas: &[(usize, f32)]) {
     if height_deltas.is_empty() {
         return;
     }
+    let start = height_deltas[0].0 + 1;
+    if start >= y_delta.len() {
+        return;
+    }
     let mut cum: f32 = 0.0;
     let mut di = 0usize;
-    for (i, delta) in y_delta.iter_mut().enumerate() {
+    for (offset, delta) in y_delta[start..].iter_mut().enumerate() {
+        let i = start + offset;
         while di < height_deltas.len() && height_deltas[di].0 < i {
             cum += height_deltas[di].1;
             di += 1;

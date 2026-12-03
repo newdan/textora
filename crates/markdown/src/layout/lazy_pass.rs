@@ -53,26 +53,24 @@ pub(in crate::layout::types) fn take_flat_line_groups<S: BlockSource>(
     let laid_out_count = layout.laid_out.len();
     let mut flat_line_groups: Vec<Option<Vec<FlatLine>>> =
         std::iter::repeat_with(|| None).take(laid_out_count).collect();
-    let published_range = if layout.viewport_range.is_empty() {
-        0..laid_out_count
-    } else {
-        layout.viewport_range.clone()
-    };
+    let published_ranges = layout.active_block_ranges();
     let mut published_lines = std::mem::take(&mut layout.flat_lines).into_iter();
 
-    for laid_index in published_range {
-        let Some(block) = layout.laid_out.get(laid_index).and_then(Option::as_ref) else {
-            continue;
-        };
-        let expected_line_count = flat_line_count(block);
-        let mut block_lines = Vec::with_capacity(expected_line_count);
-        for _ in 0..expected_line_count {
-            let Some(line) = published_lines.next() else {
-                return std::iter::repeat_with(|| None).take(laid_out_count).collect();
+    for range in published_ranges {
+        for laid_index in range {
+            let Some(block) = layout.laid_out.get(laid_index).and_then(Option::as_ref) else {
+                continue;
             };
-            block_lines.push(line);
+            let expected_line_count = flat_line_count(block);
+            let mut block_lines = Vec::with_capacity(expected_line_count);
+            for _ in 0..expected_line_count {
+                let Some(line) = published_lines.next() else {
+                    return std::iter::repeat_with(|| None).take(laid_out_count).collect();
+                };
+                block_lines.push(line);
+            }
+            flat_line_groups[laid_index] = Some(block_lines);
         }
-        flat_line_groups[laid_index] = Some(block_lines);
     }
 
     if published_lines.next().is_some() {
@@ -316,15 +314,11 @@ impl<S: BlockSource> LazyLayout<S> {
         viewport_w: f32,
         doc_view: &dyn textora_core::document::DocView,
     ) -> Self {
-        let laid_out_est = crate::layout::block::layout_doc_for_estimation(
-            source.blocks(),
-            style,
-            viewport_w,
-            doc_view,
-        );
-        let n = laid_out_est.blocks.len();
-        let estimated_heights: Vec<f32> = laid_out_est.blocks.iter().map(|b| b.rect.h).collect();
-        let estimated_positions: Vec<f32> = laid_out_est.blocks.iter().map(|b| b.rect.y).collect();
+        let laid_out_est =
+            crate::layout::block::estimate_doc_layout(source.blocks(), style, viewport_w, doc_view);
+        let n = laid_out_est.heights.len();
+        let estimated_heights = laid_out_est.heights;
+        let estimated_positions = laid_out_est.positions;
         let total_height = laid_out_est.total_height;
         let laid_to_doc = flatten_blocks(source.blocks());
         // flatten_blocks 镜像 layout_block 的输出基数（Container 与顶层
@@ -356,6 +350,8 @@ impl<S: BlockSource> LazyLayout<S> {
             layout_revision: 0,
             laid_to_doc,
             viewport_range: 0..0,
+            anchor_range: None,
+            window_scoped_projections: false,
             cached_viewport_w: viewport_w,
             source_snapshot: None,
             projected_empty_lines: Vec::new(),
@@ -402,8 +398,18 @@ impl<S: BlockSource> LazyLayout<S> {
         let mut height_deltas = Vec::new();
         let previous_visible = previous.precision_block_range(scroll_y, viewport_h);
         let estimated_visible = self.precision_block_range(scroll_y, viewport_h);
+        let estimated_anchor =
+            previous.window_scoped_projections.then(|| self.cursor_anchor_block_range()).flatten();
 
         for current_laid_index in 0..self.laid_to_doc.len() {
+            if previous.window_scoped_projections
+                && !estimated_visible.contains(&current_laid_index)
+                && !estimated_anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.contains(&current_laid_index))
+            {
+                continue;
+            }
             let current_doc_index = self.laid_to_doc[current_laid_index];
             let Some(previous_doc_index) =
                 reconcile_plan.old_index_for_unchanged_new_block(current_doc_index)
@@ -531,21 +537,35 @@ impl<S: BlockSource> LazyLayout<S> {
 
     pub fn set_selection_range(&mut self, selection_range: Option<std::ops::Range<usize>>) {
         if self.selection_range != selection_range {
-            let changed_block_starts = self
-                .source
-                .blocks()
-                .iter()
-                .filter(|block| block_tree_contains_embedded(block))
-                .filter(|block| {
-                    self.selection_range
-                        .as_ref()
-                        .is_some_and(|range| ranges_intersect_block(range, block))
-                        || selection_range
+            let mut changed_block_starts = Vec::new();
+            let blocks = self.source.blocks();
+            for range in
+                [self.selection_range.as_ref(), selection_range.as_ref()].into_iter().flatten()
+            {
+                if range.start >= range.end {
+                    continue;
+                }
+                let start_idx =
+                    blocks.partition_point(|block| block.block_range.end <= range.start);
+                for block in &blocks[start_idx..] {
+                    if block.block_range.start >= range.end {
+                        break;
+                    }
+                    if block_tree_contains_embedded(block)
+                        && (self
+                            .selection_range
                             .as_ref()
-                            .is_some_and(|range| ranges_intersect_block(range, block))
-                })
-                .map(|block| block.block_range.start)
-                .collect::<Vec<_>>();
+                            .is_some_and(|prev| ranges_intersect_block(prev, block))
+                            != selection_range
+                                .as_ref()
+                                .is_some_and(|next| ranges_intersect_block(next, block)))
+                    {
+                        changed_block_starts.push(block.block_range.start);
+                    }
+                }
+            }
+            changed_block_starts.sort_unstable();
+            changed_block_starts.dedup();
             self.invalidate_lines_for_source_bytes(changed_block_starts);
         }
         self.selection_range = selection_range;
@@ -579,23 +599,37 @@ impl<S: BlockSource> LazyLayout<S> {
     /// 含旧/新光标字节的块必须无条件失效——即使它在渲染窗口外，否则其
     /// active marker 会在光标离开后永久残留（失效只清标记，不会立即重排屏外块）。
     pub fn invalidate_lines_for_source_bytes(&mut self, bytes: impl IntoIterator<Item = usize>) {
-        let source_bytes: Vec<usize> = bytes.into_iter().collect();
+        let mut source_bytes: Vec<usize> = bytes.into_iter().collect();
         if source_bytes.is_empty() {
             return;
         }
+        source_bytes.sort_unstable();
+        source_bytes.dedup();
 
         // Invalidate the laid-out owner, including when the cursor is inside a
         // descendant such as a table cell or nested list item.
         let blocks = self.source.blocks();
         let mut invalidated_indices = Vec::new();
-        for (laid_idx, &doc_idx) in self.laid_to_doc.iter().enumerate() {
-            let Some(block) = blocks.get(doc_idx) else {
-                continue;
-            };
-            if source_bytes.iter().any(|&byte| block_contains_source_byte(block, byte)) {
-                invalidated_indices.push(laid_idx);
+        for byte in source_bytes {
+            let insertion = blocks.partition_point(|block| block.block_range.start <= byte);
+            for doc_idx in (0..insertion).rev() {
+                let block = &blocks[doc_idx];
+                if block.block_range.end < byte {
+                    break;
+                }
+                if block_contains_source_byte(block, byte) {
+                    let laid_start = self.laid_to_doc.partition_point(|&d| d < doc_idx);
+                    for (offset, &d) in self.laid_to_doc[laid_start..].iter().enumerate() {
+                        if d != doc_idx {
+                            break;
+                        }
+                        invalidated_indices.push(laid_start + offset);
+                    }
+                }
             }
         }
+        invalidated_indices.sort_unstable();
+        invalidated_indices.dedup();
 
         // Release the source borrow before clearing cached layout entries.
         for laid_idx in invalidated_indices {
@@ -751,6 +785,8 @@ impl<S: BlockSource> LazyLayout<S> {
         }
 
         self.viewport_range = new_range;
+        self.anchor_range = None;
+        self.window_scoped_projections = false;
         let _ = self.rebuild_source_projection_index();
     }
 
@@ -761,6 +797,7 @@ impl<S: BlockSource> LazyLayout<S> {
             if !keep.contains(&i) {
                 self.discard_ascii_diagrams_for_laid_index(i);
                 self.laid_out[i] = None;
+                self.precise[i] = false;
             }
         }
     }
@@ -849,9 +886,250 @@ impl<S: BlockSource> LazyLayout<S> {
         }
 
         self.viewport_range = full_range;
+        self.anchor_range = None;
+        self.window_scoped_projections = false;
         if !self.flat_lines.is_empty() {
             let _ = self.rebuild_source_projection_index();
         }
+    }
+
+    pub(crate) fn active_block_ranges(&self) -> [Range<usize>; 2] {
+        let total_blocks = self.laid_out.len();
+        if self.viewport_range.is_empty() && self.anchor_range.is_none() {
+            return [0..total_blocks, 0..0];
+        }
+        Self::merge_block_ranges(
+            self.viewport_range.clone(),
+            self.anchor_range.clone(),
+            total_blocks,
+        )
+    }
+
+    pub(crate) fn active_source_byte_ranges(&self) -> [Range<usize>; 2] {
+        let blocks = self.source.blocks();
+        let active = self.active_block_ranges();
+        let mut out = [0..0, 0..0];
+        for (slot, range) in out.iter_mut().zip(active) {
+            if range.is_empty() {
+                continue;
+            }
+            let Some(first_doc_idx) = self.laid_to_doc.get(range.start).copied() else {
+                continue;
+            };
+            let Some(last_doc_idx) = self.laid_to_doc.get(range.end - 1).copied() else {
+                continue;
+            };
+            let Some(first_block) = blocks.get(first_doc_idx) else { continue };
+            let Some(last_block) = blocks.get(last_doc_idx) else { continue };
+            let byte_start = if range.start == 0 { 0 } else { first_block.block_range.start };
+            *slot = byte_start..last_block.block_range.end;
+        }
+        out
+    }
+
+    fn merge_block_ranges(
+        viewport_range: Range<usize>,
+        anchor_range: Option<Range<usize>>,
+        total_blocks: usize,
+    ) -> [Range<usize>; 2] {
+        let vp = viewport_range.start.min(total_blocks)..viewport_range.end.min(total_blocks);
+        let anchor = anchor_range
+            .map(|range| range.start.min(total_blocks)..range.end.min(total_blocks))
+            .filter(|range| !range.is_empty());
+        match (vp.is_empty(), anchor) {
+            (true, None) => [0..0, 0..0],
+            (true, Some(anchor_range)) => [anchor_range, 0..0],
+            (false, None) => [vp, 0..0],
+            (false, Some(anchor_range)) => {
+                let (first, second) = if vp.start <= anchor_range.start {
+                    (vp, anchor_range)
+                } else {
+                    (anchor_range, vp)
+                };
+                if first.end >= second.start {
+                    [first.start..first.end.max(second.end), 0..0]
+                } else {
+                    [first, second]
+                }
+            }
+        }
+    }
+
+    fn ranges_contain(ranges: &[Range<usize>; 2], index: usize) -> bool {
+        ranges[0].contains(&index) || ranges[1].contains(&index)
+    }
+
+    pub(crate) fn laid_block_index_for_source_byte(&self, source_byte: usize) -> Option<usize> {
+        let blocks = self.source.blocks();
+        if blocks.is_empty() || self.laid_to_doc.is_empty() {
+            return None;
+        }
+        let insertion = blocks.partition_point(|block| block.block_range.start <= source_byte);
+        let doc_idx = insertion.saturating_sub(1);
+        let laid_idx = self.laid_to_doc.partition_point(|&doc| doc < doc_idx);
+        (laid_idx < self.laid_to_doc.len()).then_some(laid_idx)
+    }
+
+    pub(crate) fn block_y_for_source_byte(&self, source_byte: usize) -> Option<f32> {
+        let idx = self.laid_block_index_for_source_byte(source_byte)?;
+        let pos = self.estimated_positions.get(idx).copied()?;
+        let delta = self.y_delta.get(idx).copied().unwrap_or(0.0);
+        Some(pos + delta)
+    }
+
+    fn is_non_rule_block(&self, laid_idx: usize) -> bool {
+        self.laid_to_doc
+            .get(laid_idx)
+            .and_then(|&doc_idx| self.source.blocks().get(doc_idx))
+            .is_some_and(|block| !matches!(block.kind, crate::builder::BlockKind::HorizontalRule))
+    }
+
+    fn cursor_anchor_block_range(&self) -> Option<Range<usize>> {
+        let cursor_byte = self.edit_ctx.as_ref()?.cursor_byte;
+        let total_blocks = self.estimated_heights.len();
+        if total_blocks == 0 {
+            return None;
+        }
+        let center = self.laid_block_index_for_source_byte(cursor_byte)?;
+        let mut start = center.saturating_sub(2);
+        while start > 0 && !(start..center).any(|idx| self.is_non_rule_block(idx)) {
+            start -= 1;
+        }
+        let mut end = (center + 3).min(total_blocks);
+        while end < total_blocks && !(center + 1..end).any(|idx| self.is_non_rule_block(idx)) {
+            end += 1;
+        }
+        Some(start..end)
+    }
+
+    fn materialize_unshaped_block_at(
+        &mut self,
+        idx: usize,
+        style: &MarkdownStyle,
+        viewport_w: f32,
+        doc: &dyn textora_core::document::DocView,
+    ) -> f32 {
+        self.discard_ascii_diagrams_for_laid_index(idx);
+        let doc_idx = match self.laid_to_doc.get(idx).copied() {
+            Some(di) if di < self.source.blocks().len() => di,
+            _ => return 0.0,
+        };
+        let src_block = &self.source.blocks()[doc_idx];
+        if expands_into_multiple_laid_out_blocks(src_block) {
+            let group_deltas = self.relayout_multi_output_group(idx, style, None, None, doc);
+            if !group_deltas.is_empty() {
+                apply_deltas(&mut self.y_delta, &group_deltas);
+            }
+            return 0.0;
+        }
+        let mut ctx = crate::layout::context::LayoutCtx::new(
+            doc,
+            style,
+            viewport_w,
+            None,
+            None,
+            self.source_snapshot.as_deref().map(MarkdownSource::as_str),
+            self.edit_ctx.as_ref(),
+        );
+        ctx.selection_range = self.selection_range.as_ref();
+        ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
+        let base_y = self.estimated_positions[idx];
+        ctx.y = base_y;
+        let old_height = self.estimated_heights[idx];
+        let old_bottom = base_y + old_height;
+        layout_block_at_content_origin(src_block, &mut ctx);
+        self.ascii_diagrams.extend(std::mem::take(&mut ctx.ascii_diagrams));
+        self.embedded_images.extend(std::mem::take(&mut ctx.embedded_images));
+        if let Some(new_block) = ctx.output.into_iter().next() {
+            let new_bottom = new_block.rect.y + new_block.rect.h;
+            let delta = new_bottom - old_bottom;
+            self.estimated_heights[idx] = new_bottom - base_y;
+            self.retain_block_projections(idx, &new_block);
+            self.laid_out[idx] = Some(new_block);
+            self.precise[idx] = false;
+            self.total_height += delta;
+            delta
+        } else {
+            0.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_editor_viewport(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        style: &MarkdownStyle,
+        viewport_w: f32,
+        mut shaper: Option<&mut shaping::Shaper>,
+        highlighter: Option<&dyn crate::builder::CodeHighlighter>,
+        doc: &dyn textora_core::document::DocView,
+    ) -> Vec<(usize, f32)> {
+        self.ensure_consistent();
+        self.window_scoped_projections = true;
+        let total_blocks = self.estimated_heights.len();
+        let new_viewport_range = self.precision_block_range(scroll_y, viewport_h);
+        let new_anchor_range = self.cursor_anchor_block_range();
+        let had_previous_window = !self.viewport_range.is_empty() || self.anchor_range.is_some();
+        let old_ranges =
+            if had_previous_window { self.active_block_ranges() } else { [0..0, 0..0] };
+        let new_ranges = Self::merge_block_ranges(
+            new_viewport_range.clone(),
+            new_anchor_range.clone(),
+            total_blocks,
+        );
+
+        if had_previous_window {
+            for range in &old_ranges {
+                for i in range.clone() {
+                    if !Self::ranges_contain(&new_ranges, i) {
+                        self.discard_ascii_diagrams_for_laid_index(i);
+                        self.laid_out[i] = None;
+                        self.precise[i] = false;
+                        self.retained_block_projections[i].clear();
+                        self.reconciled_flat_lines[i] = None;
+                    }
+                }
+            }
+        }
+
+        let window_changed = !had_previous_window || old_ranges != new_ranges;
+        let mut materialized_or_updated = false;
+        let mut deltas = Vec::new();
+
+        for range in &new_ranges {
+            for i in range.clone() {
+                if let Some(active_shaper) = shaper.as_deref_mut() {
+                    if !self.precise[i] || self.laid_out[i].is_none() {
+                        let delta =
+                            self.precise_block_at(i, style, active_shaper, highlighter, doc);
+                        if delta.abs() > 0.5 {
+                            deltas.push((i, delta));
+                        }
+                        materialized_or_updated = true;
+                    }
+                } else if self.laid_out[i].is_none() {
+                    let delta = self.materialize_unshaped_block_at(i, style, viewport_w, doc);
+                    if delta.abs() > 0.5 {
+                        deltas.push((i, delta));
+                    }
+                    materialized_or_updated = true;
+                }
+            }
+        }
+
+        if !deltas.is_empty() {
+            apply_deltas(&mut self.y_delta, &deltas);
+        }
+
+        self.viewport_range = new_viewport_range;
+        self.anchor_range = new_anchor_range;
+
+        if window_changed || materialized_or_updated || self.source_projection_index.is_none() {
+            self.build_flat_lines(doc);
+        }
+
+        deltas
     }
 
     /// Ensure y_delta and precise arrays are at least as long as estimated_heights.
@@ -907,10 +1185,11 @@ impl<S: BlockSource> LazyLayout<S> {
         let range_end = scroll_y + viewport_h + buffer;
 
         let n = self.estimated_heights.len();
+        let candidate_range = self.precision_block_range(scroll_y, viewport_h);
 
         // Collect indices of blocks that need precision pass.
         let mut indices: Vec<usize> = Vec::new();
-        for i in 0..n {
+        for i in candidate_range {
             let block_top =
                 self.estimated_positions[i] + self.y_delta.get(i).copied().unwrap_or(0.0);
             let block_bottom = block_top + self.estimated_heights[i];
@@ -980,6 +1259,29 @@ impl<S: BlockSource> LazyLayout<S> {
         highlighter: Option<&dyn crate::builder::CodeHighlighter>,
         doc: &dyn textora_core::document::DocView,
     ) -> Vec<(usize, f32)> {
+        let deltas = self.refresh_precise_range_without_flat_lines(
+            scroll_y,
+            viewport_h,
+            style,
+            shaper,
+            highlighter,
+            doc,
+        );
+        if !deltas.is_empty() {
+            self.build_flat_lines(doc);
+        }
+        deltas
+    }
+
+    pub(crate) fn refresh_precise_range_without_flat_lines(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        style: &MarkdownStyle,
+        shaper: &mut shaping::Shaper,
+        highlighter: Option<&dyn crate::builder::CodeHighlighter>,
+        doc: &dyn textora_core::document::DocView,
+    ) -> Vec<(usize, f32)> {
         self.ensure_consistent();
         let mut deltas = Vec::new();
         for i in self.precision_block_range(scroll_y, viewport_h) {
@@ -997,7 +1299,6 @@ impl<S: BlockSource> LazyLayout<S> {
 
         if !deltas.is_empty() {
             apply_deltas(&mut self.y_delta, &deltas);
-            self.build_flat_lines(doc);
         }
 
         deltas

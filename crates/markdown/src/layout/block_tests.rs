@@ -2713,3 +2713,53 @@ fn content_origin_container_places_first_actual_output_at_given_y() {
     let first_bottom = ctx.output[0].rect.y + ctx.output[0].rect.h;
     assert!((ctx.output[1].rect.y - first_bottom - style.heading_spacing_bottom).abs() < 0.01);
 }
+
+#[test]
+fn estimate_doc_layout_matches_layout_doc_for_estimation_across_all_blocks() {
+    let source = concat!(
+        "---\ntitle: Test\n---\n\n",
+        "# Heading 1\n\n",
+        "## Heading 2 with enough words to wrap across multiple lines in a narrow viewport\n\n",
+        "Ordinary paragraph with **bold**, *italic*, `inline code`, [link](https://example.com), and 中文混排段落用来测试折行估算一致性。\n\n",
+        "- Item one with some longer text to wrap\n",
+        "  - Nested item two\n\n",
+        "    Nested paragraph in item\n",
+        "1. Ordered item\n\n",
+        "> Quoted text line 1\n>\n> Quoted paragraph 2 with more text to wrap\n\n",
+        "```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n",
+        "```\n```\n\n",
+        "| Col A | Col B | Col C |\n| --- | --- | --- |\n| Short | Medium cell content | Very long cell content that wraps across lines |\n\n",
+        "---\n\n",
+        "$$x^2 + y^2 = z^2$$\n\n",
+        "Inline math $a + b$ in paragraph.\n",
+    );
+    let (_, doc) = make_doc(source);
+    let mut style = default_style();
+    style.paragraph_first_line_indent = 24.0;
+    let doc_view = textora_core::document::StringDocView::new(source);
+
+    for width in [200.0, 420.0, 800.0] {
+        let expected =
+            crate::layout::block::layout_doc_for_estimation(&doc.blocks, &style, width, &doc_view);
+        let actual =
+            crate::layout::block::estimate_doc_layout(&doc.blocks, &style, width, &doc_view);
+
+        assert_eq!(actual.positions.len(), expected.blocks.len(), "width={width}");
+        assert_eq!(actual.heights.len(), expected.blocks.len(), "width={width}");
+        assert!((actual.total_height - expected.total_height).abs() < 0.01, "width={width}");
+        for (idx, block) in expected.blocks.iter().enumerate() {
+            assert!(
+                (actual.positions[idx] - block.rect.y).abs() < 0.01,
+                "position mismatch at block {idx} (width={width}): {} vs {}",
+                actual.positions[idx],
+                block.rect.y
+            );
+            assert!(
+                (actual.heights[idx] - block.rect.h).abs() < 0.01,
+                "height mismatch at block {idx} (width={width}): {} vs {}",
+                actual.heights[idx],
+                block.rect.h
+            );
+        }
+    }
+}

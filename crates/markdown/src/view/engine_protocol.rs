@@ -17,6 +17,14 @@ impl<S: BlockSource> BlockViewEngine<S> {
         self.document_layout.scroll(delta, viewport_height)
     }
 
+    pub fn restore_y(&mut self, y: f32) -> bool {
+        self.document_layout.restore_y(y)
+    }
+
+    pub fn restore_ratio(&mut self, ratio: f32) -> bool {
+        self.document_layout.restore_ratio(ratio)
+    }
+
     /// 编辑干预：Enter/Backspace/Tab/InsertText 的 markdown 感知行为。委派到
     /// [`crate::augmenter`]（2026-07-06 方案阶段 2b/2c 抽出）。
     pub fn augment_edit(
@@ -100,6 +108,14 @@ impl<S: BlockSource> ui::plugin::ScrollableView for BlockViewEngine<S> {
 
     fn scroll(&mut self, delta: f32, viewport_height: f32) -> bool {
         BlockViewEngine::scroll(self, delta, viewport_height)
+    }
+
+    fn restore_y(&mut self, y: f32) -> bool {
+        BlockViewEngine::restore_y(self, y)
+    }
+
+    fn restore_ratio(&mut self, ratio: f32) -> bool {
+        BlockViewEngine::restore_ratio(self, ratio)
     }
 }
 

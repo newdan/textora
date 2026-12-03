@@ -169,6 +169,54 @@ pub(crate) fn render_doc_with_offset_and_ascii_diagrams(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn render_lazy_blocks<S: crate::layout::BlockSource>(
+    lazy: &crate::layout::LazyLayout<S>,
+    style: &MarkdownStyle,
+    dl: &mut DrawList,
+    scroll_y: f32,
+    viewport_h: f32,
+    offset_x: f32,
+    offset_y: f32,
+    mut shaper: Option<&mut shaping::Shaper>,
+) {
+    dl.cmds.push(DrawCmd::PushClip(Rect::new(offset_x, offset_y, f32::MAX, viewport_h)));
+
+    let last_y = scroll_y + viewport_h;
+    let start = lazy.block_at_y(scroll_y).saturating_sub(1);
+    let ascii_diagrams = Some(lazy.ascii_diagrams());
+    let embedded_images = Some(lazy.embedded_images());
+
+    for i in start..lazy.laid_out.len() {
+        let block_y_delta = lazy.y_delta.get(i).copied().unwrap_or(0.0);
+        let Some(block) = lazy.laid_out[i].as_ref() else {
+            let est_y = lazy.estimated_positions.get(i).copied().unwrap_or(0.0) + block_y_delta;
+            if est_y > last_y {
+                break;
+            }
+            continue;
+        };
+        let real_y = block.rect.y + block_y_delta;
+        if real_y > last_y {
+            break;
+        }
+        render_block_with_offset(
+            block,
+            style,
+            dl,
+            scroll_y - block_y_delta,
+            viewport_h,
+            offset_x,
+            offset_y,
+            shaper.as_deref_mut(),
+            ascii_diagrams,
+            embedded_images,
+        );
+    }
+
+    dl.cmds.push(DrawCmd::PopClip);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_doc_with_offset_and_embedded(
     doc: &LaidOutDoc,
     style: &MarkdownStyle,

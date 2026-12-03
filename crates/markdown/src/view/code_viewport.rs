@@ -8,13 +8,29 @@ impl<S: BlockSource> BlockViewLayout<S> {
     pub(super) fn clip_code_highlights(&self, mut highlights: DrawList) -> DrawList {
         let Some(lazy) = &self.lazy else { return highlights };
         let mut code_viewports = Vec::new();
-        for (index, block) in lazy.laid_out.iter().enumerate() {
-            let Some(block) = block else { continue };
+        let viewport_h = self.cached_dl_viewport.1;
+        let (start, last_y) = if viewport_h > 0.0 {
+            (lazy.block_at_y(self.scroll_y).saturating_sub(1), self.scroll_y + viewport_h)
+        } else {
+            (0, f32::INFINITY)
+        };
+        for index in start..lazy.laid_out.len() {
+            let block_y_delta = lazy.y_delta.get(index).copied().unwrap_or(0.0);
+            let Some(block) = lazy.laid_out[index].as_ref() else {
+                let est_y =
+                    lazy.estimated_positions.get(index).copied().unwrap_or(0.0) + block_y_delta;
+                if est_y > last_y {
+                    break;
+                }
+                continue;
+            };
+            if block.rect.y + block_y_delta > last_y {
+                break;
+            }
             collect_code_viewports(
                 block,
                 self.cached_offset_x,
-                self.cached_offset_y - self.scroll_y
-                    + lazy.y_delta.get(index).copied().unwrap_or(0.0),
+                self.cached_offset_y - self.scroll_y + block_y_delta,
                 &mut code_viewports,
             );
         }

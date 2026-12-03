@@ -1,5 +1,25 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::view) enum LayoutMaterializationMode {
+    ViewportOnly,
+    ViewportWithCursorAnchor,
+    FullFlatLines,
+    FullPrecise,
+}
+
+impl LayoutMaterializationMode {
+    fn from_flags(full_flat_lines: bool, full_layout: bool) -> Self {
+        if full_layout {
+            Self::FullPrecise
+        } else if full_flat_lines {
+            Self::FullFlatLines
+        } else {
+            Self::ViewportOnly
+        }
+    }
+}
+
 impl Default for BlockViewEngine {
     fn default() -> Self {
         Self::new()
@@ -32,6 +52,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
             scroll_y: 0.0,
             content_height: 0.0,
             headings: Vec::new(),
+            heading_block_indices: Vec::new(),
             pending_heading_jump: None,
             pending_cursor_reveal: None,
             cursor_affinity: CursorAffinity::Downstream,
@@ -128,6 +149,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
     pub(in crate::view) fn collect_headings(&mut self) {
         self.headings.clear();
+        self.heading_block_indices.clear();
         let Some(ref lazy) = self.lazy else { return };
         let mut scanned_headings = lazy.source.headings().iter();
         for bi in 0..lazy.estimated_heights.len() {
@@ -149,6 +171,20 @@ impl<S: BlockSource> BlockViewLayout<S> {
                 .unwrap_or_default();
             let y = lazy.estimated_positions[bi] + lazy.y_delta.get(bi).copied().unwrap_or(0.0);
             self.headings.push(HeadingEntry { text, level, y_offset: y });
+            self.heading_block_indices.push(bi);
+        }
+    }
+
+    pub(in crate::view) fn update_heading_offsets(&mut self) {
+        let Some(ref lazy) = self.lazy else { return };
+        if self.headings.len() != self.heading_block_indices.len() {
+            self.collect_headings();
+            return;
+        }
+        for (heading, &bi) in self.headings.iter_mut().zip(&self.heading_block_indices) {
+            if let Some(&pos) = lazy.estimated_positions.get(bi) {
+                heading.y_offset = pos + lazy.y_delta.get(bi).copied().unwrap_or(0.0);
+            }
         }
     }
 
@@ -213,8 +249,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
         shaper: Option<&mut shaping::Shaper>,
         highlighter: &AppCodeHighlighter<'_>,
         doc_view: &dyn textora_core::document::DocView,
-        full_flat_lines: bool,
-        full_layout: bool,
+        mode: LayoutMaterializationMode,
     ) {
         self.paragraph_spacing = style.paragraph_spacing;
         let mut lazy = self.create_layout_with_view_state(doc, style, viewport_w, doc_view);
@@ -227,39 +262,56 @@ impl<S: BlockSource> BlockViewLayout<S> {
         if let Some(previous_layout) = previous_layout {
             lazy.reuse_unchanged_blocks_from(previous_layout, self.scroll_y, viewport_h);
         }
-        if full_layout {
-            // Editing mode: materialize all blocks with full shaping.
-            lazy.ensure_all_blocks(style, viewport_w, shaper, Some(highlighter), doc_view);
-        } else if full_flat_lines {
-            // WYSIWYG editing needs whole-document flat line mappings for
-            // selection/navigation, but only visible blocks need precise shaping.
-            lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
-            if let Some(s) = shaper {
-                lazy.refresh_precise_range(
+        match mode {
+            LayoutMaterializationMode::FullPrecise => {
+                // Editing mode: materialize all blocks with full shaping.
+                lazy.ensure_all_blocks(style, viewport_w, shaper, Some(highlighter), doc_view);
+                lazy.build_flat_lines(doc_view);
+            }
+            LayoutMaterializationMode::FullFlatLines => {
+                // Whole-document flat line mappings for selection/navigation,
+                // while keeping precise shaping scoped to the viewport.
+                lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
+                if let Some(s) = shaper {
+                    lazy.refresh_precise_range_without_flat_lines(
+                        self.scroll_y,
+                        viewport_h,
+                        style,
+                        s,
+                        Some(highlighter),
+                        doc_view,
+                    );
+                }
+                lazy.build_flat_lines(doc_view);
+            }
+            LayoutMaterializationMode::ViewportWithCursorAnchor => {
+                lazy.sync_editor_viewport(
                     self.scroll_y,
                     viewport_h,
                     style,
-                    s,
+                    viewport_w,
+                    shaper,
                     Some(highlighter),
                     doc_view,
                 );
             }
-        } else if let Some(s) = shaper {
-            // Preview with shaper: viewport-driven lazy layout.
-            lazy.ensure_visible(
-                self.scroll_y,
-                viewport_h,
-                style,
-                viewport_w,
-                s,
-                Some(highlighter),
-                doc_view,
-            );
-        } else {
-            // No shaper: materialize all blocks without text shaping.
-            lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
+            LayoutMaterializationMode::ViewportOnly => {
+                if let Some(s) = shaper {
+                    lazy.ensure_visible(
+                        self.scroll_y,
+                        viewport_h,
+                        style,
+                        viewport_w,
+                        s,
+                        Some(highlighter),
+                        doc_view,
+                    );
+                } else {
+                    lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
+                }
+                lazy.build_flat_lines(doc_view);
+            }
         }
-        lazy.build_flat_lines(doc_view);
         self.content_height = lazy.total_height;
         self.lazy = Some(lazy);
         self.dirty = EngineDirty::Clean;
@@ -273,11 +325,13 @@ impl<S: BlockSource> BlockViewLayout<S> {
     pub(in crate::view) fn precision_pass_on_scroll(
         &mut self,
         style: &MarkdownStyle,
-        viewport_h: f32,
+        viewport_size: (f32, f32),
         shaper: Option<&mut shaping::Shaper>,
         highlighter: &AppCodeHighlighter<'_>,
         doc_view: &dyn textora_core::document::DocView,
+        mode: LayoutMaterializationMode,
     ) {
+        let (viewport_w, viewport_h) = viewport_size;
         let scroll_anchor = self.lazy.as_ref().and_then(|lazy| {
             if lazy.estimated_heights.is_empty() {
                 return None;
@@ -288,7 +342,21 @@ impl<S: BlockSource> BlockViewLayout<S> {
             Some(BlockAnchor { block_idx: idx, offset_in_block: self.scroll_y - block_y })
         });
         let had_deltas = if let Some(ref mut lazy) = self.lazy {
-            if let Some(s) = shaper {
+            if mode == LayoutMaterializationMode::ViewportWithCursorAnchor {
+                let deltas = lazy.sync_editor_viewport(
+                    self.scroll_y,
+                    viewport_h,
+                    style,
+                    viewport_w,
+                    shaper,
+                    Some(highlighter),
+                    doc_view,
+                );
+                if !deltas.is_empty() {
+                    self.content_height = lazy.total_height;
+                }
+                !deltas.is_empty()
+            } else if let Some(s) = shaper {
                 let deltas = lazy.ensure_precise_range(
                     self.scroll_y,
                     viewport_h,
@@ -308,7 +376,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
             false
         };
         if had_deltas {
-            self.collect_headings();
+            self.update_heading_offsets();
             if let Some(idx) = self.pending_heading_jump.take() {
                 if let Some(h) = self.headings.get(idx) {
                     self.scroll_y = h.y_offset.clamp(0.0, self.content_height);
@@ -345,10 +413,38 @@ impl<S: BlockSource> BlockViewLayout<S> {
         offset_y: f32,
         style: &MarkdownStyle,
         build_doc: impl FnOnce(&MarkdownStyle) -> S,
-        mut shaper: Option<&mut shaping::Shaper>,
+        shaper: Option<&mut shaping::Shaper>,
         doc_view: &dyn textora_core::document::DocView,
         full_flat_lines: bool,
         full_layout: bool,
+    ) -> (DrawList, bool) {
+        self.render_with_mode(
+            theme,
+            viewport_w,
+            viewport_h,
+            offset_x,
+            offset_y,
+            style,
+            build_doc,
+            shaper,
+            doc_view,
+            LayoutMaterializationMode::from_flags(full_flat_lines, full_layout),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::view) fn render_with_mode(
+        &mut self,
+        theme: &Theme,
+        viewport_w: f32,
+        viewport_h: f32,
+        offset_x: f32,
+        offset_y: f32,
+        style: &MarkdownStyle,
+        build_doc: impl FnOnce(&MarkdownStyle) -> S,
+        mut shaper: Option<&mut shaping::Shaper>,
+        doc_view: &dyn textora_core::document::DocView,
+        mode: LayoutMaterializationMode,
     ) -> (DrawList, bool) {
         let perf_total_started_at = Instant::now();
         let mut perf_build_doc_us = 0;
@@ -400,8 +496,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
                 shaper.as_deref_mut(),
                 &highlighter,
                 doc_view,
-                full_flat_lines,
-                full_layout,
+                mode,
             );
             perf_rebuild_us = rebuild_started_at.elapsed().as_micros();
             self.cached_style_hash = style_hash;
@@ -413,23 +508,37 @@ impl<S: BlockSource> BlockViewLayout<S> {
             let selection_range = self.byte_selection_range().map(|(start, end)| start..end);
             if let Some(lazy) = self.lazy.as_mut() {
                 let query_precision_started_at = perf_logging_enabled().then(Instant::now);
-                if let Some(active_shaper) = shaper.as_deref_mut() {
-                    lazy.refresh_precise_range(
+                lazy.set_selection_range(selection_range);
+                if mode == LayoutMaterializationMode::ViewportWithCursorAnchor {
+                    lazy.sync_editor_viewport(
                         self.scroll_y,
                         viewport_h,
                         style,
-                        active_shaper,
+                        viewport_w,
+                        shaper.as_deref_mut(),
                         Some(&highlighter),
                         doc_view,
                     );
+                    perf_query_precision_us =
+                        query_precision_started_at.map_or(0, |start| start.elapsed().as_micros());
+                } else {
+                    if let Some(active_shaper) = shaper.as_deref_mut() {
+                        lazy.refresh_precise_range(
+                            self.scroll_y,
+                            viewport_h,
+                            style,
+                            active_shaper,
+                            Some(&highlighter),
+                            doc_view,
+                        );
+                    }
+                    perf_query_precision_us =
+                        query_precision_started_at.map_or(0, |start| start.elapsed().as_micros());
+                    let query_index_started_at = perf_logging_enabled().then(Instant::now);
+                    lazy.build_flat_lines(doc_view);
+                    perf_query_index_us =
+                        query_index_started_at.map_or(0, |start| start.elapsed().as_micros());
                 }
-                perf_query_precision_us =
-                    query_precision_started_at.map_or(0, |start| start.elapsed().as_micros());
-                let query_index_started_at = perf_logging_enabled().then(Instant::now);
-                lazy.set_selection_range(selection_range);
-                lazy.build_flat_lines(doc_view);
-                perf_query_index_us =
-                    query_index_started_at.map_or(0, |start| start.elapsed().as_micros());
                 self.content_height = lazy.total_height;
             }
             self.dirty = EngineDirty::Clean;
@@ -445,42 +554,47 @@ impl<S: BlockSource> BlockViewLayout<S> {
                 if let Some(lazy) = self.lazy.as_mut() {
                     lazy.set_edit_ctx(self.edit_ctx.clone());
                     lazy.set_selection_range(selection_range);
-                    // 2026-07-06 阶段 4b：full_layout 分支不再对整个文档重 shape，
-                    // 而是走"invalidate 视口内命中块 → ensure_all_blocks 结构性重排
-                    // （不 shape）→ refresh_precise_range 只 shape 可见范围"。
-                    // 与 full_flat_lines 分支共享同一路径，避免长文档下光标一次移动
-                    // 就把全部块都 reshape 一遍。
-                    if full_layout || full_flat_lines {
-                        // 光标块无论是否在渲染窗口内都必须失效：屏外块保持
-                        // precise 会让 active marker 永久残留（P7）。失效本身
-                        // 只清标记，重排仍由 refresh_precise_range 限定在可见范围。
-                        lazy.invalidate_lines_for_source_bytes(
-                            old_byte.into_iter().chain(std::iter::once(new_byte)),
-                        );
-                        lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
-                        lazy.refresh_precise_range(
-                            self.scroll_y,
-                            viewport_h,
-                            style,
-                            s,
-                            Some(&highlighter),
-                            doc_view,
-                        );
-                    } else {
-                        lazy.invalidate_lines_for_source_bytes(
-                            old_byte.into_iter().chain(std::iter::once(new_byte)),
-                        );
-                        lazy.ensure_visible(
-                            self.scroll_y,
-                            viewport_h,
-                            style,
-                            viewport_w,
-                            s,
-                            Some(&highlighter),
-                            doc_view,
-                        );
+                    lazy.invalidate_lines_for_source_bytes(
+                        old_byte.into_iter().chain(std::iter::once(new_byte)),
+                    );
+                    match mode {
+                        LayoutMaterializationMode::ViewportWithCursorAnchor => {
+                            lazy.sync_editor_viewport(
+                                self.scroll_y,
+                                viewport_h,
+                                style,
+                                viewport_w,
+                                Some(s),
+                                Some(&highlighter),
+                                doc_view,
+                            );
+                        }
+                        LayoutMaterializationMode::FullPrecise
+                        | LayoutMaterializationMode::FullFlatLines => {
+                            lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
+                            lazy.refresh_precise_range_without_flat_lines(
+                                self.scroll_y,
+                                viewport_h,
+                                style,
+                                s,
+                                Some(&highlighter),
+                                doc_view,
+                            );
+                            lazy.build_flat_lines(doc_view);
+                        }
+                        LayoutMaterializationMode::ViewportOnly => {
+                            lazy.ensure_visible(
+                                self.scroll_y,
+                                viewport_h,
+                                style,
+                                viewport_w,
+                                s,
+                                Some(&highlighter),
+                                doc_view,
+                            );
+                            lazy.build_flat_lines(doc_view);
+                        }
                     }
-                    lazy.build_flat_lines(doc_view);
                     self.content_height = lazy.total_height;
                 }
                 self.dirty = EngineDirty::Clean;
@@ -493,30 +607,48 @@ impl<S: BlockSource> BlockViewLayout<S> {
             let selection_range = self.byte_selection_range().map(|(start, end)| start..end);
             if let Some(lazy) = self.lazy.as_mut() {
                 lazy.set_selection_range(selection_range);
-                if full_layout || full_flat_lines {
-                    lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
-                    if let Some(active_shaper) = shaper.as_deref_mut() {
-                        lazy.refresh_precise_range(
+                match mode {
+                    LayoutMaterializationMode::ViewportWithCursorAnchor => {
+                        lazy.sync_editor_viewport(
                             self.scroll_y,
                             viewport_h,
                             style,
-                            active_shaper,
+                            viewport_w,
+                            shaper.as_deref_mut(),
                             Some(&highlighter),
                             doc_view,
                         );
                     }
-                } else if let Some(active_shaper) = shaper.as_deref_mut() {
-                    lazy.ensure_visible(
-                        self.scroll_y,
-                        viewport_h,
-                        style,
-                        viewport_w,
-                        active_shaper,
-                        Some(&highlighter),
-                        doc_view,
-                    );
+                    LayoutMaterializationMode::FullPrecise
+                    | LayoutMaterializationMode::FullFlatLines => {
+                        lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
+                        if let Some(active_shaper) = shaper.as_deref_mut() {
+                            lazy.refresh_precise_range_without_flat_lines(
+                                self.scroll_y,
+                                viewport_h,
+                                style,
+                                active_shaper,
+                                Some(&highlighter),
+                                doc_view,
+                            );
+                        }
+                        lazy.build_flat_lines(doc_view);
+                    }
+                    LayoutMaterializationMode::ViewportOnly => {
+                        if let Some(active_shaper) = shaper.as_deref_mut() {
+                            lazy.ensure_visible(
+                                self.scroll_y,
+                                viewport_h,
+                                style,
+                                viewport_w,
+                                active_shaper,
+                                Some(&highlighter),
+                                doc_view,
+                            );
+                        }
+                        lazy.build_flat_lines(doc_view);
+                    }
                 }
-                lazy.build_flat_lines(doc_view);
                 self.content_height = lazy.total_height;
             }
             self.dirty = EngineDirty::Clean;
@@ -550,10 +682,11 @@ impl<S: BlockSource> BlockViewLayout<S> {
         let precision_started_at = Instant::now();
         self.precision_pass_on_scroll(
             style,
-            viewport_h,
+            (viewport_w, viewport_h),
             shaper.as_deref_mut(),
             &highlighter,
             doc_view,
+            mode,
         );
         let perf_precision_us = precision_started_at.elapsed().as_micros();
         if self.reveal_pending_cursor(viewport_h) {
@@ -562,13 +695,9 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
         let lazy = self.lazy.as_ref().expect("lazy layout must exist after precision pass");
         let mut dl = DrawList::new();
-        let (visible, visible_yd) = lazy.materialized_blocks();
-        let block_count = lazy.source.blocks().len();
-        let flat_line_count = lazy.flat_lines.len();
-        let visible_block_count = visible.blocks.len();
         let draw_started_at = Instant::now();
-        crate::render::render_doc_with_offset_and_embedded(
-            &visible,
+        crate::render::render_lazy_blocks(
+            lazy,
             style,
             &mut dl,
             self.scroll_y,
@@ -576,9 +705,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             offset_x,
             offset_y,
             shaper,
-            &visible_yd,
-            Some(lazy.ascii_diagrams()),
-            Some(lazy.embedded_images()),
         );
         let perf_draw_us = draw_started_at.elapsed().as_micros();
         let command_count = dl.cmds.len();
@@ -590,8 +716,12 @@ impl<S: BlockSource> BlockViewLayout<S> {
         self.cached_offset_y = offset_y;
         let elapsed_us = perf_total_started_at.elapsed().as_micros();
         if should_log_perf(elapsed_us) {
+            let lazy = self.lazy.as_ref().expect("lazy layout must exist after draw");
+            let block_count = lazy.source.blocks().len();
+            let flat_line_count = lazy.flat_lines.len();
+            let visible_block_count = lazy.laid_out.iter().filter(|b| b.is_some()).count();
             eprintln!(
-                "[perf:md_engine] path={} total={}us build_doc={}us rebuild={}us cursor={}us query_precision={}us query_index={}us precision={}us draw={}us blocks={} visible_blocks={} flat_lines={} cmds={} viewport=({:.0}x{:.0}) scroll_y={:.1} full_flat={} full_layout={}",
+                "[perf:md_engine] path={} total={}us build_doc={}us rebuild={}us cursor={}us query_precision={}us query_index={}us precision={}us draw={}us blocks={} visible_blocks={} flat_lines={} cmds={} viewport=({:.0}x{:.0}) scroll_y={:.1} mode={:?}",
                 render_path,
                 elapsed_us,
                 perf_build_doc_us,
@@ -608,8 +738,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
                 viewport_w,
                 viewport_h,
                 self.scroll_y,
-                full_flat_lines,
-                full_layout,
+                mode,
             );
         }
         (dl, true)

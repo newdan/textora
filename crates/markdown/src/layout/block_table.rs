@@ -41,6 +41,166 @@ pub(in crate::layout::block) fn materialize_table_cell_line(
     (projected, materialized_styles)
 }
 
+pub(in crate::layout::block) fn estimate_table_height(
+    block: &BlockNode,
+    columns: usize,
+    available_w: f32,
+    style: &MarkdownStyle,
+    doc: &dyn textora_core::document::DocView,
+) -> f32 {
+    let font_size = style.body_font_size;
+    let line_h = style.line_height;
+    let pad = style.table_cell_padding;
+    let available_w = available_w.max(20.0);
+
+    let demand = estimate_column_demand(block, columns, font_size, doc);
+    const MIN_COLUMN_CHARACTERS: f32 = 3.0;
+    let min_col_w = font_size * MIN_COLUMN_CHARACTERS;
+    let column_widths = allocate_column_widths(&demand, available_w, pad, min_col_w);
+
+    let estimate_row = |cells: &[&BlockNode]| -> f32 {
+        let mut max_cell_h = 0.0f32;
+        for (ci, cell) in cells.iter().enumerate() {
+            let cell_w = column_widths.get(ci).copied().unwrap_or(0.0);
+            let cell_inner_w = (cell_w - pad * 2.0).max(1.0);
+            let mut cy = pad;
+            let (texts, text_styles) = collect_text_lines_with_styles_ref(cell, doc);
+            for (t_idx, t) in texts.iter().enumerate() {
+                let styles = text_styles.get(t_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let n = super::block_text::estimated_fallback_wrapped_line_count(
+                    super::block_text::EstimatedLineSpec {
+                        block: cell,
+                        line_idx: t_idx,
+                        raw_text: t,
+                        styles,
+                        max_w: cell_inner_w,
+                        font_size,
+                        first_line_indent: 0.0,
+                        text_color: style.text_color,
+                    },
+                    doc,
+                );
+                cy += n as f32 * line_h;
+            }
+            if cy > max_cell_h {
+                max_cell_h = cy;
+            }
+        }
+        (max_cell_h + pad).max(line_h + 4.0)
+    };
+
+    let header_cells: Vec<&BlockNode> = block
+        .children
+        .iter()
+        .filter(|c| matches!(c.kind, BlockKind::TableCell_ { is_header: true, .. }))
+        .collect();
+    let header_h = if header_cells.is_empty() { 0.0 } else { estimate_row(&header_cells) };
+
+    let mut body_rows_h = 0.0f32;
+    let mut cell_refs = Vec::with_capacity(columns);
+    for child in &block.children {
+        if !matches!(child.kind, BlockKind::TableRow_) {
+            continue;
+        }
+        cell_refs.clear();
+        cell_refs.extend(child.children.iter());
+        body_rows_h += estimate_row(&cell_refs);
+    }
+
+    header_h + body_rows_h + 4.0
+}
+
+fn collect_text_lines_with_styles_ref<'a>(
+    block: &'a BlockNode,
+    doc: &'a dyn textora_core::document::DocView,
+) -> (Vec<std::borrow::Cow<'a, str>>, &'a [Vec<StyleSpan>]) {
+    if !block.text_lines.is_empty() {
+        let lines =
+            block.text_lines.iter().map(|s| std::borrow::Cow::Borrowed(s.as_str())).collect();
+        return (lines, &block.text_styles);
+    }
+    let (lines, _) = collect_text_lines_with_styles(block, doc);
+    (lines, &[])
+}
+
+fn estimate_column_demand(
+    block: &BlockNode,
+    columns: usize,
+    font_size: f32,
+    doc: &dyn textora_core::document::DocView,
+) -> Vec<f32> {
+    let mut demand = vec![0.0f32; columns];
+    let char_est = |tok: &str| tok.chars().count() as f32 * font_size * 0.55;
+    let mut update_cell = |cell: &BlockNode, ci: usize| {
+        if !cell.text_lines.is_empty() {
+            for t in &cell.text_lines {
+                if t.is_empty() {
+                    continue;
+                }
+                let max_tok = t
+                    .split(|character: char| {
+                        character == ' ' || crate::layout::context::is_cjk_or_fullwidth(character)
+                    })
+                    .map(&char_est)
+                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or(0.0)
+                    .max(if t.chars().any(crate::layout::context::is_cjk_or_fullwidth) {
+                        font_size
+                    } else {
+                        0.0
+                    });
+                let d = max_tok.max(char_est(t) * 0.6);
+                if d > demand[ci] {
+                    demand[ci] = d;
+                }
+            }
+            return;
+        }
+        let texts = collect_text_lines(cell, doc);
+        for t in &texts {
+            if t.is_empty() {
+                continue;
+            }
+            let max_tok = t
+                .split(|character: char| {
+                    character == ' ' || crate::layout::context::is_cjk_or_fullwidth(character)
+                })
+                .map(&char_est)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(0.0)
+                .max(if t.chars().any(crate::layout::context::is_cjk_or_fullwidth) {
+                    font_size
+                } else {
+                    0.0
+                });
+            let d = max_tok.max(char_est(t) * 0.6);
+            if d > demand[ci] {
+                demand[ci] = d;
+            }
+        }
+    };
+
+    for child in &block.children {
+        if let BlockKind::TableCell_ { col, is_header: true, .. } = child.kind
+            && col < columns
+        {
+            update_cell(child, col);
+        }
+    }
+    for child in &block.children {
+        if !matches!(child.kind, BlockKind::TableRow_) {
+            continue;
+        }
+        for (ci, cell) in child.children.iter().enumerate() {
+            if ci >= columns {
+                break;
+            }
+            update_cell(cell, ci);
+        }
+    }
+    demand
+}
+
 pub(crate) fn layout_table(block: &BlockNode, ctx: &mut LayoutCtx, columns: usize) {
     let font_size = ctx.style.body_font_size;
     let line_h = ctx.style.line_height;

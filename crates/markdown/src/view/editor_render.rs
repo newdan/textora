@@ -30,7 +30,7 @@ pub(super) fn render_engine(
         None
     };
     let string_doc = textora_core::document::StringDocView::new(source);
-    let (mut dl, _) = engine.render(
+    let (mut dl, _) = engine.render_with_mode(
         theme,
         bounds.w,
         bounds.h,
@@ -48,8 +48,7 @@ pub(super) fn render_engine(
         },
         Some(shaper),
         &string_doc,
-        true,  // editing keeps whole-document flat lines for selection/navigation.
-        false, // precise shaping/highlighting stays viewport-driven for responsiveness.
+        LayoutMaterializationMode::ViewportWithCursorAnchor,
     );
     draw_empty_heading_placeholder(engine, &mut dl, bounds, &style, shaper);
     preedit::draw_standalone_preedit(engine, &mut dl, bounds, theme, shaper);
@@ -79,7 +78,13 @@ fn draw_editor_cursor(
 }
 
 fn empty_heading_block(blocks: &[crate::builder::BlockNode], cursor: usize) -> Option<(u8, usize)> {
-    for block in blocks {
+    let insertion = blocks.partition_point(|block| block.block_range.start <= cursor);
+    let candidate_indices = insertion.checked_sub(1).into_iter().chain(
+        (insertion < blocks.len() && blocks[insertion].block_range.start == cursor)
+            .then_some(insertion),
+    );
+    for idx in candidate_indices {
+        let block = &blocks[idx];
         if block.block_range.start > cursor || block.block_range.end < cursor {
             continue;
         }

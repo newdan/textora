@@ -57,7 +57,7 @@ impl ViewPlugin for NovelView {
         style.text_spacing_mode = self.engine.text_spacing_mode;
         self.engine.toc_max_depth = 3;
 
-        let (dl, _) = self.engine.render(
+        let (dl, _) = self.engine.render_with_mode(
             theme,
             bounds.w,
             bounds.h,
@@ -67,8 +67,7 @@ impl ViewPlugin for NovelView {
             |_| crate::builder::NovelStructure::scan(doc),
             Some(shaper),
             doc,
-            false,
-            false, // preview: viewport-driven layout
+            LayoutMaterializationMode::ViewportOnly,
         );
         dl
     }

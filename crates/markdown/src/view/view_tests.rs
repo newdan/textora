@@ -3526,11 +3526,16 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
         let precise_count = lazy.precise.iter().filter(|is_precise| **is_precise).count();
         let materialized_count = lazy.laid_out.iter().filter(|block| block.is_some()).count();
 
-        assert_eq!(materialized_count, lazy.estimated_heights.len());
+        assert!(
+            materialized_count > 0 && materialized_count < lazy.estimated_heights.len(),
+            "viewport-driven WYSIWYG render should only materialize viewport and anchor blocks: {materialized_count}/{}",
+            lazy.estimated_heights.len()
+        );
         assert!(!lazy.flat_lines.is_empty());
+        assert!(lazy.total_height > 1000.0);
         assert!(
             precise_count < lazy.estimated_heights.len(),
-            "full-flat WYSIWYG render should keep precise shaping viewport-scoped"
+            "viewport-driven WYSIWYG render should keep precise shaping viewport-scoped"
         );
     }
 
@@ -3578,11 +3583,12 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
         render_editor_viewport(&mut view, &doc, 800.0, 240.0);
 
         let lazy = view.engine().lazy.as_ref().expect("layout should exist");
-        let mut code_blocks = 0usize;
+        let total_code_blocks = lazy.source.blocks().len();
+        let mut materialized_code_blocks = 0usize;
         let mut highlighted_blocks = 0usize;
         for block in lazy.laid_out.iter().filter_map(|block| block.as_ref()) {
             if let crate::layout::LaidOutBlockKind::CodeBlock { lines, .. } = &block.kind {
-                code_blocks += 1;
+                materialized_code_blocks += 1;
                 if lines.iter().any(|line| !line.highlight_spans.is_empty()) {
                     highlighted_blocks += 1;
                 }
@@ -3591,8 +3597,12 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 
         assert!(highlighted_blocks > 0, "visible code blocks should be highlighted");
         assert!(
-            highlighted_blocks < code_blocks / 2,
-            "initial editor render should not highlight the whole document: {highlighted_blocks}/{code_blocks}"
+            materialized_code_blocks < total_code_blocks / 2,
+            "initial editor render should keep offscreen code blocks unmaterialized: {materialized_code_blocks}/{total_code_blocks}"
+        );
+        assert!(
+            highlighted_blocks < total_code_blocks / 2,
+            "initial editor render should not highlight the whole document: {highlighted_blocks}/{total_code_blocks}"
         );
     }
 
@@ -4479,9 +4489,14 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
             editor.set_cursor_byte(byte_offset);
             render_editor_viewport(&mut editor, &doc, width, height);
 
+            let after_focus = layout_snapshot(editor.engine());
             assert_eq!(
-                layout_snapshot(editor.engine()),
-                before_focus,
+                after_focus.1, before_focus.1,
+                "first cursor focus on physical line {line_number} must preserve total height"
+            );
+            assert_eq!(
+                &after_focus.0[..before_focus.0.len()],
+                before_focus.0.as_slice(),
                 "first cursor focus on physical line {line_number} must not reflow softbreak layout"
             );
         }
@@ -6651,6 +6666,277 @@ viebcoding 用过吗?
             "trailing ws after bold marker must advance: bx9={bx9}, bx10={bx10}, bx11={bx11}"
         );
     }
+
+    #[test]
+    fn viewport_scrolling_away_from_cursor_evicts_blocks_and_preserves_cursor_reveal() {
+        let source = (0..120)
+            .map(|idx| format!("paragraph {idx} with enough content for viewport eviction\n\n"))
+            .collect::<String>();
+        let doc = StubDoc::new(&source);
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source, 1);
+        view.set_cursor_byte(3);
+
+        render_editor_viewport(&mut view, &doc, 800.0, 120.0);
+        let initial_rect = view
+            .editable()
+            .expect("editor exposes editable")
+            .cursor_screen_rect(3)
+            .expect("initial cursor must have screen rect");
+        assert!(initial_rect.1 >= 0.0 && initial_rect.1 < 120.0);
+
+        // Scroll far away from cursor at block 0.
+        assert!(view.scrollable_mut().expect("scrollable").scroll(3000.0, 120.0));
+        render_editor_viewport(&mut view, &doc, 800.0, 120.0);
+
+        let lazy = view.engine().lazy.as_ref().expect("layout must exist");
+        let mid_idx = lazy.estimated_heights.len() / 2;
+        assert!(lazy.laid_out[mid_idx].is_none(), "middle offscreen block must be evicted");
+        assert_eq!(
+            lazy.retained_projection_count(mid_idx),
+            0,
+            "offscreen retained projections must be cleared after scrolling past"
+        );
+        let offscreen_rect = view
+            .editable()
+            .expect("editor exposes editable")
+            .cursor_screen_rect(3)
+            .expect("offscreen anchored cursor must keep its exact rect");
+        assert!(offscreen_rect.1 < -1000.0, "cursor should report offscreen y: {offscreen_rect:?}");
+
+        // Reveal cursor should bring scroll back to top.
+        assert!(view.editable_mut().expect("editable").reveal_cursor(3));
+        render_editor_viewport(&mut view, &doc, 800.0, 120.0);
+        assert!(
+            view.engine().scroll_y < 50.0,
+            "reveal_cursor must scroll back to top cursor: {}",
+            view.engine().scroll_y
+        );
+    }
+
+    #[test]
+    fn offscreen_cursor_directional_navigation_crosses_paragraphs_rules_and_tables() {
+        let mut source =
+            String::from("before rule\n\n---\n\n| ColA | ColB |\n| --- | --- |\n| r1a | r1b |\n\n");
+        for idx in 0..80 {
+            source.push_str(&format!("trailing paragraph {idx} pushing viewport far down\n\n"));
+        }
+        let doc = StubDoc::new(&source);
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source.clone(), 1);
+        let before_byte = 3;
+        view.set_cursor_byte(before_byte);
+
+        // Render top, then scroll to bottom so cursor neighborhood is offscreen.
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+        assert!(view.scrollable_mut().expect("scrollable").scroll(2500.0, 160.0));
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+
+        // Down from `before rule` across `---` into table header `ColA`.
+        let step_rule_or_header = view
+            .engine()
+            .visual_move(before_byte, MoveDirection::Down, None)
+            .expect("Down from offscreen paragraph above rule");
+        let step_next = view
+            .engine()
+            .visual_move(step_rule_or_header, MoveDirection::Down, None)
+            .expect("Down from rule/header");
+        let cola_start = source.find("ColA").expect("ColA");
+        let r1a_start = source.find("r1a").expect("r1a");
+        assert!(
+            step_rule_or_header >= cola_start || step_next >= cola_start,
+            "Down navigation must reach table across rule while viewport is scrolled away: {step_rule_or_header}, {step_next}"
+        );
+
+        let moved_right = view
+            .engine()
+            .visual_move(before_byte, MoveDirection::Right, None)
+            .expect("Right in offscreen paragraph");
+        assert_eq!(moved_right, before_byte + 1);
+        let moved_left = view
+            .engine()
+            .visual_move(moved_right, MoveDirection::Left, None)
+            .expect("Left in offscreen paragraph");
+        assert_eq!(moved_left, before_byte);
+
+        // Also navigate Up from r1a back across table header and rule.
+        view.set_cursor_byte(r1a_start + 1);
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+        let up1 = view
+            .engine()
+            .visual_move(r1a_start + 1, MoveDirection::Up, None)
+            .expect("Up from offscreen table row");
+        let up2 = view
+            .engine()
+            .visual_move(up1, MoveDirection::Up, None)
+            .expect("Up toward rule/paragraph");
+        assert!(up2 < cola_start, "Up navigation from offscreen table must reach before table");
+    }
+
+    #[test]
+    fn select_all_and_scroll_highlights_each_visited_viewport() {
+        let source = (0..80)
+            .map(|idx| format!("selectable paragraph {idx} across multiple screens\n\n"))
+            .collect::<String>();
+        let doc = StubDoc::new(&source);
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source, 1);
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+
+        assert!(view.selection_mut().expect("selection").select_all());
+        for delta in [0.0f32, 1200.0, 1200.0] {
+            if delta > 0.0 {
+                assert!(view.scrollable_mut().expect("scrollable").scroll(delta, 160.0));
+            }
+            render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+            let highlights =
+                view.selection().expect("selection").selection_highlights([1.0, 1.0, 1.0, 0.3]);
+            let fill_rects: Vec<_> = highlights
+                .cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    ui::core::paint::DrawCmd::FillRect { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !fill_rects.is_empty(),
+                "select_all must highlight visible lines after scroll delta {delta}"
+            );
+            assert!(
+                fill_rects.iter().all(|rect| rect.y + rect.h >= 0.0 && rect.y <= 160.0),
+                "highlights must remain within viewport bounds"
+            );
+        }
+    }
+
+    #[test]
+    fn source_search_highlights_in_viewport_mode_skips_offscreen_matches() {
+        let mut source = String::from("NEEDLE at top\n\n");
+        for idx in 1..60 {
+            source.push_str(&format!("filler paragraph {idx}\n\n"));
+        }
+        let bottom_needle = source.len();
+        source.push_str("NEEDLE at bottom\n\n");
+        let top_range = 0.."NEEDLE".len();
+        let bottom_range = bottom_needle..bottom_needle + "NEEDLE".len();
+
+        let doc = StubDoc::new(&source);
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source, 1);
+        view.set_cursor_byte(bottom_needle);
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+        assert!(view.scrollable_mut().expect("scrollable").scroll(3000.0, 160.0));
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+
+        let dl = view
+            .search()
+            .expect("editor provides search")
+            .source_search_highlights(ui::plugin::SourceSearchHighlightsRequest {
+                source_generation: 1,
+                matches: &[top_range, bottom_range],
+                active_idx: 1,
+                match_color: [1.0, 0.8, 0.0, 1.0],
+                inactive_color: [0.5, 0.5, 0.5, 0.5],
+            })
+            .expect("source search highlights available");
+        let rect_count = dl
+            .cmds
+            .iter()
+            .filter(|cmd| matches!(cmd, ui::core::paint::DrawCmd::FillRect { .. }))
+            .count();
+        assert_eq!(rect_count, 1, "offscreen search match must not emit highlights in viewport");
+    }
+
+    #[test]
+    fn large_mixed_markdown_initial_render_and_scroll_stay_fast_and_bounded() {
+        let pattern = concat!(
+            "## Section Heading\n\n",
+            "Paragraph with **bold**, *italic*, `code`, and 中文混排文本。\n\n",
+            "- First item\n- Second item\n\n",
+            "> Quoted line\n\n",
+            "```rust\nfn sample() { println!(\"ok\"); }\n```\n\n",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+        );
+        let source = pattern.repeat(300);
+        let doc = StubDoc::new(&source);
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source, 1);
+
+        render_editor_viewport(&mut view, &doc, 800.0, 400.0);
+        let total_blocks = view.engine().lazy.as_ref().expect("layout").estimated_heights.len();
+        assert!(total_blocks >= 1800);
+
+        for _ in 0..20 {
+            view.scrollable_mut().expect("scrollable").scroll(350.0, 400.0);
+            render_editor_viewport(&mut view, &doc, 800.0, 400.0);
+            let lazy = view.engine().lazy.as_ref().expect("layout");
+            let materialized = lazy.laid_out.iter().filter(|b| b.is_some()).count();
+            assert!(
+                materialized < 80,
+                "materialized block count must stay bounded during scrolling: {materialized}"
+            );
+        }
+        assert!(view.engine().content_height > 20_000.0);
+    }
+
+    #[test]
+    fn markdown_editor_scrollbar_restore_y_and_restore_ratio_scroll_and_render_target_viewport() {
+        let source = (0..100)
+            .map(|idx| format!("paragraph {idx} for scrollbar drag verification\n\n"))
+            .collect::<String>();
+        let doc = StubDoc::new(&source);
+
+        // 1. Pre-render restore_y should record a non-negative scroll target.
+        let mut prerender_view = MarkdownEditorView::new();
+        prerender_view.set_source(source.clone(), 1);
+        assert!(prerender_view.scrollable_mut().expect("scrollable").restore_y(180.0));
+        assert!((prerender_view.engine().scroll_y - 180.0).abs() < 0.01);
+
+        // 2. Render initial viewport at top, then drag scrollbar via restore_y.
+        let mut view = MarkdownEditorView::new();
+        view.set_source(source, 1);
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+        let content_height = view.scrollable().expect("scrollable").content_height();
+        assert!(content_height > 1000.0);
+        assert_eq!(view.engine().scroll_y, 0.0);
+
+        // Invalid values are ignored.
+        assert!(!view.scrollable_mut().expect("scrollable").restore_y(f32::NAN));
+        assert!(!view.scrollable_mut().expect("scrollable").restore_ratio(f32::NAN));
+        assert_eq!(view.engine().scroll_y, 0.0);
+
+        let target_y = 600.0;
+        assert!(
+            view.scrollable_mut().expect("scrollable").restore_y(target_y),
+            "restore_y must accept finite target scroll position"
+        );
+        assert!((view.engine().scroll_y - target_y).abs() < 0.5);
+
+        render_editor_viewport(&mut view, &doc, 800.0, 160.0);
+        assert!(
+            (view.engine().scroll_y - target_y).abs() < 40.0,
+            "rendering after restore_y must stay near target viewport instead of snapping back: {}",
+            view.engine().scroll_y
+        );
+        let lazy = view.engine().lazy.as_ref().expect("layout must exist");
+        let target_block = lazy.block_at_y(view.engine().scroll_y);
+        assert!(
+            lazy.laid_out.get(target_block).and_then(Option::as_ref).is_some(),
+            "target viewport block {target_block} must be materialized after restore_y + render"
+        );
+
+        // 3. restore_ratio(1.0) reaches bottom; restore_y(0.0) returns to top.
+        assert!(view.scrollable_mut().expect("scrollable").restore_ratio(1.0));
+        let max_scroll = (view.scrollable().expect("scrollable").content_height() - 160.0).max(0.0);
+        assert!(
+            (view.engine().scroll_y - max_scroll).abs() < 1.0,
+            "restore_ratio(1.0) must scroll to max_scroll={max_scroll}, got {}",
+            view.engine().scroll_y
+        );
+        assert!(view.scrollable_mut().expect("scrollable").restore_y(0.0));
+        assert_eq!(view.engine().scroll_y, 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -6781,8 +7067,7 @@ mod tests {
             None,
             &crate::view::AppCodeHighlighter { theme: &theme },
             &textora_core::document::StringDocView::new(text),
-            true,
-            true,
+            LayoutMaterializationMode::FullPrecise,
         );
 
         SOURCE_LINE_MAP_BUILD_COUNT.with(|count| count.set(0));

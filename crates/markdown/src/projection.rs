@@ -21,7 +21,7 @@ impl ProjectionLineIdx {
 }
 
 /// Byte offset in the Markdown source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SourceByte(usize);
 
 impl SourceByte {
@@ -34,14 +34,14 @@ impl SourceByte {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ProjectionOwnerId {
     Block { block_start: usize, logical_line: usize },
     TableCell { table_start: usize, row: usize, column: usize, logical_line: usize },
     EmptyLine { source_byte: usize },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SourceAnchor {
     pub byte: SourceByte,
     pub affinity: CursorAffinity,

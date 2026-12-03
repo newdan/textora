@@ -1,5 +1,7 @@
 //! Stateful horizontal viewports for code grids, applied before line publication.
 
+use std::ops::Range;
+
 use super::context::text_grapheme_x;
 use super::types::{LaidOutBlock, LaidOutBlockKind, LaidOutLine};
 
@@ -14,23 +16,28 @@ pub(crate) struct CodeViewport {
 pub(super) fn update(
     blocks: &mut [Option<LaidOutBlock>],
     precise: &[bool],
+    active_ranges: &[Range<usize>],
     cursor: Option<usize>,
     previous: Option<CodeViewport>,
 ) -> (Option<CodeViewport>, Vec<usize>) {
     let mut next = previous.filter(|_| cursor.is_some());
     let mut changed_indices = Vec::new();
-    for (index, (block, &is_precise)) in blocks.iter_mut().zip(precise).enumerate() {
-        // Estimation must not overwrite a viewport measured with actual font advances.
-        if !is_precise {
-            continue;
-        }
-        let Some(block) = block else { continue };
-        let (focused, changed) = update_block(block, cursor, previous);
-        if focused.is_some() {
-            next = focused;
-        }
-        if changed {
-            changed_indices.push(index);
+    for range in active_ranges {
+        let clamped_start = range.start.min(blocks.len()).min(precise.len());
+        let clamped_end = range.end.min(blocks.len()).min(precise.len());
+        for index in clamped_start..clamped_end {
+            // Estimation must not overwrite a viewport measured with actual font advances.
+            if !precise[index] {
+                continue;
+            }
+            let Some(block) = blocks[index].as_mut() else { continue };
+            let (focused, changed) = update_block(block, cursor, previous);
+            if focused.is_some() {
+                next = focused;
+            }
+            if changed {
+                changed_indices.push(index);
+            }
         }
     }
     (next, changed_indices)

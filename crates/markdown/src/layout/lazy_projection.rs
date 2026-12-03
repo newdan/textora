@@ -2,6 +2,7 @@ use super::super::source_line_map::HiddenBlockSeparator;
 use super::*;
 use crate::projection::SourceByte;
 use crate::projection::{ProjectionError, SourceAnchor, SourceProjectionIndex};
+use std::collections::{HashMap, HashSet};
 
 impl<S: BlockSource> LazyLayout<S> {
     /// Get the document block index for a given laid-out block index.
@@ -84,9 +85,11 @@ impl<S: BlockSource> LazyLayout<S> {
     /// Phase 4: only iterates blocks in `viewport_range` (visible + buffer).
     /// Blocks outside this range that are None are skipped safely.
     pub fn build_flat_lines(&mut self, _doc_view: &dyn textora_core::document::DocView) {
+        let active_ranges = self.active_block_ranges();
         let (code_viewport, changed_indices) = crate::layout::code_viewport::update(
             &mut self.laid_out,
             &self.precise,
+            &active_ranges,
             self.edit_ctx.as_ref().map(|context| context.cursor_byte),
             self.code_viewport,
         );
@@ -97,54 +100,38 @@ impl<S: BlockSource> LazyLayout<S> {
         let mut lines = Vec::new();
         let mut flat_idx = 0usize;
 
-        let vr = if self.viewport_range.is_empty() {
-            0..self.laid_out.len()
-        } else {
-            self.viewport_range.clone()
-        };
+        for range in &active_ranges {
+            for bi in range.clone() {
+                let block = match self.laid_out.get(bi).and_then(|b| b.as_ref()) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                let doc_bi = self.laid_to_doc.get(bi).copied().unwrap_or(0);
 
-        let mut current_doc_bi = 0;
-        let mut current_line_base = 0;
-
-        for bi in vr {
-            let block = match self.laid_out.get(bi).and_then(|b| b.as_ref()) {
-                Some(b) => b,
-                None => continue,
-            };
-            let doc_bi = self.laid_to_doc.get(bi).copied().unwrap_or(0);
-
-            while current_doc_bi < doc_bi {
-                if let Some(b) = self.source.blocks().get(current_doc_bi) {
-                    current_line_base +=
-                        b.line_count() + Self::count_all_descendant_lines(&b.children);
+                let y_delta = self.y_delta.get(bi).copied().unwrap_or(0.0);
+                if let Some(mut reconciled_lines) =
+                    self.reconciled_flat_lines.get_mut(bi).and_then(Option::take)
+                {
+                    for line in &mut reconciled_lines {
+                        line.flat_idx = flat_idx;
+                        line.rect.y += y_delta;
+                        flat_idx += 1;
+                    }
+                    lines.append(&mut reconciled_lines);
+                    continue;
                 }
-                current_doc_bi += 1;
+
+                let doc_block = self.source.blocks().get(doc_bi);
+
+                Self::flatten_block_into(
+                    block,
+                    y_delta,
+                    &mut lines,
+                    &mut flat_idx,
+                    doc_block,
+                    self.source_snapshot.as_deref().map(MarkdownSource::as_str),
+                );
             }
-
-            let y_delta = self.y_delta.get(bi).copied().unwrap_or(0.0);
-            if let Some(mut reconciled_lines) =
-                self.reconciled_flat_lines.get_mut(bi).and_then(Option::take)
-            {
-                for line in &mut reconciled_lines {
-                    line.flat_idx = flat_idx;
-                    line.rect.y += y_delta;
-                    flat_idx += 1;
-                }
-                lines.append(&mut reconciled_lines);
-                continue;
-            }
-
-            let doc_block = self.source.blocks().get(doc_bi);
-
-            Self::flatten_block_into(
-                block,
-                y_delta,
-                &mut lines,
-                &mut flat_idx,
-                current_line_base,
-                doc_block,
-                self.source_snapshot.as_deref().map(MarkdownSource::as_str),
-            );
         }
         self.flat_lines = lines;
         self.flat_line_revision = self
@@ -189,7 +176,33 @@ impl<S: BlockSource> LazyLayout<S> {
                 })
                 .collect::<Vec<_>>();
             source_ranges.sort_by_key(|range| range.start);
-            source.physical_lines().hidden_separators_for_rendered_lines(&source_ranges)
+            let physical_lines = source.physical_lines();
+            if !self.window_scoped_projections {
+                return physical_lines.hidden_separators_for_rendered_lines(&source_ranges);
+            }
+            let active_ranges = self.active_block_ranges();
+            let blocks = self.source.blocks();
+            let mut separators = Vec::new();
+            for range in active_ranges {
+                if range.is_empty() {
+                    continue;
+                }
+                let Some(first_doc_idx) = self.laid_to_doc.get(range.start).copied() else {
+                    continue;
+                };
+                let Some(last_doc_idx) = self.laid_to_doc.get(range.end - 1).copied() else {
+                    continue;
+                };
+                let Some(first_block) = blocks.get(first_doc_idx) else { continue };
+                let Some(last_block) = blocks.get(last_doc_idx) else { continue };
+                let byte_start = if range.start == 0 { 0 } else { first_block.block_range.start };
+                let byte_end = last_block.block_range.end;
+                separators.extend(
+                    physical_lines
+                        .hidden_separators_in_byte_range(&source_ranges, byte_start..byte_end),
+                );
+            }
+            separators
         });
         (empty_lines, hidden_separators)
     }
@@ -199,7 +212,12 @@ impl<S: BlockSource> LazyLayout<S> {
         hidden_separators: impl Iterator<Item = HiddenBlockSeparator>,
     ) {
         for separator in hidden_separators {
-            let Some(previous_line) = visual_lines
+            // `visual_lines` is sorted by `source_extent.start` ascending, so no
+            // line starting after `separator.source_range.start` can end before it.
+            let upper = visual_lines.partition_point(|projection| {
+                projection.source_extent.start <= separator.source_range.start
+            });
+            let Some(previous_line) = visual_lines[..upper]
                 .iter_mut()
                 .rev()
                 .find(|projection| projection.source_extent.end <= separator.source_range.start)
@@ -285,34 +303,53 @@ impl<S: BlockSource> LazyLayout<S> {
         &mut self,
     ) -> Result<(), ProjectionError> {
         self.validate_editable_projections()?;
-        let mut projection_candidates = self
-            .retained_visual_lines()
-            .into_iter()
-            .map(|(projection, y)| {
-                let flat_line_idx = self.flat_lines.iter().find_map(|line| {
-                    line.source_projection
-                        .as_ref()
-                        .filter(|current| Self::same_visual_line_identity(current, &projection))
-                        .map(|_| FlatLineIdx::new(line.flat_idx))
-                });
-                (projection, flat_line_idx, y)
-            })
-            .collect::<Vec<_>>();
+        let retained = self.retained_visual_lines();
+        let mut flat_line_index_by_projection: HashMap<&VisualLineProjection, FlatLineIdx> =
+            HashMap::with_capacity(self.flat_lines.len());
         for line in &self.flat_lines {
-            let Some(projection) = line.source_projection.clone() else {
-                continue;
-            };
-            let retained = projection_candidates
-                .iter()
-                .any(|(candidate, _, _)| Self::same_visual_line_identity(candidate, &projection));
-            if !retained {
-                projection_candidates.push((
-                    projection,
-                    Some(FlatLineIdx::new(line.flat_idx)),
-                    line.rect.y,
-                ));
+            if let Some(projection) = line.source_projection.as_ref() {
+                flat_line_index_by_projection
+                    .entry(projection)
+                    .or_insert(FlatLineIdx::new(line.flat_idx));
             }
         }
+        let mut seen_projections: HashSet<&VisualLineProjection> =
+            HashSet::with_capacity(retained.len() + self.flat_lines.len());
+        for (projection, _) in &retained {
+            seen_projections.insert(projection);
+        }
+        let mut extra_flat_indices = Vec::new();
+        for (idx, line) in self.flat_lines.iter().enumerate() {
+            let Some(projection) = line.source_projection.as_ref() else {
+                continue;
+            };
+            if seen_projections.insert(projection) {
+                extra_flat_indices.push(idx);
+            }
+        }
+        drop(seen_projections);
+
+        let mut projection_candidates =
+            Vec::with_capacity(retained.len() + extra_flat_indices.len());
+        for (projection, y) in retained {
+            let flat_line_idx = flat_line_index_by_projection.get(&projection).copied();
+            projection_candidates.push((projection, flat_line_idx, y));
+        }
+        drop(flat_line_index_by_projection);
+
+        for idx in extra_flat_indices {
+            let line = &self.flat_lines[idx];
+            let projection = line
+                .source_projection
+                .clone()
+                .expect("extra flat line index must carry a source projection");
+            projection_candidates.push((
+                projection,
+                Some(FlatLineIdx::new(line.flat_idx)),
+                line.rect.y,
+            ));
+        }
+
         let mut visual_lines = projection_candidates
             .iter_mut()
             .map(|(projection, _, _)| projection)
@@ -344,6 +381,12 @@ impl<S: BlockSource> LazyLayout<S> {
                 .then_with(|| left.0.source_extent.end.cmp(&right.0.source_extent.end))
                 .then_with(|| left.2.total_cmp(&right.2))
         });
+        let empty_lines_by_byte: HashMap<usize, ProjectedEmptyLine> = self
+            .projected_empty_lines
+            .iter()
+            .copied()
+            .map(|empty_line| (empty_line.source_byte, empty_line))
+            .collect();
         self.projection_flat_line_indices.clear();
         self.flat_line_projection_indices.clear();
         self.flat_line_projection_indices.resize(self.flat_lines.len(), None);
@@ -354,11 +397,7 @@ impl<S: BlockSource> LazyLayout<S> {
         {
             let projection_line_idx = ProjectionLineIdx::new(visual_line_idx);
             if let ProjectionOwnerId::EmptyLine { source_byte } = projection.owner
-                && let Some(empty_line) = self
-                    .projected_empty_lines
-                    .iter()
-                    .copied()
-                    .find(|empty_line| empty_line.source_byte == source_byte)
+                && let Some(&empty_line) = empty_lines_by_byte.get(&source_byte)
             {
                 self.projected_empty_line_geometry.insert(projection_line_idx, empty_line);
             }
@@ -378,16 +417,6 @@ impl<S: BlockSource> LazyLayout<S> {
             Self::add_document_edge_collapsed_ranges(&mut visual_lines, source_text.len());
         }
         self.publish_source_projection_index(visual_lines)
-    }
-
-    pub(in crate::layout::types) fn same_visual_line_identity(
-        left: &VisualLineProjection,
-        right: &VisualLineProjection,
-    ) -> bool {
-        left.owner == right.owner
-            && left.boundaries == right.boundaries
-            && left.source_extent == right.source_extent
-            && left.collapsed == right.collapsed
     }
 
     pub(crate) fn flat_line_for_projection(
@@ -558,8 +587,6 @@ impl<S: BlockSource> LazyLayout<S> {
     }
 
     /// Recursively flatten a block's lines into the flat array.
-    /// `block_line_base` is a unique flat index for this doc block
-    /// (total text_lines of all preceding blocks in tree-walk order).
     /// `doc_block` is the source block corresponding to `block` (for source metadata and
     /// recursive descent).
     pub(in crate::layout::types) fn flatten_block_into(
@@ -567,7 +594,6 @@ impl<S: BlockSource> LazyLayout<S> {
         y_correction: f32,
         flat: &mut Vec<FlatLine>,
         flat_idx: &mut usize,
-        block_line_base: usize,
         doc_block: Option<&crate::builder::BlockNode>,
         source_text: Option<&str>,
     ) {
@@ -581,44 +607,18 @@ impl<S: BlockSource> LazyLayout<S> {
                 }
             }
             LaidOutBlockKind::BlockQuote { blocks: sub_blocks } => {
-                let mut child_offset = block_line_base;
                 for (i, sub) in sub_blocks.iter().enumerate() {
                     let child = doc_children.and_then(|c| c.get(i));
-                    Self::flatten_block_into(
-                        sub,
-                        y_correction,
-                        flat,
-                        flat_idx,
-                        child_offset,
-                        child,
-                        source_text,
-                    );
-                    if let Some(c) = child {
-                        child_offset +=
-                            c.line_count() + Self::count_all_descendant_lines(&c.children);
-                    }
+                    Self::flatten_block_into(sub, y_correction, flat, flat_idx, child, source_text);
                 }
             }
             LaidOutBlockKind::ListItem { lines: list_lines, blocks: sub_blocks, .. } => {
                 for line in list_lines.iter() {
                     Self::push_flat_line(line, y_correction, flat, flat_idx);
                 }
-                let mut child_offset = block_line_base + list_lines.len();
                 for (i, sub) in sub_blocks.iter().enumerate() {
                     let child = doc_children.and_then(|c| c.get(i));
-                    Self::flatten_block_into(
-                        sub,
-                        y_correction,
-                        flat,
-                        flat_idx,
-                        child_offset,
-                        child,
-                        source_text,
-                    );
-                    if let Some(c) = child {
-                        child_offset +=
-                            c.line_count() + Self::count_all_descendant_lines(&c.children);
-                    }
+                    Self::flatten_block_into(sub, y_correction, flat, flat_idx, child, source_text);
                 }
             }
             LaidOutBlockKind::Table { header, rows, .. } => {

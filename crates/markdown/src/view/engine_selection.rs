@@ -16,6 +16,39 @@ impl<S: BlockSource> BlockViewLayout<S> {
         }
     }
 
+    pub fn restore_y(&mut self, y: f32) -> bool {
+        if !y.is_finite() {
+            return false;
+        }
+        self.pending_cursor_reveal = None;
+        self.pending_heading_jump = None;
+        let target = if self.content_height > 0.0 {
+            let max_scroll = if self.cached_dl_viewport.1 > 0.0 {
+                (self.content_height - self.cached_dl_viewport.1).max(0.0)
+            } else {
+                self.content_height
+            };
+            y.clamp(0.0, max_scroll)
+        } else {
+            y.max(0.0)
+        };
+        let changed = (target - self.scroll_y).abs() > f32::EPSILON;
+        self.scroll_y = target;
+        changed
+    }
+
+    pub fn restore_ratio(&mut self, ratio: f32) -> bool {
+        if !ratio.is_finite() || self.content_height <= 0.0 {
+            return false;
+        }
+        let max_scroll = if self.cached_dl_viewport.1 > 0.0 {
+            (self.content_height - self.cached_dl_viewport.1).max(0.0)
+        } else {
+            self.content_height
+        };
+        self.restore_y(ratio.clamp(0.0, 1.0) * max_scroll)
+    }
+
     // ── Selection ──
 
     pub fn hit_test(&self, px: f32, py: f32, offset_x: f32, offset_y: f32) -> Option<ViewPos> {
@@ -48,7 +81,23 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
     pub fn selected_reading_text(&self, source: &str) -> Option<String> {
         let lazy = self.lazy.as_ref()?;
-        self.sel.selected_reading_text(&lazy.flat_lines, source)
+        if let Some(selected) = self.sel.selected_reading_text(&lazy.flat_lines, source) {
+            return Some(selected);
+        }
+        let (start_byte, end_byte) = self.byte_selection_range()?;
+        let covered_by_active_lines = !lazy.window_scoped_projections
+            || lazy.active_block_ranges()[0] == (0..lazy.laid_out.len())
+            || lazy
+                .active_source_byte_ranges()
+                .iter()
+                .any(|range| range.start <= start_byte && end_byte <= range.end);
+        if covered_by_active_lines
+            && let Some((start, end)) = self.visual_range_for_byte_selection()
+        {
+            let selection = SelectionState { anchor: Some(start), cursor: Some(end) };
+            return selection.selected_reading_text(&lazy.flat_lines, source);
+        }
+        source.get(start_byte..end_byte).map(str::to_owned)
     }
 
     pub(in crate::view) fn byte_selection_range(&self) -> Option<(usize, usize)> {
@@ -81,9 +130,13 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
     pub fn selection_highlights(&self, sel_color: [f32; 4]) -> DrawList {
         let Some(ref lazy) = self.lazy else { return DrawList::new() };
-        let Some((start, end)) =
+        let has_byte_selection = self.sel_anchor_byte.is_some() && self.sel_cursor_byte.is_some();
+        let range = if has_byte_selection {
+            self.visual_range_for_byte_selection()
+        } else {
             self.sel.range().or_else(|| self.visual_range_for_byte_selection())
-        else {
+        };
+        let Some((start, end)) = range else {
             return DrawList::new();
         };
         let selection = SelectionState { anchor: Some(start), cursor: Some(end) };
@@ -309,7 +362,11 @@ impl<S: BlockSource> BlockViewEngine<S> {
 
     pub fn select_all(&mut self) {
         if let Some(lazy) = &self.document_layout.lazy {
-            self.document_layout.sel.select_all(&lazy.flat_lines);
+            if lazy.window_scoped_projections {
+                self.document_layout.sel.clear();
+            } else {
+                self.document_layout.sel.select_all(&lazy.flat_lines);
+            }
         } else if self.document_layout.edit_source.is_none() {
             return;
         }

@@ -23,14 +23,14 @@ pub(crate) struct WrappedLine {
     pub byte_end: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CollapsedBoundary {
     pub source_range: Range<usize>,
     pub upstream_grapheme: usize,
     pub downstream_grapheme: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VisualLineProjection {
     pub owner: ProjectionOwnerId,
     pub boundaries: Vec<SourceAnchor>,
@@ -110,6 +110,10 @@ pub struct LazyLayout<S: BlockSource> {
     pub(in crate::layout::types) laid_to_doc: Vec<usize>,
     /// Currently visible block range (for eviction tracking).
     pub(in crate::layout::types) viewport_range: std::ops::Range<usize>,
+    /// Optional cursor-neighborhood block range kept materialized alongside `viewport_range`.
+    pub(in crate::layout::types) anchor_range: Option<std::ops::Range<usize>>,
+    /// When true, empty-line hidden separators are collected only within active block ranges.
+    pub(crate) window_scoped_projections: bool,
     /// Cached viewport width from construction — used by precise_block_at
     /// when the block hasn't been materialized yet.
     pub(in crate::layout::types) cached_viewport_w: f32,
@@ -241,6 +245,13 @@ pub struct StyleSegment {
     pub width: f32,
     /// The inline style for this segment.
     pub style: crate::builder::InlineStyle,
+}
+
+#[cfg(test)]
+impl<S: BlockSource> LazyLayout<S> {
+    pub(crate) fn retained_projection_count(&self, block_idx: usize) -> usize {
+        self.retained_block_projections.get(block_idx).map_or(0, Vec::len)
+    }
 }
 
 #[path = "lazy_pass.rs"]

@@ -13,17 +13,25 @@ impl MarkdownEditorView {
     ) -> DrawList {
         let mut highlights = DrawList::new();
         let engine = &self.engine;
-        for (index, matched) in matches.iter().enumerate() {
+        let window_byte_ranges = engine
+            .lazy
+            .as_ref()
+            .filter(|lazy| lazy.window_scoped_projections)
+            .map(|lazy| lazy.active_source_byte_ranges());
+        let matches_sorted = window_byte_ranges.is_some()
+            && matches.windows(2).all(|pair| pair[0].start <= pair[1].start);
+
+        let mut push_match = |index: usize, matched: &Range<usize>| {
             if matched.is_empty() || self.source.get(matched.clone()).is_none() {
-                continue;
+                return;
             }
             let Some(start) = self.search_position_for_byte(SourceByte::new(matched.start), false)
             else {
-                continue;
+                return;
             };
             let Some(end) = self.search_position_for_byte(SourceByte::new(matched.end), true)
             else {
-                continue;
+                return;
             };
             let selection = SelectionState { anchor: Some(start), cursor: Some(end) };
             let color = if index == active_idx { match_color } else { inactive_color };
@@ -39,6 +47,41 @@ impl MarkdownEditorView {
                     )
                     .cmds,
             );
+        };
+
+        if let Some(byte_ranges) = window_byte_ranges {
+            if matches_sorted {
+                let mut next_min_idx = 0usize;
+                for range in byte_ranges {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let start_idx = matches[next_min_idx..]
+                        .partition_point(|m| m.end <= range.start)
+                        + next_min_idx;
+                    for (offset, matched) in matches[start_idx..].iter().enumerate() {
+                        if matched.start >= range.end {
+                            break;
+                        }
+                        let idx = start_idx + offset;
+                        push_match(idx, matched);
+                        next_min_idx = idx + 1;
+                    }
+                }
+            } else {
+                for (index, matched) in matches.iter().enumerate() {
+                    if byte_ranges
+                        .iter()
+                        .any(|r| !r.is_empty() && matched.start < r.end && r.start < matched.end)
+                    {
+                        push_match(index, matched);
+                    }
+                }
+            }
+        } else {
+            for (index, matched) in matches.iter().enumerate() {
+                push_match(index, matched);
+            }
         }
         engine.clip_code_highlights(highlights)
     }

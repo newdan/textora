@@ -36,10 +36,21 @@ impl EmbeddedRegistry {
     }
 
     pub(crate) fn remove_source_range(&mut self, source_range: &Range<usize>) {
-        self.entries.retain(|_, entry| {
-            entry.source_range.end <= source_range.start
-                || entry.source_range.start >= source_range.end
-        });
+        if self.entries.is_empty() || source_range.start >= source_range.end {
+            return;
+        }
+        let mut keys = Vec::new();
+        for (&key, entry) in self.entries.range(..source_range.end).rev() {
+            if entry.source_range.end <= source_range.start {
+                break;
+            }
+            if entry.source_range.start < source_range.end {
+                keys.push(key);
+            }
+        }
+        for key in keys {
+            self.entries.remove(&key);
+        }
     }
 
     pub(crate) fn extend(&mut self, other: Self) {

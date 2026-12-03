@@ -378,6 +378,7 @@ pub struct BlockViewLayout<S: BlockSource = MarkdownDoc> {
     pub scroll_y: f32,
     pub content_height: f32,
     pub(in crate::view) headings: Vec<HeadingEntry>,
+    pub(in crate::view) heading_block_indices: Vec<usize>,
     pub(in crate::view) pending_heading_jump: Option<usize>,
     pub(in crate::view) pending_cursor_reveal: Option<usize>,
     pub(in crate::view) cursor_affinity: CursorAffinity,
@@ -432,6 +433,8 @@ mod engine_protocol;
 mod engine_selection;
 mod markdown_view;
 mod novel_view;
+
+pub(in crate::view) use engine::LayoutMaterializationMode;
 
 pub use editor_view::{
     MarkdownEditorView, MarkdownEditorViewFactory, NotoraMarkdownEditorViewFactory,

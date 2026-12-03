@@ -69,7 +69,7 @@ impl MarkdownView {
         let editing = self.engine.edit_source.is_some();
         let engine = &mut self.engine;
         let string_doc = textora_core::document::StringDocView::new(source);
-        engine.render(
+        engine.render_with_mode(
             theme,
             viewport_w,
             viewport_h,
@@ -82,8 +82,7 @@ impl MarkdownView {
             },
             shaper,
             &string_doc,
-            true,  // preview still needs whole-document flat lines for selection/copy.
-            false, // precise shaping/highlighting stays viewport-driven for responsiveness.
+            LayoutMaterializationMode::FullFlatLines,
         )
     }
 

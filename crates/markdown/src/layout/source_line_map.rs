@@ -70,8 +70,21 @@ impl SourceLineMap {
         &self,
         source_ranges: &[Range<usize>],
     ) -> Vec<HiddenBlockSeparator> {
+        self.hidden_separators_in_byte_range(source_ranges, 0..usize::MAX)
+    }
+
+    pub(crate) fn hidden_separators_in_byte_range(
+        &self,
+        source_ranges: &[Range<usize>],
+        byte_range: Range<usize>,
+    ) -> Vec<HiddenBlockSeparator> {
+        let start_line =
+            self.lines.partition_point(|line| line.newline_end <= byte_range.start).max(1);
         let mut separators = Vec::new();
-        for (index, line) in self.lines.iter().enumerate().skip(1) {
+        for (index, line) in self.lines.iter().enumerate().skip(start_line) {
+            if line.start > byte_range.end {
+                break;
+            }
             let Some(run) = self.empty_runs[index] else { continue };
             if run.index_in_run != 0 || self.lines[index - 1].is_blank {
                 continue;

@@ -114,13 +114,18 @@ impl AsciiDiagramRegistry {
     }
 
     pub(crate) fn remove_source_range(&mut self, source_range: &Range<usize>) {
-        let canonical_anchors: Vec<usize> = self
-            .entries
-            .iter()
-            .filter_map(|(&canonical_anchor, entry)| {
-                ranges_intersect(&entry.source_range, source_range).then_some(canonical_anchor)
-            })
-            .collect();
+        if self.entries.is_empty() || source_range.start >= source_range.end {
+            return;
+        }
+        let mut canonical_anchors = Vec::new();
+        for (&canonical_anchor, entry) in self.entries.range(..source_range.end).rev() {
+            if entry.source_range.end <= source_range.start {
+                break;
+            }
+            if ranges_intersect(&entry.source_range, source_range) {
+                canonical_anchors.push(canonical_anchor);
+            }
+        }
 
         for canonical_anchor in canonical_anchors {
             if let Some(entry) = self.entries.remove(&canonical_anchor) {

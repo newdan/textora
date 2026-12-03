@@ -264,6 +264,118 @@ pub(in crate::layout::block) fn materialize_marker_for_projected_line(
     )
 }
 
+pub(in crate::layout::block) fn estimated_wrapped_line_count_from_graphemes(
+    grapheme_count: usize,
+    max_w: f32,
+    font_size: f32,
+    first_line_indent: f32,
+) -> usize {
+    if grapheme_count == 0 {
+        return 1;
+    }
+    let char_w = font_size * 0.55;
+    let graphemes_per_line = (max_w / char_w).max(1.0) as usize;
+    let first_line_capacity = ((max_w - first_line_indent) / char_w).max(1.0) as usize;
+    if grapheme_count <= first_line_capacity {
+        return 1;
+    }
+    1 + (grapheme_count - first_line_capacity).div_ceil(graphemes_per_line)
+}
+
+pub(in crate::layout::block) fn count_fallback_wrapped_lines(
+    text: &str,
+    max_w: f32,
+    font_size: f32,
+) -> usize {
+    let char_w = font_size * 0.55;
+    let max_bytes = ((max_w / char_w) as usize).max(10);
+    let mut line_count = 0usize;
+    for input_line in text.split('\n') {
+        if input_line.is_empty() {
+            line_count += 1;
+            continue;
+        }
+        let mut remaining = input_line;
+        while !remaining.is_empty() {
+            if remaining.len() <= max_bytes {
+                line_count += 1;
+                break;
+            }
+            let safe_end = remaining.floor_char_boundary(max_bytes);
+            let split_at = remaining[..safe_end].rfind(' ').map(|p| p + 1).unwrap_or(safe_end);
+            line_count += 1;
+            remaining = remaining[split_at..].trim_start();
+        }
+    }
+    line_count.max(1)
+}
+
+pub(in crate::layout) struct EstimatedLineSpec<'a> {
+    pub block: &'a BlockNode,
+    pub line_idx: usize,
+    pub raw_text: &'a str,
+    pub styles: &'a [StyleSpan],
+    pub max_w: f32,
+    pub font_size: f32,
+    pub first_line_indent: f32,
+    pub text_color: [f32; 4],
+}
+
+fn resolve_estimated_line_text<'a>(
+    spec: &EstimatedLineSpec<'a>,
+    doc: &dyn textora_core::document::DocView,
+) -> std::borrow::Cow<'a, str> {
+    let has_math = spec.styles.iter().any(|span| span.style == crate::builder::InlineStyle::Math);
+    if has_math {
+        let mut line_styles = spec.styles.to_vec();
+        let mut source_projection =
+            spec.block.projected_lines.get(spec.line_idx).cloned().unwrap_or_else(|| {
+                crate::projection::ProjectedText::direct(
+                    spec.raw_text,
+                    spec.block.block_range.start,
+                )
+            });
+        crate::layout::embedded::expose_failed_math(
+            &mut source_projection,
+            &mut line_styles,
+            doc,
+            spec.font_size,
+            spec.text_color,
+            true,
+            None,
+        );
+        return std::borrow::Cow::Owned(source_projection.text);
+    }
+    let text = spec
+        .block
+        .projected_lines
+        .get(spec.line_idx)
+        .map_or(spec.raw_text, |projected| projected.text.as_str());
+    std::borrow::Cow::Borrowed(text)
+}
+
+pub(in crate::layout::block) fn estimated_fallback_wrapped_line_count(
+    spec: EstimatedLineSpec<'_>,
+    doc: &dyn textora_core::document::DocView,
+) -> usize {
+    let text = resolve_estimated_line_text(&spec, doc);
+    count_fallback_wrapped_lines(&text, spec.max_w, spec.font_size)
+}
+
+pub(in crate::layout::block) fn estimated_wrapped_line_count(
+    spec: EstimatedLineSpec<'_>,
+    doc: &dyn textora_core::document::DocView,
+) -> usize {
+    let text = resolve_estimated_line_text(&spec, doc);
+    let grapheme_count = crate::grapheme_map::grapheme_count(&text);
+    estimated_wrapped_line_count_from_graphemes(
+        grapheme_count,
+        spec.max_w,
+        spec.font_size,
+        spec.first_line_indent,
+    )
+}
+
 pub(in crate::layout::block) fn estimated_visual_line_ranges(
     text: &str,
     max_w: f32,
