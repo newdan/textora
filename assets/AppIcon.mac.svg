@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <title>Textora macOS app icon</title>
-  <desc>A cyan notepad with an orange top-right bookmark ribbon, three slim horizontal lines, white page edges, and an orange back cover.</desc>
+  <desc>A cyan notepad with a warm orange top-left bookmark ribbon, three soft teal slim horizontal lines, white page edges, and an orange back cover.</desc>
 
   <defs>
     <clipPath id="notepad">
@@ -10,9 +10,9 @@
       <stop stop-color="#7AD8E9"/>
       <stop offset="1" stop-color="#43B2CC"/>
     </linearGradient>
-    <linearGradient id="bookmark" x1="726" y1="100" x2="726" y2="256" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#EB7A14"/>
-      <stop offset="1" stop-color="#C95E06"/>
+    <linearGradient id="bookmark" x1="298" y1="100" x2="298" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F28418"/>
+      <stop offset="1" stop-color="#C95C05"/>
     </linearGradient>
   </defs>
 
@@ -22,12 +22,12 @@
     <path fill="#FFF" d="M100 100H924V663C924 781 848 851 720 851H304C176 851 100 781 100 663Z"/>
     <path fill="url(#paper)" d="M100 100H924V632C924 750 848 820 720 820H304C176 820 100 750 100 632Z"/>
 
-    <path fill="url(#bookmark)" d="M686 100H766V248L726 220L686 248Z"/>
+    <path fill="url(#bookmark)" d="M248 100H348V256L298 224L248 256Z"/>
 
-    <g fill="#087794">
-      <rect x="272" y="350" width="480" height="26" rx="13"/>
-      <rect x="272" y="458" width="480" height="26" rx="13"/>
-      <rect x="272" y="566" width="480" height="26" rx="13"/>
+    <g fill="#065E77" fill-opacity="0.62">
+      <rect x="248" y="376" width="528" height="26" rx="13"/>
+      <rect x="248" y="470" width="528" height="26" rx="13"/>
+      <rect x="248" y="564" width="528" height="26" rx="13"/>
     </g>
   </g>
 </svg>
