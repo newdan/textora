@@ -119,23 +119,21 @@ enum SearchBarMode {
     FindReplace,
 }
 
-use crate::widgets::text_box::{TextBox, TextBoxIme};
+use crate::widgets::text_box::{TextBox, TextBoxChrome, TextBoxIme};
 
 const FIND_BOX_ID: WidgetId = WidgetId(0x7365_6172_6368_6669);
 const REPLACE_BOX_ID: WidgetId = WidgetId(0x7365_6172_6368_7265);
 const SEARCH_FONT_SIZE_LOGICAL: f32 = 14.0;
 const BUTTON_WIDE_GLYPH_WIDTH_LOGICAL: f32 = 14.0;
 const SEARCH_CONTROL_ICON_SIZE_LOGICAL: f32 = 14.0;
+const SEARCH_DIVIDER_HEIGHT_PX: f32 = 1.0;
 
 fn search_control_style(theme: &crate::theme::Theme) -> ButtonStyle {
     let mut style = ButtonStyle::ghost(theme.application_theme());
-    let mut foreground = theme.palette.input_fg;
-    foreground[3] *= 0.6;
-    style.foreground = foreground;
-    style.selected_foreground = theme.application_theme().accent_text;
     style.selected_background = [0.0; 4];
     style.font_size_logical = SEARCH_FONT_SIZE_LOGICAL;
     style.pad_x_logical = 0.0;
+    style.corner_radius_logical = theme.control_metrics().compact_corner_radius_logical;
     style
 }
 
@@ -193,6 +191,7 @@ impl SearchBarWidget {
 
     fn with_mode(mode: SearchBarMode) -> Self {
         let mut find_box = TextBox::with_id(FIND_BOX_ID);
+        find_box.set_chrome(TextBoxChrome::Compact);
         if mode == SearchBarMode::FindOnly {
             find_box.set_placeholder("在文档中查找…");
             find_box.set_accessibility_label(Some("文档查找".to_owned()));
@@ -204,6 +203,7 @@ impl SearchBarWidget {
         let mut replace_box = TextBox::with_id(REPLACE_BOX_ID);
         replace_box.set_placeholder("替换为…");
         replace_box.set_max_len_bytes(2048);
+        replace_box.set_chrome(TextBoxChrome::Compact);
 
         let controls = ButtonCollection::new(
             SearchControl::ALL
@@ -766,7 +766,7 @@ impl SearchBarWidget {
 
     /// Paint the find-only bar.
     fn paint_find_only(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        self.paint_shell(ctx, dpi);
+        self.paint_shell(ctx);
         self.paint_search_icon(ctx);
         self.paint_text_box_clipped(&self.find_box, self.layout.find_input_rect, ctx);
         self.paint_controls(ctx, dpi, baseline);
@@ -774,7 +774,7 @@ impl SearchBarWidget {
 
     /// Paint the find+replace bar (inline single-row layout).
     fn paint_find_replace(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        self.paint_shell(ctx, dpi);
+        self.paint_shell(ctx);
         self.paint_search_icon(ctx);
         self.paint_separator(ctx, dpi, baseline);
         self.paint_text_box_clipped(&self.find_box, self.layout.find_input_rect, ctx);
@@ -782,9 +782,14 @@ impl SearchBarWidget {
         self.paint_controls(ctx, dpi, baseline);
     }
 
-    fn paint_shell(&self, ctx: &mut PaintCtx, dpi: f32) {
-        ctx.list.fill(self.layout.pill_rect, ctx.theme.palette.input_bg);
-        ctx.list.stroke(self.layout.pill_rect, ctx.theme.palette.input_border, dpi);
+    fn paint_shell(&self, ctx: &mut PaintCtx) {
+        let row = self.rect;
+        let divider_height = SEARCH_DIVIDER_HEIGHT_PX.min(row.h);
+        ctx.list.fill(row, ctx.theme.palette.input_bg);
+        ctx.list.fill(
+            Rect::new(row.x, row.bottom() - divider_height, row.w, divider_height),
+            ctx.theme.application_theme().divider,
+        );
     }
 
     fn paint_search_icon(&self, ctx: &mut PaintCtx) {
@@ -792,8 +797,7 @@ impl SearchBarWidget {
         if icon_rect.w <= 0.0 {
             return;
         }
-        let mut icon_color = ctx.theme.palette.input_fg;
-        icon_color[3] *= 0.6;
+        let icon_color = ctx.theme.application_theme().text_secondary;
         draw_icon(ctx.list, "search", icon_rect.x, icon_rect.y, icon_rect.w, icon_color);
     }
 
@@ -902,6 +906,41 @@ mod tests {
             LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
         widget.set_rect(Rect::new(100.0, 50.0, 300.0, SEARCH_BAR_HEIGHT), &mut context);
         widget
+    }
+
+    #[test]
+    fn full_width_find_uses_compact_input_with_focus_underline() {
+        use crate::core::paint::DrawCmd;
+
+        let theme = test_theme();
+        let application = theme.application_theme();
+        let radius = theme.control_metrics().compact_corner_radius_logical;
+
+        for focused in [false, true] {
+            let search_bar = visible_find_only_bar("needle", focused, 2);
+            let field = search_bar.find_box.rect();
+            let draw_list = paint_search_bar(&search_bar);
+
+            assert!(draw_list.cmds.iter().any(|command| matches!(
+                command,
+                DrawCmd::FillRect { rect, color, radius: corner }
+                    if *rect == field && *color == application.button_surface && *corner == radius
+            )));
+            assert!(!draw_list.cmds.iter().any(|command| matches!(
+                command,
+                DrawCmd::StrokeRect { rect, .. } if *rect == field
+            )));
+            let underline =
+                Rect::new(field.x + radius, field.bottom() - 1.0, field.w - radius * 2.0, 1.0);
+            assert_eq!(
+                draw_list.cmds.iter().any(|command| matches!(
+                    command,
+                    DrawCmd::FillRect { rect, color, radius }
+                        if *rect == underline && *color == application.focus_ring && *radius == 0.0
+                )),
+                focused
+            );
+        }
     }
 
     #[test]
@@ -1619,7 +1658,7 @@ mod tests {
     }
 
     #[test]
-    fn search_shell_uses_input_fill_border_stroke_and_clips_query() {
+    fn search_shell_uses_a_bottom_divider_and_clips_query() {
         use crate::core::paint::DrawCmd;
 
         let search_bar = layout_search_bar(
@@ -1632,19 +1671,79 @@ mod tests {
         );
         let theme = test_theme();
         let draw_list = paint_search_bar(&search_bar);
+        let row = search_bar.rect;
 
         assert!(matches!(
             draw_list.cmds.first(),
-            Some(DrawCmd::FillRect { color, .. }) if *color == theme.palette.input_bg
+            Some(DrawCmd::FillRect { rect, color, radius })
+                if *rect == row && *color == theme.palette.input_bg && *radius == 0.0
         ));
         assert!(matches!(
             draw_list.cmds.get(1),
-            Some(DrawCmd::StrokeRect { color, .. }) if *color == theme.palette.input_border
+            Some(DrawCmd::FillRect { rect, color, radius })
+                if *rect == Rect::new(row.x, row.bottom() - 1.0, row.w, 1.0)
+                    && *color == theme.application_theme().divider && *radius == 0.0
         ));
         assert!(draw_list.cmds.iter().any(|command| matches!(
             command,
             DrawCmd::PushClip(rect) if *rect == search_bar.find_box.rect()
         )));
+    }
+
+    #[test]
+    fn search_inputs_use_compact_corners_and_only_underline_the_focused_field() {
+        use crate::core::paint::DrawCmd;
+
+        let theme = test_theme();
+        let application = theme.application_theme();
+        let radius = theme.control_metrics().compact_corner_radius_logical;
+        let mut search_bar = layout_search_bar(
+            480.0,
+            SearchBarSnapshot { visible: true, replace_mode: true, ..Default::default() },
+        );
+
+        for focus_replace in [false, true] {
+            search_bar.set_input(SearchBarSnapshot {
+                visible: true,
+                replace_mode: true,
+                focus_replace,
+                ..Default::default()
+            });
+            let draw_list = paint_search_bar(&search_bar);
+            let find = search_bar.find_box.rect();
+            let replace = search_bar.replace_box.rect();
+            for field in [find, replace] {
+                assert!(draw_list.cmds.iter().any(|command| matches!(
+                    command,
+                    DrawCmd::FillRect { rect, color, radius: corner }
+                        if *rect == field && *color == application.button_surface && *corner == radius
+                )));
+                assert!(!draw_list.cmds.iter().any(|command| matches!(
+                    command,
+                    DrawCmd::StrokeRect { rect, .. } if *rect == field
+                )));
+            }
+            let focused = if focus_replace { replace } else { find };
+            let underlines: Vec<_> = draw_list
+                .cmds
+                .iter()
+                .filter_map(|command| match command {
+                    DrawCmd::FillRect { rect, color, .. } if *color == application.focus_ring => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                underlines,
+                [Rect::new(
+                    focused.x + radius,
+                    focused.bottom() - 1.0,
+                    focused.w - radius * 2.0,
+                    1.0
+                )]
+            );
+        }
     }
 
     #[test]

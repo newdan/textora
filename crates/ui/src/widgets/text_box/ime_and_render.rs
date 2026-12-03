@@ -286,6 +286,10 @@ impl TextBox {
     }
 
     pub(super) fn paint_chrome(&self, ctx: &mut PaintCtx) {
+        if self.chrome == TextBoxChrome::Compact {
+            self.paint_compact_chrome(ctx);
+            return;
+        }
         let dpi = ctx.dpi;
         let corner_radius = ctx.theme.control_metrics().corner_radius_logical * dpi;
         if self.chrome == TextBoxChrome::Seamless {
@@ -310,6 +314,30 @@ impl TextBox {
         };
         let line_width = if self.focused { 1.5 * dpi } else { 1.0 * dpi };
         ctx.list.stroke_rounded(self.rect, border_color, corner_radius, line_width);
+    }
+
+    fn paint_compact_chrome(&self, ctx: &mut PaintCtx) {
+        const FOCUS_UNDERLINE_HEIGHT_LOGICAL: f32 = 1.0;
+
+        let field = self.rect;
+        let theme = ctx.theme.application_theme();
+        let radius = ctx.theme.control_metrics().compact_corner_radius_logical * ctx.dpi;
+        ctx.list.fill_rounded(field, theme.button_surface, radius);
+
+        let underline_width = field.w - 2.0 * radius;
+        if !self.focused || underline_width <= 0.0 {
+            return;
+        }
+        let underline_height = (FOCUS_UNDERLINE_HEIGHT_LOGICAL * ctx.dpi).min(field.h);
+        ctx.list.fill(
+            Rect::new(
+                field.x + radius,
+                field.bottom() - underline_height,
+                underline_width,
+                underline_height,
+            ),
+            theme.focus_ring,
+        );
     }
 
     fn display_value(&self, text: &str) -> String {

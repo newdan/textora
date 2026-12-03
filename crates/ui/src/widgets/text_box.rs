@@ -25,6 +25,8 @@ pub enum TextBoxChrome {
     #[default]
     Framed,
     Seamless,
+    /// Small inset field with an underline for keyboard focus.
+    Compact,
 }
 
 /// IME event type — received by TextBox from the parent widget.
