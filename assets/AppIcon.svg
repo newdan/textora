@@ -1,37 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="100 100 824 824" fill="none">
   <title>Textora Windows app icon</title>
-  <desc>A cyan notepad with four teal binding rings, white page edges and an orange back cover.</desc>
+  <desc>A cyan notepad with an orange top-right bookmark ribbon, three slim horizontal lines, white page edges, and an orange back cover.</desc>
 
   <defs>
-    <mask id="notepad" x="100" y="100" width="824" height="824" maskUnits="userSpaceOnUse">
-      <rect x="100" y="100" width="824" height="824" rx="152" fill="#FFF"/>
-    </mask>
-    <linearGradient id="paper" x1="512" y1="100" x2="512" y2="826" gradientUnits="userSpaceOnUse">
+    <clipPath id="notepad">
+      <rect x="100" y="100" width="824" height="824" rx="152"/>
+    </clipPath>
+    <linearGradient id="paper" x1="512" y1="100" x2="512" y2="820" gradientUnits="userSpaceOnUse">
       <stop stop-color="#7AD8E9"/>
       <stop offset="1" stop-color="#43B2CC"/>
     </linearGradient>
-    <linearGradient id="binding" x1="512" y1="120" x2="512" y2="234" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#0B7D9D"/>
-      <stop offset="1" stop-color="#05617F"/>
+    <linearGradient id="bookmark" x1="726" y1="100" x2="726" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#EB7A14"/>
+      <stop offset="1" stop-color="#C95E06"/>
     </linearGradient>
   </defs>
 
-  <g mask="url(#notepad)">
+  <g clip-path="url(#notepad)">
     <path fill="#B85A05" d="M100 100H924V924H100Z"/>
-    <rect x="100" y="-52" width="824" height="938" rx="152" fill="#D5DADC"/>
-    <rect x="100" y="-52" width="824" height="908" rx="152" fill="#FFF"/>
-    <rect x="100" y="-52" width="824" height="878" rx="152" fill="url(#paper)"/>
+    <path fill="#D5DADC" d="M100 100H924V676C924 794 848 864 720 864H304C176 864 100 794 100 676Z"/>
+    <path fill="#FFF" d="M100 100H924V663C924 781 848 851 720 851H304C176 851 100 781 100 663Z"/>
+    <path fill="url(#paper)" d="M100 100H924V632C924 750 848 820 720 820H304C176 820 100 750 100 632Z"/>
+
+    <path fill="url(#bookmark)" d="M686 100H766V248L726 220L686 248Z"/>
 
     <g fill="#087794">
-      <rect x="282" y="330" width="460" height="56" rx="20"/>
-      <rect x="282" y="484" width="460" height="56" rx="20"/>
-      <rect x="282" y="638" width="460" height="56" rx="20"/>
-    </g>
-    <g fill="url(#binding)">
-      <rect x="220" y="120" width="74" height="114" rx="37"/>
-      <rect x="390" y="120" width="74" height="114" rx="37"/>
-      <rect x="560" y="120" width="74" height="114" rx="37"/>
-      <rect x="730" y="120" width="74" height="114" rx="37"/>
+      <rect x="272" y="350" width="480" height="26" rx="13"/>
+      <rect x="272" y="458" width="480" height="26" rx="13"/>
+      <rect x="272" y="566" width="480" height="26" rx="13"/>
     </g>
   </g>
 </svg>
