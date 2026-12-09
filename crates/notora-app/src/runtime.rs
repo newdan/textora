@@ -46,7 +46,7 @@ use appkit_shell::editor_runtime::{
     EditorNotification, EditorOutcome, EditorRuntime, EditorRuntimeConfig, EditorRuntimeError,
     EditorSurfacePaint, RenderError, SurfaceFrameReport, SurfaceFrameSubmission, SurfaceSkipReason,
 };
-use appkit_shell::frame_pacer::{FrameRequest, WindowFramePacer};
+use appkit_shell::frame_pacer::WindowFramePacer;
 use appkit_shell::{DrainStart, ProductHost, ProductWakeHandle, ShellEffect, ShellEvent};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -98,59 +98,18 @@ const PRODUCT_WINDOW_TITLE: &str = "notora";
 const SHUTDOWN_SAVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_SAVE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_RUNTIME_TAB_LIMIT: usize = 12;
-#[cfg(target_os = "windows")]
-const WINDOW_ICON_SIZE: u32 = 32;
-#[cfg(target_os = "windows")]
-const TASKBAR_ICON_SIZE: u32 = 256;
-
-#[cfg(target_os = "windows")]
-fn windows_window_icons() -> (winit::window::Icon, winit::window::Icon) {
-    use image::imageops::FilterType;
-
-    let artwork = image::load_from_memory_with_format(
-        include_bytes!("../../../assets/NotoraAppIcon.ico"),
-        image::ImageFormat::Ico,
-    )
-    .expect("the embedded notora app icon must be a valid ICO image");
-    let icon_at_size = |size| {
-        let pixels = artwork.resize_exact(size, size, FilterType::Lanczos3).into_rgba8();
-        winit::window::Icon::from_rgba(pixels.into_raw(), size, size)
-            .expect("the decoded notora app icon must have valid RGBA dimensions")
-    };
-
-    (icon_at_size(WINDOW_ICON_SIZE), icon_at_size(TASKBAR_ICON_SIZE))
-}
 
 fn notora_window_attributes() -> WindowAttributes {
-    let attributes = WindowAttributes::default()
-        .with_title(PRODUCT_WINDOW_TITLE)
-        .with_decorations(!cfg!(target_os = "windows"))
+    appkit_shell::WindowChrome::Composited
+        .attributes(
+            PRODUCT_WINDOW_TITLE,
+            #[cfg(target_os = "windows")]
+            include_bytes!("../../../assets/NotoraAppIcon.ico"),
+        )
         .with_min_inner_size(LogicalSize::new(
             crate::shell::layout::MINIMUM_WINDOW_WIDTH_LOGICAL,
             crate::shell::layout::MINIMUM_WINDOW_HEIGHT_LOGICAL,
-        ));
-    #[cfg(target_os = "windows")]
-    {
-        use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-        let (window_icon, taskbar_icon) = windows_window_icons();
-        // 外窗由 DirectComposition 透明合成；精确圆角由浮点 clip 控制。
-        attributes
-            .with_window_icon(Some(window_icon))
-            .with_taskbar_icon(Some(taskbar_icon))
-            .with_no_redirection_bitmap(true)
-            .with_undecorated_shadow(false)
-            .with_corner_preference(CornerPreference::DoNotRound)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use winit::platform::macos::WindowAttributesExtMacOS;
-        attributes
-            .with_titlebar_transparent(true)
-            .with_title_hidden(true)
-            .with_fullsize_content_view(true)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    attributes
+        ))
 }
 
 #[cfg(test)]
@@ -952,7 +911,6 @@ impl NotoraRuntime {
             self.persistence_runtime.next_deadline(),
             self.next_text_cursor_blink_at(),
             self.editor_cursor_blink_phase().map(|phase| phase.next_transition_at),
-            self.window_runtime.pacing_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -990,46 +948,6 @@ impl NotoraRuntime {
 
     pub(crate) fn request_window_redraw(&mut self) {
         self.window_runtime.schedule_redraw();
-    }
-
-    fn frame_pacing_allowed(&self) -> bool {
-        !self.window_runtime.occluded && self.document_runtime.editor().window().is_some()
-    }
-
-    pub(crate) fn paced_frame_requested(&mut self, request: FrameRequest) -> bool {
-        self.frame_pacing_allowed()
-            && self.window_runtime.frame_pacer.request(request, Instant::now())
-    }
-
-    pub(crate) fn frame_due_on_tick(&mut self) -> bool {
-        self.frame_pacing_allowed()
-            && self.window_runtime.frame_pacer.take_tick(Instant::now(), false)
-    }
-
-    pub(crate) fn begin_paced_present(&mut self) -> bool {
-        self.frame_pacing_allowed() && self.window_runtime.begin_present()
-    }
-
-    pub(crate) fn finish_paced_present(&mut self) {
-        self.window_runtime.finish_present();
-    }
-
-    pub(crate) fn requeue_followup_redraw_after_present(&mut self) {
-        if self.frame_pacing_allowed() {
-            self.sync_followup_redraw_to_pacer(Instant::now());
-        }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn sync_followup_redraw_to_pacer(&mut self, now: Instant) {
-        if self.window_runtime.occluded {
-            return;
-        }
-        if self.window_runtime.has_redraw_request()
-            || self.document_runtime.editor().has_redraw_request()
-        {
-            let _ = self.window_runtime.frame_pacer.request(FrameRequest::Deferred, now);
-        }
     }
 
     pub(crate) fn stop_frame_pacing(&mut self) {
@@ -1338,14 +1256,17 @@ impl NotoraRuntime {
         self.window_runtime.set_cursor(self.document_runtime.editor(), cursor_icon);
     }
 
-    pub(crate) fn render(&mut self) -> Result<(), RenderError> {
+    pub(crate) fn render(&mut self) -> Result<bool, RenderError> {
         let started_at = self.input_latency_started_at();
         let tab = self.document_runtime.editor().active_tab_id();
         if let Some(log) = self.input_latency.as_mut() {
             log.retain_tab(tab);
         }
         let (submission, result) = match self.render_frame() {
-            Ok((_, submission)) => (submission, Ok(())),
+            Ok((_, submission)) => {
+                let presented = submission.is_some();
+                (submission, Ok(presented))
+            }
             Err(error) => (None, Err(error)),
         };
         let ime_position_started_at = started_at.map(|_| Instant::now());
@@ -3283,3 +3204,34 @@ enum ConflictReloadError {
 
 #[cfg(test)]
 mod tests;
+
+impl appkit_shell::DesktopFrames for NotoraRuntime {
+    fn pacer(&mut self) -> &mut appkit_shell::frame_pacer::WindowFramePacer {
+        &mut self.window_runtime.frame_pacer
+    }
+    fn frame_allowed(&self) -> bool {
+        !self.window_runtime.occluded && self.document_runtime.editor().window().is_some()
+    }
+    fn begin_frame(&mut self) -> bool {
+        self.window_runtime.begin_present()
+    }
+    fn draw_frame(&mut self) -> bool {
+        self.render().unwrap_or_else(|error| {
+            eprintln!("notora frame rendering failed: {error}");
+            false
+        })
+    }
+    fn finish_frame(&mut self) {
+        self.window_runtime.finish_present();
+    }
+    fn redraw_pending(&self) -> bool {
+        self.window_runtime.has_redraw_request()
+            || self.document_runtime.editor().has_redraw_request()
+    }
+    fn after_present(&mut self) {
+        if self.editor_runtime_mut().first_frame_presented() {
+            self.record_first_frame_visible();
+            self.restore_session_after_first_frame();
+        }
+    }
+}

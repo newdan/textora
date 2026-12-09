@@ -1,5 +1,6 @@
 //! 编辑区文档头部：标题草稿、时间/保存状态、星标、加密状态和删除入口。
 
+use crate::core::stack::{Align, Stack};
 use crate::core::widget::{ControlAction, TextPayload, WidgetId};
 use crate::core::{
     Event, EventCtx, KeyCode, LayoutCtx, Modifiers, MouseButton, PaintCtx, Rect, Widget,
@@ -251,30 +252,23 @@ impl Widget for EditorHeaderWidget {
             ctx,
         );
 
-        let mut right_edge = self.rect.right() - horizontal_padding;
-
+        let mut actions = Stack::Horizontal.reverse_cursor(
+            Rect::new(0.0, second_row_y, self.rect.right() - horizontal_padding, action_size),
+            action_gap,
+        );
         self.delete_rect = if self.input.delete_visible && !self.input.compact {
-            right_edge -= action_size;
-            let action_rect = Rect::new(right_edge, second_row_y, action_size, action_size);
-            right_edge -= action_gap;
-            action_rect
+            actions.push(action_size, Align::Stretch)
         } else {
             Rect::ZERO
         };
         self.star_rect = if self.input.star_enabled {
-            right_edge -= action_size;
-            let action_rect = Rect::new(right_edge, second_row_y, action_size, action_size);
-            right_edge -= action_gap;
-            action_rect
+            actions.push(action_size, Align::Stretch)
         } else {
             Rect::ZERO
         };
         self.encryption_rect = match self.input.encryption {
             EncryptionStatusInput::Encrypted | EncryptionStatusInput::Unencrypted => {
-                right_edge -= encryption_width;
-                let badge_rect = Rect::new(right_edge, second_row_y, encryption_width, action_size);
-                right_edge -= action_gap;
-                badge_rect
+                actions.push(encryption_width, Align::Stretch)
             }
             EncryptionStatusInput::Hidden => Rect::ZERO,
         };
@@ -286,7 +280,7 @@ impl Widget for EditorHeaderWidget {
             let metadata_width = ctx
                 .measure
                 .measure(&metadata_text, HEADER_META_FONT_SIZE_LOGICAL * dpi)
-                .min((right_edge - title_x).max(0.0));
+                .min((actions.position() - title_x).max(0.0));
             Rect::new(title_x, second_row_y, metadata_width, action_size)
         };
     }
@@ -825,6 +819,36 @@ mod tests {
         assert!(header.encryption_rect.w > 0.0);
         assert_eq!(header.metadata_text(), "已保存");
         assert!(header.title_box.rect().w >= 0.0);
+    }
+
+    #[test]
+    fn trailing_layout_keeps_zero_height_placeholders_only_for_visible_actions() {
+        let mut header = EditorHeaderWidget::new();
+        let theme = crate::theme::test_theme();
+        let mut measure = HeaderMeasure;
+        let mut context =
+            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
+        let width = 320.0;
+        let bounds = Rect::new(0.0, 0.0, width, 0.0);
+        let right_edge = width - crate::layout::reading_content_inset(width, context.dpi);
+
+        header.set_input(input());
+        header.set_rect(bounds, &mut context);
+
+        assert!(header.input.compact);
+        assert_eq!(header.delete_rect, Rect::ZERO);
+        assert_eq!(header.star_rect, Rect::new(right_edge, 0.0, 0.0, 0.0));
+        assert_eq!(
+            header.encryption_rect,
+            Rect::new(right_edge - HEADER_ACTION_GAP_LOGICAL, 0.0, 0.0, 0.0)
+        );
+
+        header
+            .set_input(EditorHeaderInput { encryption: EncryptionStatusInput::Hidden, ..input() });
+        header.set_rect(bounds, &mut context);
+
+        assert_eq!(header.star_rect, Rect::new(right_edge, 0.0, 0.0, 0.0));
+        assert_eq!(header.encryption_rect, Rect::ZERO);
     }
 
     #[test]

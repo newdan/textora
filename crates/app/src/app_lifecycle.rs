@@ -11,16 +11,15 @@ use appkit_shell::accessibility_adapter::{
 };
 use appkit_shell::editor_runtime::PreeditUpdate;
 use appkit_shell::editor_runtime::input_latency::InputEventKind;
-use appkit_shell::frame_pacer::{FrameRequest, WindowFramePacer, input_frame_request};
+use appkit_shell::frame_pacer::{FrameRequest, WindowFramePacer};
+use appkit_shell::window_input::scroll_delta_pixels;
 pub(crate) use appkit_shell::window_input::winit_key_to_keycode;
-use appkit_shell::window_input::{scroll_delta_pixels, ui_modifiers};
+use appkit_shell::{DesktopAppDelegate, DesktopFrames};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use winit::application::ApplicationHandler;
-use winit::event::{Ime, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::WindowId;
 
 use crate::actions::AppAction;
 use crate::input_mapper::key_to_app_command;
@@ -495,329 +494,11 @@ impl App {
         }
     }
 
-    /// Actual window event logic, wrapped in catch_unwind by the trait method.
-    fn do_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
-        let entered_at = self.platform.input_latency_enabled().then(Instant::now);
-        if matches!(&event, WindowEvent::Focused(false) | WindowEvent::Ime(Ime::Disabled))
-            && let Some(log) = self.platform.input_latency()
-        {
-            log.cancel_pending_preedit();
-        }
-        let mut changed_input = None;
-        if let Some(adapter) = self.platform.accessibility_mut()
-            && let Some(window) = self.editor_runtime.window()
-        {
-            adapter.process_window_event(window, &event);
-        }
-
-        // Poll native menu actions (non-blocking)
-        let menu_actions: Vec<MenuAction> = if let Some(native_menu) = self.native_menu() {
-            let mut actions = Vec::new();
-            while let Some(action) = native_menu.poll_action() {
-                actions.push(action);
-            }
-            actions
-        } else {
-            Vec::new()
-        };
-        for action in menu_actions {
-            if action == MenuAction::Quit {
-                self.quit_app(event_loop);
-                return;
-            }
-            self.dispatch_menu_action(action, event_loop);
-        }
-        match event {
-            WindowEvent::CloseRequested => self.close_window(event_loop),
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.editor_runtime.set_input_modifiers(modifiers.state());
-            }
-            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                changed_input = self.handle_ime_preedit(text, cursor);
-            }
-            WindowEvent::Ime(Ime::Enabled) => {
-                let dpi = self.editor_runtime.scale_factor() as f32;
-                self.ui_shell.forward_ime(
-                    ui::core::Event::ImeEnable,
-                    self.editor_runtime.theme(),
-                    dpi,
-                );
-            }
-            WindowEvent::Ime(Ime::Disabled) => {
-                self.platform.ime_cursor_area.invalidate();
-                let dpi = self.editor_runtime.scale_factor() as f32;
-                let action = self.ui_shell.forward_ime(
-                    ui::core::Event::ImeDisable,
-                    self.editor_runtime.theme(),
-                    dpi,
-                );
-                if action.is_none() {
-                    let _ = self.editor_runtime.update_preedit(
-                        self.editor_input_context(),
-                        String::new(),
-                        None,
-                    );
-                }
-                self.platform.schedule_redraw();
-            }
-
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                let dpi = self.editor_runtime.scale_factor() as f32;
-                if self.ui_shell.active_overlay_is_modal() {
-                    if let Some(route) = route_modal_ime_input(
-                        &mut self.ui_shell,
-                        ui::core::Event::ImeCommit(text),
-                        self.editor_runtime.theme(),
-                        dpi,
-                    ) {
-                        match route {
-                            ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
-                            ModalInputRoute::Redraw => self.platform.schedule_redraw(),
-                        }
-                    }
-                } else {
-                    let panel_event = ui::core::Event::ImeCommit(text.clone());
-                    if inspector_panel_consumes_ime(&self.ui_shell, &panel_event) {
-                        self.platform.schedule_redraw();
-                        return;
-                    }
-                    let action =
-                        self.ui_shell.forward_ime(panel_event, self.editor_runtime.theme(), dpi);
-                    if let Some(action) = action {
-                        if let WidgetAction::SearchBar(ref search_action) = action {
-                            let effect = self.dispatch_search_action(search_action.clone());
-                            self.apply_effect(effect);
-                        } else {
-                            self.platform.schedule_redraw();
-                        }
-                    } else {
-                        let before = entered_at.and_then(|_| self.editor_revision_for_input());
-                        let effect = self.dispatch_ime_commit(text);
-                        self.apply_effect(effect);
-                        changed_input = self.changed_input(before, InputEventKind::ImeCommit);
-                    }
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                if self.ui_shell.active_overlay_is_modal() {
-                    let key_code = winit_key_to_keycode(&event.logical_key, event.text.as_deref());
-                    let input_modifiers = self.editor_runtime.input_modifiers();
-                    let modifiers = ui_modifiers(input_modifiers);
-                    let dpi = self.editor_runtime.scale_factor() as f32;
-                    let Some(route) = route_modal_keyboard_input(
-                        &mut self.ui_shell,
-                        key_code,
-                        modifiers,
-                        self.editor_runtime.theme(),
-                        dpi,
-                    ) else {
-                        return;
-                    };
-                    match route {
-                        ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
-                        ModalInputRoute::Redraw => self.platform.schedule_redraw(),
-                    }
-                    return;
-                }
-
-                let input_modifiers = self.editor_runtime.input_modifiers();
-                let sup = input_modifiers.super_key();
-                let shift = input_modifiers.shift_key();
-                let alt = input_modifiers.alt_key();
-                let ctrl = input_modifiers.control_key();
-                if inspector_panel_should_receive_keyboard(
-                    &self.ui_shell,
-                    &event.logical_key,
-                    sup,
-                    shift,
-                    alt,
-                    ctrl,
-                ) {
-                    let focused_widget_key_code =
-                        winit_key_to_keycode(&event.logical_key, event.text.as_deref());
-                    let focused_widget_modifiers = ui_modifiers(input_modifiers);
-                    let dpi = self.editor_runtime.scale_factor() as f32;
-                    if let Some(route) = route_inspector_panel_keyboard_input(
-                        &mut self.ui_shell,
-                        focused_widget_key_code,
-                        focused_widget_modifiers,
-                        self.editor_runtime.theme(),
-                        dpi,
-                    ) {
-                        match route {
-                            FocusedWidgetInputRoute::Dispatch(action) => {
-                                self.dispatch(action, event_loop)
-                            }
-                            FocusedWidgetInputRoute::Redraw => self.platform.schedule_redraw(),
-                            FocusedWidgetInputRoute::Consumed => {}
-                        }
-                        return;
-                    }
-                }
-
-                // ── Search bar keyboard focus routing ──
-                // When search bar has keyboard focus, route keys directly to it.
-                // Whitelisted shortcuts still go through key_to_app_command → handle_command.
-                if self.ui_shell.search_bar_has_keyboard_focus()
-                    && !is_search_bar_whitelist(&event.logical_key, sup, shift, alt)
-                {
-                    if let Some(kc) =
-                        winit_key_to_keycode(&event.logical_key, event.text.as_deref())
-                    {
-                        let mods = ui_modifiers(input_modifiers);
-                        let dpi = self.editor_runtime.scale_factor() as f32;
-                        if let Some(action) =
-                            self.ui_shell.forward_key(kc, mods, self.editor_runtime.theme(), dpi)
-                        {
-                            if let WidgetAction::SearchBar(ref sa) = action {
-                                let effect = self.dispatch_search_action(sa.clone());
-                                self.apply_effect(effect);
-                            } else {
-                                self.platform.schedule_redraw();
-                            }
-                        }
-                    }
-                    return; // consumed by search bar
-                }
-                let before = entered_at.and_then(|_| self.editor_revision_for_input());
-                let actions = crate::events::handle_keyboard(self, &event);
-                for action in actions {
-                    self.dispatch(action, event_loop);
-                }
-                changed_input = self.changed_input(before, InputEventKind::Key);
-            }
-            WindowEvent::Focused(focused) => {
-                self.platform.ime_cursor_area.invalidate();
-                #[cfg(target_os = "macos")]
-                self.platform.set_latency_critical(focused);
-                if !self.editor_runtime.first_frame_presented() {
-                    self.platform.log_startup_point(
-                        "pre_first_frame_focused",
-                        format_args!(" focused={focused}"),
-                    );
-                }
-                let effect = self.handle_window_focus_changed(focused);
-                self.apply_effect(effect);
-            }
-            WindowEvent::Occluded(occluded) => {
-                self.handle_window_occluded(occluded);
-            }
-            WindowEvent::ThemeChanged(system_theme) => {
-                let mode = self.editor_runtime.settings().theme_mode;
-                if mode == ui::settings::ThemeMode::System {
-                    self.rebuild_theme_state(system_theme);
-                    self.platform.schedule_redraw();
-                }
-            }
-            WindowEvent::Resized(physical_size) => {
-                let before_first_frame = !self.editor_runtime.first_frame_presented();
-                let resize_started_at = Instant::now();
-                let outcome =
-                    self.editor_runtime.request_resize(physical_size.width, physical_size.height);
-                let (applied, width_changed) = match outcome {
-                    appkit_shell::editor_runtime::ResizeOutcome::Applied {
-                        width_changed,
-                        height,
-                        ..
-                    } => {
-                        self.apply_resize_layout(height, width_changed);
-                        (true, width_changed)
-                    }
-                    appkit_shell::editor_runtime::ResizeOutcome::Deferred => {
-                        self.platform.schedule_redraw();
-                        (false, false)
-                    }
-                    _ => (false, false),
-                };
-                self.sync_window_chrome();
-                if before_first_frame {
-                    self.platform.log_startup_stage(
-                        "pre_first_frame_resized",
-                        resize_started_at.elapsed(),
-                        format_args!(
-                            " size={}x{} applied={applied} width_changed={width_changed}",
-                            physical_size.width, physical_size.height
-                        ),
-                    );
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let before_first_frame = !self.editor_runtime.first_frame_presented();
-                let scale_started_at = Instant::now();
-                self.platform.ime_cursor_area.invalidate();
-                self.handle_scale_factor_changed(scale_factor);
-                if before_first_frame {
-                    self.platform.log_startup_stage(
-                        "pre_first_frame_scale_changed",
-                        scale_started_at.elapsed(),
-                        format_args!(" scale_factor={scale_factor}"),
-                    );
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if self.ui_shell.active_overlay_is_modal() {
-                    let line_height = self.ui_metrics().line_height;
-                    if let Some(route) = route_modal_wheel_delta(
-                        &mut self.ui_shell,
-                        &delta,
-                        self.platform.mouse().pos,
-                        line_height,
-                        self.editor_runtime.theme(),
-                        self.editor_runtime.scale_factor() as f32,
-                    ) {
-                        match route {
-                            ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
-                            ModalInputRoute::Redraw => self.platform.schedule_redraw(),
-                        }
-                        return;
-                    }
-                }
-                let actions = crate::events::handle_scroll(self, delta);
-                for action in actions {
-                    self.dispatch(action, event_loop);
-                }
-            }
-            WindowEvent::PinchGesture { delta, .. } => {
-                if let Some(action) = canvas_pinch_action(delta, self.platform.mouse().pos) {
-                    self.dispatch(action, event_loop);
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                for action in crate::events::handle_pointer_leave(self) {
-                    self.dispatch(action, event_loop);
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let actions =
-                    crate::events::handle_cursor_moved(self, position.x as f32, position.y as f32);
-                for action in actions {
-                    self.dispatch(action, event_loop);
-                }
-            }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                let actions = crate::events::handle_mouse_input_left(
-                    self,
-                    state,
-                    self.platform.mouse().pos.0 as f32,
-                    self.platform.mouse().pos.1 as f32,
-                );
-                for action in actions {
-                    self.dispatch(action, event_loop);
-                }
-            }
-            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
-                let px = self.platform.mouse().pos.0 as f32;
-                let py = self.platform.mouse().pos.1 as f32;
-                let actions = crate::events::handle_mouse_input_right(self, state, px, py);
-                for action in actions {
-                    self.dispatch(action, event_loop);
-                }
-            }
-
-            WindowEvent::DroppedFile(path) => self.handle_dropped_file(&path),
-            WindowEvent::RedrawRequested => self.request_paced_frame(FrameRequest::Immediate),
-            _ => {}
-        }
+    fn log_input(
+        &mut self,
+        entered_at: Option<Instant>,
+        changed_input: Option<(appkit_core::tab_set::types::TabId, InputEventKind)>,
+    ) {
         if let (Some(log), Some(entered_at), Some((tab, kind))) =
             (self.platform.input_latency(), entered_at, changed_input)
         {
@@ -854,77 +535,6 @@ impl App {
         }
         self.platform.schedule_redraw();
         self.active_tab_id().map(|tab| (tab, InputEventKind::ImePreedit))
-    }
-
-    fn frame_pacing_allowed(&self) -> bool {
-        self.editor_runtime.window().is_some() && !self.platform.redraw_is_occluded()
-    }
-
-    fn request_paced_frame(&mut self, request: FrameRequest) {
-        if self.frame_pacing_allowed() && self.platform.frame_pacer.request(request, Instant::now())
-        {
-            self.present_paced_frame();
-        }
-    }
-
-    fn present_on_display_tick(&mut self, now: Instant) {
-        if self.frame_pacing_allowed()
-            && self.platform.frame_pacer.take_tick(now, self.has_active_animation())
-        {
-            self.present_paced_frame();
-        }
-    }
-
-    fn present_paced_frame(&mut self) {
-        let started_at = self.platform.input_latency_enabled().then(Instant::now);
-        self.present_window_frame(started_at);
-    }
-
-    fn present_window_frame(&mut self, redraw_started_at: Option<Instant>) {
-        if !self.platform.begin_present() {
-            return;
-        }
-        let is_first_frame = !self.editor_runtime.first_frame_presented();
-        if is_first_frame {
-            self.platform.log_startup_point("redraw_enter", format_args!(""));
-        }
-        let active_tab = self.active_tab_id();
-        if let Some(log) = self.platform.input_latency() {
-            log.retain_tab(active_tab);
-        }
-        let resize_started_at = Instant::now();
-        self.flush_pending_resize();
-        if is_first_frame {
-            self.platform.log_startup_stage(
-                "redraw_flush_resize",
-                resize_started_at.elapsed(),
-                format_args!(""),
-            );
-        }
-        let sidebar_mode =
-            matches!(self.editor_runtime.settings().view_mode, ui::view_mode::ViewMode::Sidebar);
-        self.ui_shell.advance_sidebar_animation(Instant::now(), sidebar_mode);
-        let submission = self.render();
-        self.finish_presented_frame(redraw_started_at, is_first_frame, submission);
-        self.platform.finish_present();
-        self.requeue_followup_redraw_after_present();
-    }
-
-    fn sync_followup_redraw_to_pacer(&mut self, now: Instant) {
-        if self.platform.redraw_is_occluded() {
-            return;
-        }
-        if self.has_active_animation() {
-            let _ = self.platform.frame_pacer.request(FrameRequest::Continuous, now);
-        } else if self.platform.redraw_pending() || self.editor_runtime.has_redraw_request() {
-            let _ = self.platform.frame_pacer.request(FrameRequest::Deferred, now);
-        }
-    }
-
-    fn requeue_followup_redraw_after_present(&mut self) {
-        if self.frame_pacing_allowed() {
-            self.sync_followup_redraw_to_pacer(Instant::now());
-        }
     }
 
     fn finish_presented_frame(
@@ -1239,21 +849,66 @@ impl App {
     }
 }
 
-impl ApplicationHandler<AppEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Safety: catch_unwind prevents panic from crossing the extern "C" boundary
-        // in winit's macOS objc2 callbacks (Rust 2024 edition aborts on unwind).
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.do_resumed(event_loop);
-        }));
-        if result.is_err() {
-            event_loop.exit();
+impl DesktopFrames for App {
+    fn frame_allowed(&self) -> bool {
+        self.editor_runtime.window().is_some() && !self.platform.redraw_is_occluded()
+    }
+    fn pacer(&mut self) -> &mut WindowFramePacer {
+        &mut self.platform.frame_pacer
+    }
+    fn animation_active(&self) -> bool {
+        self.has_active_animation()
+    }
+    fn begin_frame(&mut self) -> bool {
+        self.platform.begin_present()
+    }
+    fn draw_frame(&mut self) -> bool {
+        let redraw_started_at = self.platform.input_latency_enabled().then(Instant::now);
+        let is_first_frame = !self.editor_runtime.first_frame_presented();
+        if is_first_frame {
+            self.platform.log_startup_point("redraw_enter", format_args!(""));
         }
+        let active_tab = self.active_tab_id();
+        if let Some(log) = self.platform.input_latency() {
+            log.retain_tab(active_tab);
+        }
+        let resize_started_at = Instant::now();
+        self.flush_pending_resize();
+        if is_first_frame {
+            self.platform.log_startup_stage(
+                "redraw_flush_resize",
+                resize_started_at.elapsed(),
+                format_args!(""),
+            );
+        }
+        let sidebar_mode =
+            matches!(self.editor_runtime.settings().view_mode, ui::view_mode::ViewMode::Sidebar);
+        self.ui_shell.advance_sidebar_animation(Instant::now(), sidebar_mode);
+        let submission = self.render();
+        let submitted = submission.is_some();
+        self.finish_presented_frame(redraw_started_at, is_first_frame, submission);
+
+        submitted
+    }
+    fn finish_frame(&mut self) {
+        self.platform.finish_present();
+    }
+    fn redraw_pending(&self) -> bool {
+        self.platform.redraw_pending() || self.editor_runtime.has_redraw_request()
+    }
+}
+
+impl DesktopAppDelegate for App {
+    type InputFrameState = (u64, bool);
+
+    const CATCH_WINDOW_CALLBACK_PANICS: bool = true;
+
+    fn on_resume(&mut self, event_loop: &ActiveEventLoop) {
+        self.do_resumed(event_loop);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn on_user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::DisplayTick => self.present_on_display_tick(Instant::now()),
             AppEvent::Accessibility(event) => {
                 self.handle_accessibility_event(&event, event_loop);
             }
@@ -1265,37 +920,334 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        self.platform.frame_pacer.stop();
+    fn on_suspend(&mut self) {
         #[cfg(target_os = "macos")]
         self.platform.set_latency_critical(false);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        // SAFETY: catch_unwind prevents panic from crossing the extern "C" boundary
-        // in winit's macOS objc2 callbacks (Rust 2024 edition aborts on unwind).
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let pointer_captured = self.editor_runtime.pointer_capture()
-                != appkit_shell::editor_runtime::MouseCapture::None
-                || self.ui_shell.scrollbar_is_dragging();
-            let request = input_frame_request(&event, pointer_captured);
-            let previous_redraw = self.platform.redraw_revision();
-            let had_runtime_redraw = self.editor_runtime.has_redraw_request();
-            self.do_window_event(event_loop, event);
-            let redraw_triggered = self.platform.redraw_revision() != previous_redraw
-                || (!had_runtime_redraw && self.editor_runtime.has_redraw_request());
-            if let Some(request) = request
-                && redraw_triggered
-            {
-                self.request_paced_frame(request);
-            }
-        }));
-        if result.is_err() {
-            event_loop.exit();
+    fn editor(&mut self) -> &mut appkit_shell::editor_runtime::EditorRuntime {
+        &mut self.editor_runtime
+    }
+    fn input_started_at(&self) -> Option<Instant> {
+        self.platform.input_latency_enabled().then(Instant::now)
+    }
+    fn cancel_preedit_measurement(&mut self) {
+        if let Some(log) = self.platform.input_latency() {
+            log.cancel_pending_preedit();
         }
     }
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Poll menu actions — menu clicks may happen between window events
+    fn observe_window_event(&mut self, event: &WindowEvent) {
+        if let Some(adapter) = self.platform.accessibility_mut()
+            && let Some(window) = self.editor_runtime.window()
+        {
+            adapter.process_window_event(window, event);
+        }
+    }
+    fn close_requested(&mut self, el: &ActiveEventLoop) {
+        self.close_window(el);
+    }
+    fn focus_changed(&mut self, focused: bool) {
+        self.platform.ime_cursor_area.invalidate();
+        #[cfg(target_os = "macos")]
+        self.platform.set_latency_critical(focused);
+        if !self.editor_runtime.first_frame_presented() {
+            self.platform
+                .log_startup_point("pre_first_frame_focused", format_args!(" focused={focused}"));
+        }
+        let effect = self.handle_window_focus_changed(focused);
+        self.apply_effect(effect);
+    }
+    fn occluded(&mut self, occluded: bool) {
+        self.handle_window_occluded(occluded);
+    }
+    fn system_theme_changed(&mut self, system_theme: winit::window::Theme) {
+        let mode = self.editor_runtime.settings().theme_mode;
+        if mode == ui::settings::ThemeMode::System {
+            self.rebuild_theme_state(system_theme);
+            self.platform.schedule_redraw();
+        }
+    }
+    fn resized(&mut self, physical_size: winit::dpi::PhysicalSize<u32>) {
+        let before_first_frame = !self.editor_runtime.first_frame_presented();
+        let resize_started_at = Instant::now();
+        let outcome = self.editor_runtime.request_resize(physical_size.width, physical_size.height);
+        let (applied, width_changed) = match outcome {
+            appkit_shell::editor_runtime::ResizeOutcome::Applied {
+                width_changed, height, ..
+            } => {
+                self.apply_resize_layout(height, width_changed);
+                (true, width_changed)
+            }
+            appkit_shell::editor_runtime::ResizeOutcome::Deferred => {
+                self.platform.schedule_redraw();
+                (false, false)
+            }
+            _ => (false, false),
+        };
+        self.sync_window_chrome();
+        if before_first_frame {
+            self.platform.log_startup_stage(
+                "pre_first_frame_resized",
+                resize_started_at.elapsed(),
+                format_args!(
+                    " size={}x{} applied={applied} width_changed={width_changed}",
+                    physical_size.width, physical_size.height
+                ),
+            );
+        }
+    }
+    fn scale_changed(&mut self, scale_factor: f64) {
+        let before_first_frame = !self.editor_runtime.first_frame_presented();
+        let scale_started_at = Instant::now();
+        self.platform.ime_cursor_area.invalidate();
+        self.handle_scale_factor_changed(scale_factor);
+        if before_first_frame {
+            self.platform.log_startup_stage(
+                "pre_first_frame_scale_changed",
+                scale_started_at.elapsed(),
+                format_args!(" scale_factor={scale_factor}"),
+            );
+        }
+    }
+    fn dropped_file(&mut self, path: PathBuf) {
+        self.handle_dropped_file(&path);
+    }
+    fn ime(&mut self, event_loop: &ActiveEventLoop, event: Ime, entered_at: Option<Instant>) {
+        match event {
+            Ime::Preedit(text, cursor) => {
+                let changed = self.handle_ime_preedit(text, cursor);
+                self.log_input(entered_at, changed);
+            }
+            Ime::Enabled => {
+                let dpi = self.editor_runtime.scale_factor() as f32;
+                self.ui_shell.forward_ime(
+                    ui::core::Event::ImeEnable,
+                    self.editor_runtime.theme(),
+                    dpi,
+                );
+            }
+            Ime::Disabled => {
+                self.platform.ime_cursor_area.invalidate();
+                let dpi = self.editor_runtime.scale_factor() as f32;
+                let action = self.ui_shell.forward_ime(
+                    ui::core::Event::ImeDisable,
+                    self.editor_runtime.theme(),
+                    dpi,
+                );
+                if action.is_none() {
+                    let _ = self.editor_runtime.update_preedit(
+                        self.editor_input_context(),
+                        String::new(),
+                        None,
+                    );
+                }
+                self.platform.schedule_redraw();
+            }
+
+            Ime::Commit(text) => {
+                let dpi = self.editor_runtime.scale_factor() as f32;
+                if self.ui_shell.active_overlay_is_modal() {
+                    if let Some(route) = route_modal_ime_input(
+                        &mut self.ui_shell,
+                        ui::core::Event::ImeCommit(text),
+                        self.editor_runtime.theme(),
+                        dpi,
+                    ) {
+                        match route {
+                            ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
+                            ModalInputRoute::Redraw => self.platform.schedule_redraw(),
+                        }
+                    }
+                } else {
+                    let panel_event = ui::core::Event::ImeCommit(text.clone());
+                    if inspector_panel_consumes_ime(&self.ui_shell, &panel_event) {
+                        self.platform.schedule_redraw();
+                        return;
+                    }
+                    let action =
+                        self.ui_shell.forward_ime(panel_event, self.editor_runtime.theme(), dpi);
+                    if let Some(action) = action {
+                        if let WidgetAction::SearchBar(ref search_action) = action {
+                            let effect = self.dispatch_search_action(search_action.clone());
+                            self.apply_effect(effect);
+                        } else {
+                            self.platform.schedule_redraw();
+                        }
+                    } else {
+                        let before = entered_at.and_then(|_| self.editor_revision_for_input());
+                        let effect = self.dispatch_ime_commit(text);
+                        self.apply_effect(effect);
+                        self.log_input(
+                            entered_at,
+                            self.changed_input(before, InputEventKind::ImeCommit),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    fn key_pressed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: KeyEvent,
+        key_code: Option<KeyCode>,
+        modifiers: Modifiers,
+        entered_at: Option<Instant>,
+    ) {
+        if self.ui_shell.active_overlay_is_modal() {
+            let dpi = self.editor_runtime.scale_factor() as f32;
+            let Some(route) = route_modal_keyboard_input(
+                &mut self.ui_shell,
+                key_code,
+                modifiers,
+                self.editor_runtime.theme(),
+                dpi,
+            ) else {
+                return;
+            };
+            match route {
+                ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
+                ModalInputRoute::Redraw => self.platform.schedule_redraw(),
+            }
+            return;
+        }
+
+        let input_modifiers = self.editor_runtime.input_modifiers();
+        let sup = input_modifiers.super_key();
+        let shift = input_modifiers.shift_key();
+        let alt = input_modifiers.alt_key();
+        let ctrl = input_modifiers.control_key();
+        if inspector_panel_should_receive_keyboard(
+            &self.ui_shell,
+            &event.logical_key,
+            sup,
+            shift,
+            alt,
+            ctrl,
+        ) {
+            let dpi = self.editor_runtime.scale_factor() as f32;
+            if let Some(route) = route_inspector_panel_keyboard_input(
+                &mut self.ui_shell,
+                key_code,
+                modifiers,
+                self.editor_runtime.theme(),
+                dpi,
+            ) {
+                match route {
+                    FocusedWidgetInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
+                    FocusedWidgetInputRoute::Redraw => self.platform.schedule_redraw(),
+                    FocusedWidgetInputRoute::Consumed => {}
+                }
+                return;
+            }
+        }
+
+        // ── Search bar keyboard focus routing ──
+        // When search bar has keyboard focus, route keys directly to it.
+        // Whitelisted shortcuts still go through key_to_app_command → handle_command.
+        if self.ui_shell.search_bar_has_keyboard_focus()
+            && !is_search_bar_whitelist(&event.logical_key, sup, shift, alt)
+        {
+            if let Some(kc) = key_code {
+                let dpi = self.editor_runtime.scale_factor() as f32;
+                if let Some(action) =
+                    self.ui_shell.forward_key(kc, modifiers, self.editor_runtime.theme(), dpi)
+                {
+                    if let WidgetAction::SearchBar(ref sa) = action {
+                        let effect = self.dispatch_search_action(sa.clone());
+                        self.apply_effect(effect);
+                    } else {
+                        self.platform.schedule_redraw();
+                    }
+                }
+            }
+            return; // consumed by search bar
+        }
+        let before = entered_at.and_then(|_| self.editor_revision_for_input());
+        let actions = crate::events::handle_keyboard(self, &event);
+        for action in actions {
+            self.dispatch(action, event_loop);
+        }
+        self.log_input(entered_at, self.changed_input(before, InputEventKind::Key));
+    }
+    fn pointer_position_px(&self) -> (f32, f32) {
+        let (x, y) = self.platform.mouse().pos;
+        (x as f32, y as f32)
+    }
+    fn pointer(&mut self, event_loop: &ActiveEventLoop, event: ui::Event) {
+        use crate::events::{
+            handle_cursor_moved, handle_mouse_input_left, handle_mouse_input_right,
+            handle_pointer_leave,
+        };
+        use ui::Event::{MouseDown, MouseMove, MouseUp, PointerLeave};
+        let actions = match event {
+            PointerLeave => handle_pointer_leave(self),
+            MouseMove { px, py } => handle_cursor_moved(self, px, py),
+            MouseDown { px, py, button } | MouseUp { px, py, button } => {
+                let state = if matches!(event, MouseDown { .. }) {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                };
+                match button {
+                    ui::MouseButton::Left => handle_mouse_input_left(self, state, px, py),
+                    ui::MouseButton::Right => handle_mouse_input_right(self, state, px, py),
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        for action in actions {
+            self.dispatch(action, event_loop);
+        }
+    }
+    fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
+        if self.ui_shell.active_overlay_is_modal() {
+            let line_height = self.ui_metrics().line_height;
+            if let Some(route) = route_modal_wheel_delta(
+                &mut self.ui_shell,
+                &delta,
+                self.platform.mouse().pos,
+                line_height,
+                self.editor_runtime.theme(),
+                self.editor_runtime.scale_factor() as f32,
+            ) {
+                match route {
+                    ModalInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
+                    ModalInputRoute::Redraw => self.platform.schedule_redraw(),
+                }
+                return;
+            }
+        }
+        let actions = crate::events::handle_scroll(self, delta);
+        for action in actions {
+            self.dispatch(action, event_loop);
+        }
+    }
+    fn pinch(&mut self, event_loop: &ActiveEventLoop, delta: f64) {
+        if let Some(action) = canvas_pinch_action(delta, self.platform.mouse().pos) {
+            self.dispatch(action, event_loop);
+        }
+    }
+
+    fn pointer_is_captured(&self) -> bool {
+        self.editor_runtime.pointer_capture() != appkit_shell::editor_runtime::MouseCapture::None
+            || self.ui_shell.scrollbar_is_dragging()
+    }
+
+    fn input_frame_state(&self) -> Self::InputFrameState {
+        (self.platform.redraw_revision(), self.editor_runtime.has_redraw_request())
+    }
+
+    fn input_needs_frame(
+        &mut self,
+        (redraw_revision, had_runtime_redraw): Self::InputFrameState,
+    ) -> bool {
+        self.platform.redraw_revision() != redraw_revision
+            || (!had_runtime_redraw && self.editor_runtime.has_redraw_request())
+    }
+
+    fn drain_menu(&mut self, event_loop: &ActiveEventLoop) -> bool {
         // Collect first to avoid borrow conflict with dispatch
         let actions: Vec<MenuAction> = if let Some(native_menu) = self.native_menu() {
             std::iter::from_fn(|| native_menu.poll_action()).collect()
@@ -1305,17 +1257,18 @@ impl ApplicationHandler<AppEvent> for App {
         for action in actions {
             if action == MenuAction::Quit {
                 self.quit_app(event_loop);
-                return;
+                return false;
             }
             self.dispatch_menu_action(action, event_loop);
         }
 
+        true
+    }
+    fn prepare_wait(&mut self) -> Option<FrameRequest> {
         if self.editor_runtime.window().is_none() {
-            return;
+            return None;
         }
-
         self.submit_file_safety_checks();
-
         if let Some(visible) = self.editor_cursor_visibility() {
             self.platform.update_cursor_visibility(visible);
         }
@@ -1331,31 +1284,16 @@ impl ApplicationHandler<AppEvent> for App {
             self.platform.schedule_redraw();
         }
 
-        if self.has_active_animation() {
-            self.request_paced_frame(FrameRequest::Continuous);
-        } else if self.platform.redraw_pending() || self.editor_runtime.has_redraw_request() {
-            self.request_paced_frame(FrameRequest::Deferred);
-        }
-
-        self.present_on_display_tick(Instant::now());
-        let next_wake = [self.compute_next_wake_time(), self.platform.frame_pacer.deadline()]
-            .into_iter()
-            .flatten()
-            .min();
-        match next_wake {
-            Some(deadline) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            }
-            None => {
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
-        }
+        self.pending_frame()
+    }
+    fn next_wake(&self) -> Option<Instant> {
+        self.compute_next_wake_time()
     }
 }
 
 #[cfg(test)]
 mod file_safety_race_tests {
-    use super::App;
+    use crate::app_test_session::AppTestSession;
     use crate::document_fixture::DocumentFixture;
     use crate::plugins::editor::EditorPlugin;
     use appkit_core::file_safety::{FileSafetyOutcome, capture_revision};
@@ -1383,7 +1321,7 @@ mod file_safety_race_tests {
         let content_revision = document.content_revision();
         document.set_cursor_offset_synced(2);
         document.cursor_mut().selection_anchor = Some(document.buffer_len());
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let tab_id = app.push_entry_for_test(document, Box::new(EditorPlugin::new()));
         let _ = app.new_untitled_doc();
         let scroll_anchor = ui::viewport::ScrollAnchor::new(1, 3.0);
@@ -1432,7 +1370,7 @@ mod file_safety_race_tests {
         document.file_path = Some(path.clone());
         document.dirty = true;
         document.mark_content_changed();
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.push_entry_for_test(document, Box::new(EditorPlugin::new()));
         let tab_id = app.active_tab_id().expect("race fixture should have an active tab");
 
@@ -1464,7 +1402,7 @@ mod file_safety_race_tests {
         document.file_path = Some(path.clone());
         document.dirty = true;
         document.mark_content_changed();
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.push_entry_for_test(document, Box::new(EditorPlugin::new()));
         let tab_id = app.active_tab_id().expect("race fixture should have an active tab");
 
@@ -1499,7 +1437,7 @@ mod file_safety_race_tests {
     #[test]
     fn external_content_tab_is_product_prepared_and_returns_activation_effects() {
         let path = std::path::PathBuf::from("/virtual/shared.md");
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let _ = app.new_untitled_doc();
 
         let effect = app.open_external_content_tab(&path, "# Shared");
@@ -1550,7 +1488,7 @@ mod file_safety_race_tests {
         document.insert_at_cursor(b"local ");
         let content_revision = document.content_revision();
         let local = document.full_text();
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let tab_id = app.push_entry_for_test(document, Box::new(EditorPlugin::new()));
         fs::write(&path, "remote").expect("write actual external change");
         let outcome =
@@ -1596,6 +1534,7 @@ mod file_safety_race_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_test_session::AppTestSession;
 
     fn has_direct_sync_controller_field_access(compact_source: &str) -> bool {
         let sync_controller_field = ["self.sync_", "controller"].concat();
@@ -1672,8 +1611,9 @@ mod tests {
 
     #[test]
     fn empty_ime_preedit_defers_to_commit() {
-        use super::{FrameRequest, Ime, WindowEvent, input_frame_request};
+        use super::{FrameRequest, Ime, WindowEvent};
         use appkit_shell::frame_pacer::FramePacer;
+        use appkit_shell::frame_pacer::input_frame_request;
 
         let mut pacer = FramePacer::default();
         let empty = WindowEvent::Ime(Ime::Preedit(String::new(), None));
@@ -1706,20 +1646,27 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("application lifecycle production source should precede tests");
-        let process_event = ["process_", "window_event"].concat();
-        let render = ["self.", "render();"].concat();
-        let publish_tree = ["self.publish_", "accessibility_tree();"].concat();
-
-        let process_position =
-            production_source.find(&process_event).expect("native event must reach AccessKit");
-        let render_position = production_source.find(&render).expect("frame must render");
-        let publish_position = production_source[render_position..]
-            .find(&publish_tree)
-            .map(|relative_position| render_position + relative_position)
-            .expect("semantic tree must be published after rendering");
-
-        assert!(process_position < render_position);
-        assert!(render_position < publish_position);
+        let shell = include_str!("../../appkit-shell/src/desktop_app.rs");
+        let (_, route) = shell.split_once("fn route(").expect("shared event dispatcher");
+        let (before_dispatch, _) =
+            route.split_once("match event {").expect("native event dispatch");
+        assert!(before_dispatch.contains("delegate.observe_window_event(&event);"));
+        let method = |name| {
+            production_source
+                .split_once(name)
+                .expect("lifecycle callback")
+                .1
+                .split("\n    }")
+                .next()
+                .expect("callback body")
+        };
+        assert!(method("fn observe_window_event(").contains("adapter.process_window_event("));
+        let draw = method("fn draw_frame(");
+        let (_, after_render) = draw.split_once("self.render();").expect("render frame");
+        assert!(after_render.contains("self.finish_presented_frame("));
+        assert!(
+            method("fn finish_presented_frame(").contains("self.publish_accessibility_tree();")
+        );
     }
 
     #[test]
@@ -1749,7 +1696,7 @@ mod tests {
     #[test]
     #[cfg(feature = "sync")]
     fn product_wake_requests_redraw_once_per_queued_sync_completion() {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.platform.clear_redraw();
         app.product
             .event_sender()
@@ -2072,7 +2019,7 @@ mod tests {
     fn shell_with_inspector_panel_focus() -> crate::ui_shell::UiShell {
         let theme = ui::theme::test_theme();
         let mut measure = ui::core::NoopMeasure;
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.ui_shell.mark_layout_initialized_for_test();
         app.ui_shell.set_inspector_panel(Some(crate::ui_shell::mounted_inspector_for_test()), 1.0);
         let inputs = app.build_shell_inputs();
@@ -2267,7 +2214,7 @@ mod tests {
         use winit::event::ElementState;
 
         let theme = ui::theme::test_theme();
-        let mut app = crate::app::App::new(None);
+        let mut app = AppTestSession::headless();
         let _ = app.open_settings_overlay();
 
         let mut measure = ui::core::measure::NoopMeasure;
@@ -2402,40 +2349,45 @@ mod tests {
         ));
     }
 
-    // ── winit_key_to_keycode ──
-
-    #[test]
-    fn keycode_char_from_text() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("a".into()), Some("a")),
-            Some(KeyCode::Char('a'))
-        );
+    macro_rules! key_mappings {
+        ($($name:ident: $($key:expr, $text:expr => $expected:expr);+ ,)*) => {$(
+            #[test]
+            fn $name() {
+                $(assert_eq!(winit_key_to_keycode(&$key, $text), $expected);)+
+            }
+        )*};
     }
 
-    #[test]
-    fn keycode_char_shift_handled_by_text() {
-        // event.text handles Shift+1 → "!" naturally; our function just passes text through
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("1".into()), Some("!")),
-            Some(KeyCode::Char('!'))
-        );
-    }
+    use Key::Named;
+    use NamedKey as Native;
 
-    #[test]
-    fn keycode_non_english_layout() {
-        // On German keyboard, Shift+8 → "("
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("8".into()), Some("(")),
-            Some(KeyCode::Char('('))
-        );
-    }
-
-    #[test]
-    fn keycode_named_tab_prefers_semantic_key_over_event_text() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Tab), Some("\t")),
-            Some(KeyCode::Tab)
-        );
+    key_mappings! {
+        keycode_char_from_text: Key::Character("a".into()), Some("a") => Some(KeyCode::Char('a')),
+        keycode_char_shift_handled_by_text: Key::Character("1".into()), Some("!") => Some(KeyCode::Char('!')),
+        keycode_non_english_layout: Key::Character("8".into()), Some("(") => Some(KeyCode::Char('(')),
+        keycode_named_tab_prefers_semantic_key_over_event_text: Named(Native::Tab), Some("\t") => Some(KeyCode::Tab),
+        keycode_named_escape: Named(Native::Escape), None => Some(KeyCode::Escape),
+        keycode_named_enter: Named(Native::Enter), None => Some(KeyCode::Enter),
+        keycode_named_backspace: Named(Native::Backspace), None => Some(KeyCode::Backspace),
+        keycode_named_delete: Named(Native::Delete), None => Some(KeyCode::Delete),
+        keycode_named_arrows:
+            Named(Native::ArrowUp), None => Some(KeyCode::Up);
+            Named(Native::ArrowDown), None => Some(KeyCode::Down);
+            Named(Native::ArrowLeft), None => Some(KeyCode::Left);
+            Named(Native::ArrowRight), None => Some(KeyCode::Right),
+        keycode_named_home_end:
+            Named(Native::Home), None => Some(KeyCode::Home);
+            Named(Native::End), None => Some(KeyCode::End),
+        keycode_named_page_up_down:
+            Named(Native::PageUp), None => Some(KeyCode::PageUp);
+            Named(Native::PageDown), None => Some(KeyCode::PageDown),
+        keycode_unknown_named_returns_none: Named(Native::F1), None => None,
+        keycode_empty_text_falls_through_to_named: Named(Native::F3), None => None,
+        keycode_text_takes_priority_over_named: Named(Native::Enter), Some("x") => Some(KeyCode::Char('x')),
+        keycode_cmd_char_falls_back_to_logical_character_when_text_is_control:
+            Key::Character("a".into()), Some("\x01") => Some(KeyCode::Char('a')),
+        keycode_cmd_char_falls_back_to_logical_character_when_text_is_none:
+            Key::Character("c".into()), None => Some(KeyCode::Char('c')),
     }
 
     #[test]
@@ -2504,125 +2456,28 @@ mod tests {
         assert!(product.native_menu().is_some(), "recent file loader should reach product inbox");
     }
 
-    #[test]
-    fn keycode_named_escape() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Escape), None),
-            Some(KeyCode::Escape)
-        );
+    macro_rules! search_shortcuts {
+        ($($name:ident: [$($key:literal),+]  , $shift:literal;)*) => {$(
+            #[test]
+            fn $name() {
+                for key in [$($key),+] {
+                    let shift = $shift;
+                    assert!(is_search_bar_whitelist(&Key::Character(key.into()), true, shift, false));
+                }
+            }
+        )*};
     }
 
-    #[test]
-    fn keycode_named_enter() {
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::Enter), None), Some(KeyCode::Enter));
-    }
-
-    #[test]
-    fn keycode_named_backspace() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Backspace), None),
-            Some(KeyCode::Backspace)
-        );
-    }
-
-    #[test]
-    fn keycode_named_delete() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Delete), None),
-            Some(KeyCode::Delete)
-        );
-    }
-
-    #[test]
-    fn keycode_named_arrows() {
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::ArrowUp), None), Some(KeyCode::Up));
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::ArrowDown), None),
-            Some(KeyCode::Down)
-        );
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::ArrowLeft), None),
-            Some(KeyCode::Left)
-        );
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::ArrowRight), None),
-            Some(KeyCode::Right)
-        );
-    }
-
-    #[test]
-    fn keycode_named_home_end() {
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::Home), None), Some(KeyCode::Home));
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::End), None), Some(KeyCode::End));
-    }
-
-    #[test]
-    fn keycode_named_page_up_down() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::PageUp), None),
-            Some(KeyCode::PageUp)
-        );
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::PageDown), None),
-            Some(KeyCode::PageDown)
-        );
-    }
-
-    #[test]
-    fn keycode_unknown_named_returns_none() {
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::F1), None), None);
-    }
-
-    #[test]
-    fn keycode_empty_text_falls_through_to_named() {
-        // F3 has no text, but is a Named key that we don't map
-        assert_eq!(winit_key_to_keycode(&Key::Named(NamedKey::F3), None), None);
-    }
-
-    #[test]
-    fn keycode_text_takes_priority_over_named() {
-        // Text path runs first; even if logical_key is Enter, text takes priority
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Enter), Some("x")),
-            Some(KeyCode::Char('x'))
-        );
-    }
-
-    // ── is_search_bar_whitelist ──
-
-    #[test]
-    fn whitelist_cmd_f() {
-        assert!(is_search_bar_whitelist(&Key::Character("f".into()), true, false, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_shift_f() {
-        assert!(is_search_bar_whitelist(&Key::Character("f".into()), true, true, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_s() {
-        assert!(is_search_bar_whitelist(&Key::Character("s".into()), true, false, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_shift_s() {
-        assert!(is_search_bar_whitelist(&Key::Character("s".into()), true, true, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_w() {
-        assert!(is_search_bar_whitelist(&Key::Character("w".into()), true, false, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_z() {
-        assert!(is_search_bar_whitelist(&Key::Character("z".into()), true, false, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_shift_z() {
-        assert!(is_search_bar_whitelist(&Key::Character("z".into()), true, true, false));
+    search_shortcuts! {
+        whitelist_cmd_f: ["f"], false;
+        whitelist_cmd_shift_f: ["f"], true;
+        whitelist_cmd_s: ["s"], false;
+        whitelist_cmd_shift_s: ["s"], true;
+        whitelist_cmd_w: ["w"], false;
+        whitelist_cmd_z: ["z"], false;
+        whitelist_cmd_shift_z: ["z"], true;
+        whitelist_cmd_bracket: ["[", "]"], false;
+        whitelist_cmd_shift_bracket: ["[", "]"], true;
     }
 
     #[test]
@@ -2641,18 +2496,6 @@ mod tests {
             assert!(!is_search_bar_whitelist(&key, false, shift, false), "{key:?}");
             assert!(!is_search_bar_whitelist(&key, true, shift, true), "{key:?}");
         }
-    }
-
-    #[test]
-    fn whitelist_cmd_bracket() {
-        assert!(is_search_bar_whitelist(&Key::Character("[".into()), true, false, false));
-        assert!(is_search_bar_whitelist(&Key::Character("]".into()), true, false, false));
-    }
-
-    #[test]
-    fn whitelist_cmd_shift_bracket() {
-        assert!(is_search_bar_whitelist(&Key::Character("[".into()), true, true, false));
-        assert!(is_search_bar_whitelist(&Key::Character("]".into()), true, true, false));
     }
 
     #[test]
@@ -2685,29 +2528,13 @@ mod tests {
 
     #[test]
     fn scale_factor_round_trip_preserves_logical_persistence_value() {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let logical = app.persisted_font_size();
 
         app.handle_scale_factor_changed(2.0);
         assert_eq!(app.persisted_font_size(), logical);
         app.handle_scale_factor_changed(1.0);
         assert_eq!(app.persisted_font_size(), logical);
-    }
-
-    #[test]
-    fn keycode_cmd_char_falls_back_to_logical_character_when_text_is_control() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("a".into()), Some("\x01")),
-            Some(KeyCode::Char('a'))
-        );
-    }
-
-    #[test]
-    fn keycode_cmd_char_falls_back_to_logical_character_when_text_is_none() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("c".into()), None),
-            Some(KeyCode::Char('c'))
-        );
     }
 
     #[test]
@@ -2720,8 +2547,7 @@ mod tests {
 
     #[test]
     fn search_focus_routes_delete_to_widget() {
-        // App creation requires an EventLoop in some environments, but App::new(None) works in tests
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.ui_shell.focus_widget(ui::core::widget::ids::SEARCH_BAR);
 
         // This is a unit test that verifies `is_search_bar_whitelist` for Delete returns false
@@ -2734,7 +2560,7 @@ mod tests {
         let path = directory.path().join("dropped.md");
         std::fs::write(&path, "# dropped file\n")
             .expect("temporary markdown file should be written");
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let generation_before = app.editor_runtime.reshape_generation();
         app.platform.clear_redraw();
 
@@ -2750,7 +2576,7 @@ mod tests {
         let valid_path = directory.path().join("valid.md");
         std::fs::write(&valid_path, "# valid\n")
             .expect("temporary markdown file should be written");
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
 
         app.open_document_sender()
             .send(vec![directory.path().join("missing.md"), valid_path.clone()])
@@ -2783,7 +2609,7 @@ mod tests {
 
     #[test]
     fn window_focus_loss_clears_text_selection_capture_preedit_and_mouse_state() {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let context = app.editor_input_context();
         assert!(app.editor_runtime.begin_text_selection(context));
         assert!(app.editor_runtime.update_preedit(context, "未完成".to_owned(), Some((0, 6)),));
@@ -2823,7 +2649,7 @@ mod tests {
 
     #[test]
     fn window_unoccluded_schedules_redraw_for_deferred_or_pending_first_frame() {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.platform.clear_redraw();
         app.platform.defer_redraw_until_unoccluded();
         assert!(!app.platform.redraw_pending());
@@ -2839,7 +2665,8 @@ mod tests {
 
     #[test]
     fn sync_followup_redraw_to_pacer_requeues_pending_redraw_without_dropping_tick() {
-        let mut app = App::new(None);
+        use appkit_shell::DesktopFrames;
+        let mut app = AppTestSession::headless();
         app.platform.clear_redraw();
         let start = Instant::now();
         assert!(app.platform.frame_pacer.request(super::FrameRequest::Immediate, start));

@@ -4,9 +4,13 @@ use ui::canvas::{
     CanvasAxis, CanvasPoint, CanvasViewPosition, CanvasViewportConfig, CanvasViewportInput,
     CanvasViewportSnapshot, resolve_viewport,
 };
+use ui::canvas_scrollbars::CanvasScrollbarsWidget;
+use ui::core::dock::Dock;
 use ui::core::geom::Rect;
+use ui::core::widget::{Event, EventCtx, PaintCtx, Widget, WidgetAction};
 use ui::plugin::CanvasContentMetrics;
 use ui::scrollbar::ScrollbarInput;
+use winit::event::MouseScrollDelta;
 
 const CANVAS_LINE_PAN_DISTANCE_PX: f32 = 40.0;
 const WHEEL_ZOOM_PER_LINE: f64 = 0.182_321_556_793_954_6;
@@ -39,6 +43,30 @@ pub enum CanvasWheelDelta {
     Pixels(CanvasPoint),
 }
 
+impl From<MouseScrollDelta> for CanvasWheelDelta {
+    fn from(delta: MouseScrollDelta) -> Self {
+        match delta {
+            MouseScrollDelta::LineDelta(x, y) => Self::Lines(CanvasPoint::new(x, y)),
+            MouseScrollDelta::PixelDelta(position) => {
+                Self::Pixels(CanvasPoint::new(position.x as f32, position.y as f32))
+            }
+        }
+    }
+}
+
+impl CanvasWheelDelta {
+    pub fn pan(self, horizontally: bool) -> CanvasPoint {
+        let pan = match self {
+            Self::Lines(delta) => CanvasPoint::new(
+                -delta.x * CANVAS_LINE_PAN_DISTANCE_PX,
+                -delta.y * CANVAS_LINE_PAN_DISTANCE_PX,
+            ),
+            Self::Pixels(delta) => CanvasPoint::new(-delta.x, -delta.y),
+        };
+        if horizontally && pan.x == 0.0 { CanvasPoint::new(pan.y, 0.0) } else { pan }
+    }
+}
+
 /// 修饰键决定的互斥滚轮意图。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasWheelMode {
@@ -56,9 +84,8 @@ pub fn canvas_wheel_viewport_action(
     if !is_valid_point(screen_anchor) {
         return None;
     }
-    let (wheel_delta, unit_scale) = match delta {
-        CanvasWheelDelta::Lines(delta) => (delta, CANVAS_LINE_PAN_DISTANCE_PX),
-        CanvasWheelDelta::Pixels(delta) => (delta, 1.0),
+    let wheel_delta = match delta {
+        CanvasWheelDelta::Lines(point) | CanvasWheelDelta::Pixels(point) => point,
     };
     if !is_valid_point(wheel_delta) {
         return None;
@@ -73,11 +100,7 @@ pub fn canvas_wheel_viewport_action(
         return Some(CanvasViewportAction::ZoomBy { factor, screen_anchor });
     }
 
-    let mut pan_delta = CanvasPoint::new(-wheel_delta.x * unit_scale, -wheel_delta.y * unit_scale);
-    if mode == CanvasWheelMode::PanHorizontally && pan_delta.x == 0.0 {
-        pan_delta = CanvasPoint::new(pan_delta.y, 0.0);
-    }
-    Some(CanvasViewportAction::PanBy(pan_delta))
+    Some(CanvasViewportAction::PanBy(delta.pan(mode == CanvasWheelMode::PanHorizontally)))
 }
 
 /// 将捏合手势量转换为与滚轮一致的指数缩放动作。
@@ -110,6 +133,53 @@ fn exponential_zoom_factor(delta: f64, sensitivity: f64) -> Option<f32> {
 pub struct CanvasViewportScrollbarsInput {
     pub horizontal: Option<ScrollbarInput>,
     pub vertical: Option<ScrollbarInput>,
+}
+
+pub fn paint_canvas_scrollbars(
+    widget: &CanvasScrollbarsWidget,
+    visible: bool,
+    canvas: Rect,
+    context: &mut PaintCtx<'_>,
+) {
+    if visible {
+        context.with_offset(canvas.x, canvas.y, |context| widget.paint(context));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CanvasScrollbarRouting {
+    ActionOnly,
+    ConsumeTrackPointer,
+}
+
+pub fn dispatch_canvas_scrollbar_event(
+    widget: &mut CanvasScrollbarsWidget,
+    visible: bool,
+    canvas: Rect,
+    event: &Event,
+    context: &mut EventCtx,
+    routing: CanvasScrollbarRouting,
+) -> Option<WidgetAction> {
+    let capturing = widget.is_capturing();
+    if !visible && !capturing {
+        return None;
+    }
+    let local = Dock::to_local(event, canvas.x, canvas.y);
+    let owns_track = routing == CanvasScrollbarRouting::ConsumeTrackPointer;
+    let hits_track = match local.as_ref() {
+        Event::MouseDown { px, py, .. } | Event::Wheel { px, py, .. } => widget.hit(*px, *py),
+        Event::MouseMove { px, py } | Event::MouseUp { px, py, .. } => {
+            owns_track && widget.hit(*px, *py)
+        }
+        _ => return None,
+    };
+    if !capturing && !hits_track && !matches!(event, Event::MouseMove { .. }) {
+        return None;
+    }
+    widget.on_event(&local, context).or_else(|| {
+        (owns_track && (capturing || hits_track) && !matches!(event, Event::Wheel { .. }))
+            .then_some(WidgetAction::Consumed)
+    })
 }
 
 /// 标签页内存中的画布视口状态；不会持久化到文档或工作区快照。

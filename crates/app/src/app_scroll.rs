@@ -3,26 +3,15 @@
 
 use crate::app::App;
 use crate::app_effect::AppEffect;
-use appkit_shell::canvas_viewport::CanvasViewportAction;
+use appkit_shell::canvas_viewport::{CanvasViewportAction, CanvasWheelDelta};
 use appkit_shell::cursor_motion::PageDirection;
 use ui::canvas::CanvasPoint;
 use winit::event::MouseScrollDelta;
 
-const CANVAS_LINE_SCROLL_DISTANCE_PX: f32 = 40.0;
 const MIN_CANVAS_WHEEL_ZOOM_FACTOR: f32 = 0.01;
 
 fn canvas_pan_delta(delta: MouseScrollDelta, shift_pressed: bool) -> CanvasPoint {
-    let pan_delta = match delta {
-        MouseScrollDelta::LineDelta(x, y) => CanvasPoint::new(
-            -x * CANVAS_LINE_SCROLL_DISTANCE_PX,
-            -y * CANVAS_LINE_SCROLL_DISTANCE_PX,
-        ),
-        MouseScrollDelta::PixelDelta(position) => {
-            CanvasPoint::new(-(position.x as f32), -(position.y as f32))
-        }
-    };
-
-    if shift_pressed && pan_delta.x == 0.0 { CanvasPoint::new(pan_delta.y, 0.0) } else { pan_delta }
+    CanvasWheelDelta::from(delta).pan(shift_pressed)
 }
 
 fn canvas_wheel_zoom_factor(delta: MouseScrollDelta) -> Option<f32> {
@@ -885,9 +874,8 @@ mod tests {
             .canvas_viewport
             .snapshot()
             .expect("prepared canvas viewport must retain a snapshot");
-        assert!(
-            (after.scroll.x - (before.scroll.x - CANVAS_LINE_SCROLL_DISTANCE_PX)).abs() < 0.001
-        );
+        const EXPECTED_CANVAS_WHEEL_STEP_PX: f32 = 40.0;
+        assert!((after.scroll.x - (before.scroll.x - EXPECTED_CANVAS_WHEEL_STEP_PX)).abs() < 0.001);
         assert!((after.scroll.y - before.scroll.y).abs() < 0.001);
     }
 }

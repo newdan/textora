@@ -9,6 +9,7 @@ use ui::core::{
 use ui::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView};
 use ui::inline_group::{CrossAlignment, InlineChild, InlineGroup};
 use ui::label::{Label, LabelStyle};
+use ui::settings_schema::{SettingsSectionSpec, settings_form_row, settings_text_box};
 use ui::text_box::TextBox;
 use ui::theme::ApplicationTheme;
 
@@ -383,9 +384,7 @@ impl SyncSettingsPage {
             api_key.set_text(value.expose());
         }
 
-        FormSection::new(
-            section_title_label("连接"),
-            Some(section_description_label(&connection_description(&self.input.connection))),
+        SettingsSectionSpec::new("连接", &connection_description(&self.input.connection)).build(
             vec![
                 connection_field_row(
                     "Syncthing 地址",
@@ -444,9 +443,7 @@ impl SyncSettingsPage {
         remote_addresses.set_max_len_bytes(1024);
         remote_addresses.set_text(&self.draft.remote_addresses);
 
-        FormSection::new(
-            section_title_label("发布资料库"),
-            Some(section_description_label("选择本地目录后，将其共享给指定远端设备。")),
+        SettingsSectionSpec::new("发布资料库", "选择本地目录后，将其共享给指定远端设备。").build(
             vec![
                 form_row("远端 Device ID", None, Box::new(remote_device_id)),
                 form_row("远端名称", None, Box::new(remote_name)),
@@ -485,12 +482,8 @@ impl SyncSettingsPage {
                 )
             })
             .collect();
-        FormSection::new(
-            section_title_label("待接收资料库"),
-            Some(section_description_label("接受前请选择一个空目录。")),
-            rows,
-            section_style(),
-        )
+        SettingsSectionSpec::new("待接收资料库", "接受前请选择一个空目录。")
+            .build(rows, section_style())
     }
 
     fn libraries_section(&self) -> FormSection {
@@ -501,12 +494,8 @@ impl SyncSettingsPage {
             .enumerate()
             .flat_map(|(index, library)| self.library_action_rows(index, library))
             .collect();
-        FormSection::new(
-            section_title_label("已注册资料库"),
-            Some(section_description_label("管理同步、映射和修复操作。")),
-            rows,
-            section_style(),
-        )
+        SettingsSectionSpec::new("已注册资料库", "管理同步、映射和修复操作。")
+            .build(rows, section_style())
     }
 
     fn library_action_rows(&self, index: usize, library: &LibraryView) -> Vec<FormRow> {
@@ -583,12 +572,8 @@ impl SyncSettingsPage {
                 )
             })
             .collect();
-        FormSection::new(
-            section_title_label("同步通知"),
-            Some(section_description_label("连接和资料库操作的最新结果。")),
-            rows,
-            section_style(),
-        )
+        SettingsSectionSpec::new("同步通知", "连接和资料库操作的最新结果。")
+            .build(rows, section_style())
     }
 
     pub(super) fn focused_ime_cursor_rect(&self) -> Option<Rect> {
@@ -739,9 +724,7 @@ impl Widget for SyncSettingsPage {
 }
 
 fn sync_text_box(id: WidgetId) -> TextBox {
-    let mut text_box = TextBox::with_id(id);
-    text_box.set_fixed_size_logical(SYNC_TEXT_BOX_WIDTH_LOGICAL, SYNC_CONTROL_HEIGHT_LOGICAL);
-    text_box
+    settings_text_box(id, SYNC_TEXT_BOX_WIDTH_LOGICAL)
 }
 
 fn parse_remote_addresses(raw_addresses: &str) -> Vec<String> {
@@ -793,7 +776,7 @@ fn notice_severity_label(severity: &SyncNoticeSeverity) -> &'static str {
 }
 
 fn form_row(label: &str, description: Option<&str>, control: Box<dyn Widget>) -> FormRow {
-    FormRow::new(row_label(label), description.map(description_label), control, row_style())
+    settings_form_row(label, description, control, row_style())
 }
 
 fn connection_field_row(
@@ -801,18 +784,13 @@ fn connection_field_row(
     description: Option<&str>,
     control: Box<dyn Widget>,
 ) -> FormRow {
-    FormRow::new(
-        row_label(label),
-        description.map(description_label),
-        control,
-        connection_field_row_style(),
-    )
+    settings_form_row(label, description, control, connection_field_row_style())
 }
 
 fn connection_action_row(label: &str, control: Box<dyn Widget>, stacked: bool) -> FormRow {
     let style =
         if stacked { stacked_connection_action_row_style() } else { connection_action_row_style() };
-    FormRow::new(row_label(label), None, control, style)
+    settings_form_row(label, None, control, style)
 }
 
 fn row_style() -> FormRowStyle {
@@ -907,20 +885,8 @@ fn action_button_style(settings: ApplicationTheme) -> ButtonStyle {
     ButtonStyle::action(settings)
 }
 
-fn section_title_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_section_title())
-}
-
-fn row_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_row_title())
-}
-
 fn description_label(text: &str) -> Label {
     Label::new(text, LabelStyle::form_description())
-}
-
-fn section_description_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_section_description())
 }
 
 fn fallback_application_theme() -> ApplicationTheme {

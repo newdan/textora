@@ -450,58 +450,34 @@ fn move_subtree_before_sibling_with_a_different_parent_promotes_the_source() {
     );
 }
 
-#[test]
-fn move_subtree_rejects_the_root() {
-    let source = "# Root\n## A\n";
-    let tree = parser::parse(source).expect("fixture must be valid MMF");
-
-    assert_eq!(
-        plan_move_subtree(
-            &tree,
-            source,
-            tree.root().subtree_source_range.clone(),
-            node_range(&tree, "A"),
-            MoveSubtreeTarget::AfterSibling,
-            1,
-        ),
-        EditPlan::Consume
-    );
+macro_rules! rejected_subtree_moves {
+    ($($name:ident: $source:literal, $node:literal, $anchor:literal => $target:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let tree = parser::parse($source).expect("fixture must be valid MMF");
+                assert_eq!(
+                    plan_move_subtree(
+                        &tree,
+                        $source,
+                        node_range(&tree, $node),
+                        node_range(&tree, $anchor),
+                        MoveSubtreeTarget::$target,
+                        1,
+                    ),
+                    EditPlan::Consume
+                );
+            }
+        )+
+    };
 }
 
-#[test]
-fn move_subtree_rejects_the_root_as_a_sibling_anchor() {
-    let source = "# Root\n## A\n";
-    let tree = parser::parse(source).expect("fixture must be valid MMF");
-
-    assert_eq!(
-        plan_move_subtree(
-            &tree,
-            source,
-            node_range(&tree, "A"),
-            tree.root().subtree_source_range.clone(),
-            MoveSubtreeTarget::BeforeSibling,
-            1,
-        ),
-        EditPlan::Consume
-    );
-}
-
-#[test]
-fn move_subtree_rejects_a_descendant_as_anchor() {
-    let source = "# Root\n## A\n### A1\n## B\n";
-    let tree = parser::parse(source).expect("fixture must be valid MMF");
-
-    assert_eq!(
-        plan_move_subtree(
-            &tree,
-            source,
-            node_range(&tree, "A"),
-            node_range(&tree, "A1"),
-            MoveSubtreeTarget::LastChild,
-            1,
-        ),
-        EditPlan::Consume
-    );
+rejected_subtree_moves! {
+    move_subtree_rejects_the_root: "# Root\n## A\n", "Root", "A" => AfterSibling,
+    move_subtree_rejects_the_root_as_a_sibling_anchor:
+        "# Root\n## A\n", "A", "Root" => BeforeSibling,
+    move_subtree_rejects_a_descendant_as_anchor:
+        "# Root\n## A\n### A1\n## B\n", "A", "A1" => LastChild,
 }
 
 #[test]

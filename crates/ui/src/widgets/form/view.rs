@@ -1,3 +1,4 @@
+use crate::core::stack::{Align, Stack};
 use std::any::Any;
 use std::borrow::Cow;
 use std::time::Instant;
@@ -185,17 +186,14 @@ impl FormView {
         }
 
         let section_gap = self.section_gap_px(ctx.dpi);
-        let section_width = self.rect.w.max(0.0);
-        let mut cursor_y = 0.0;
-
+        let mut sections = Stack::Vertical.cursor(self.rect, section_gap);
         for section in &mut self.sections {
-            let section_height = section.preferred_height(ctx.dpi);
-            section.set_rect(Rect::new(0.0, 0.0, section_width, section_height), ctx);
-            self.section_rects.push(Rect::new(0.0, cursor_y, section_width, section_height));
-            cursor_y += section_height + section_gap;
+            let rect = sections.push(section.preferred_height(ctx.dpi), Align::Stretch);
+            section.set_rect(Rect::new(0.0, 0.0, rect.w, rect.h), ctx);
+            self.section_rects.push(rect);
         }
 
-        self.content_height = cursor_y - section_gap;
+        self.content_height = sections.position() - section_gap;
         self.clamp_scroll_offset();
         self.set_keyboard_focus(self.focused_id);
         self.layout_scrollbar(ctx);
@@ -426,8 +424,12 @@ impl Widget for FormView {
         output: &mut Vec<AccessibilityNode>,
     ) {
         for (section_index, section) in self.sections.iter().enumerate() {
-            let Some(section_rect) = self.section_draw_rect(section_index) else { continue };
-            let Some(visible_rect) = self.visible_section_rect(section_rect) else { continue };
+            let Some(section_rect) = self.section_draw_rect(section_index) else {
+                continue;
+            };
+            let Some(visible_rect) = self.visible_section_rect(section_rect) else {
+                continue;
+            };
             section.collect_accessibility_nodes_in_viewport(
                 &context.offset_by(section_rect.x, section_rect.y),
                 visible_rect,

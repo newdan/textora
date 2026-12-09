@@ -5,20 +5,22 @@ mod tests {
     use crate::core::measure::NoopMeasure;
     use crate::core::paint::{DrawCmd, DrawList};
     use crate::core::widget::WidgetAction;
-    use crate::core::{
-        Event, EventCtx, KeyCode, LayoutCtx, Modifiers, MouseButton, PaintCtx, Rect, Widget,
-    };
+    use crate::core::{Event, EventCtx, KeyCode, Modifiers, MouseButton, PaintCtx, Rect, Widget};
 
     use crate::tab_bar::TabInfo;
+    use crate::test_support::{
+        SidebarInputBuilder, WidgetDriver, default_metrics, default_theme, layout_context,
+        layout_widget,
+    };
     use crate::theme::Theme;
     use crate::widgets::list::ListItemIndicator;
     use crate::widgets::sidebar::{
         NewDocumentKind, SidebarAction, SidebarConfig, SidebarHeaderLayout, SidebarPopupKind,
-        SidebarWidget, SidebarWidgetInput, Visibility,
+        SidebarWidget, Visibility,
     };
 
     fn test_theme() -> Theme {
-        let mut t = crate::theme::test_theme();
+        let mut t = default_theme();
         t.editor.foreground = [0.9, 0.9, 0.9, 1.0];
         t.palette.bg_surface = [0.15, 0.15, 0.15, 1.0];
         t.palette.bg_active = [0.25, 0.25, 0.25, 1.0];
@@ -38,45 +40,27 @@ mod tests {
     }
 
     fn make_dirty_tab(title: &str) -> TabInfo {
-        TabInfo {
-            title: title.into(),
-            file_path: None,
-            is_dirty: true,
-            pinned: false,
-            language: "rust".into(),
-        }
+        TabInfo { is_dirty: true, ..make_tab(title) }
     }
 
-    fn metrics(dpi: f32) -> crate::settings::UiMetrics {
-        crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), dpi)
-    }
-
-    fn sidebar_settings() -> crate::widgets::sidebar::SidebarSettingsInput {
-        crate::widgets::sidebar::SidebarSettingsInput::default()
-    }
-
-    fn sidebar_widget_input(tabs: Vec<TabInfo>, active_index: Option<usize>) -> SidebarWidgetInput {
-        SidebarWidgetInput {
-            tabs,
-            active_index,
-            header_layout: SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 },
-            screen_size_px: (800.0, 600.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        }
+    fn sidebar_widget_input(
+        tabs: Vec<TabInfo>,
+        active_index: Option<usize>,
+    ) -> SidebarInputBuilder {
+        SidebarInputBuilder::new(tabs, active_index)
+            .header(SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 })
+            .screen_size((800.0, 600.0))
     }
 
     fn new_document_widget() -> SidebarWidget {
         let mut widget =
-            SidebarWidget::new(SidebarConfig { pinned: true, width: 220.0 }, metrics(1.0));
-        widget.set_input(sidebar_widget_input(Vec::new(), None));
+            SidebarWidget::new(SidebarConfig { pinned: true, width: 220.0 }, default_metrics(1.0));
+        widget.set_input(sidebar_widget_input(Vec::new(), None).build());
         widget
     }
 
     fn layout_new_document_widget(widget: &mut SidebarWidget, theme: &Theme) {
-        let mut measure = NoopMeasure;
-        let mut layout_ctx = LayoutCtx { ui_measure: None, measure: &mut measure, theme, dpi: 1.0 };
-        widget.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut layout_ctx);
+        layout_widget(widget, Rect::new(0.0, 0.0, 220.0, 800.0), theme, 1.0);
     }
 
     fn new_document_menu_item_action(kind: NewDocumentKind) -> SidebarAction {
@@ -88,13 +72,10 @@ mod tests {
         rect: Rect,
         event_ctx: &mut EventCtx<'_>,
     ) -> Option<WidgetAction> {
-        let px = rect.x + rect.w * 0.5;
-        let py = rect.y + rect.h * 0.5;
-        assert_eq!(
-            widget.on_event(&Event::MouseDown { px, py, button: MouseButton::Left }, event_ctx,),
-            Some(WidgetAction::Consumed)
-        );
-        widget.on_event(&Event::MouseUp { px, py, button: MouseButton::Left }, event_ctx)
+        let center = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let mut driver = WidgetDriver::new(widget, event_ctx);
+        assert_eq!(driver.mouse_down(center), Some(WidgetAction::Consumed));
+        driver.mouse_up(center)
     }
 
     #[test]
@@ -124,13 +105,10 @@ mod tests {
         let mut shaper = shaping::Shaper::new().expect("sidebar typography test requires fonts");
         for dpi in [1.0, 1.5, 2.0] {
             let mut widget = new_document_widget();
-            let mut input = sidebar_widget_input(Vec::new(), None);
-            input.metrics = metrics(dpi);
-            widget.set_input(input);
+            widget.set_input(sidebar_widget_input(Vec::new(), None).dpi(dpi).build());
             widget.set_sidebar_width(220.0 * dpi);
             let mut measure = NoopMeasure;
-            let mut layout_context =
-                LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi };
+            let mut layout_context = layout_context(&theme, &mut measure, dpi);
             widget.set_rect(Rect::new(0.0, 0.0, 220.0 * dpi, 800.0 * dpi), &mut layout_context);
             let mut draw_list = DrawList::new();
             let mut paint_context = PaintCtx::new(&mut draw_list, &theme, dpi);
@@ -240,15 +218,16 @@ mod tests {
 
     #[test]
     fn widget_input_replaces_geometry_metrics_and_behavior() {
-        let mut widget = SidebarWidget::new(SidebarConfig::new_default(), metrics(1.0));
-        let mut first = sidebar_widget_input(vec![make_tab("first")], Some(0));
+        let mut widget = SidebarWidget::new(SidebarConfig::new_default(), default_metrics(1.0));
+        let mut first = sidebar_widget_input(vec![make_tab("first")], Some(0)).build();
         first.settings.word_wrap = false;
         widget.set_input(first);
 
-        let mut second = sidebar_widget_input(vec![make_tab("second")], None);
-        second.header_layout = SidebarHeaderLayout::TitleBar { toggle_left_logical: 24.0 };
-        second.screen_size_px = (400.0, 300.0);
-        second.metrics = metrics(2.0);
+        let mut second = sidebar_widget_input(vec![make_tab("second")], None)
+            .header(SidebarHeaderLayout::TitleBar { toggle_left_logical: 24.0 })
+            .screen_size((400.0, 300.0))
+            .dpi(2.0)
+            .build();
         second.settings.word_wrap = true;
         widget.set_input(second);
 
@@ -268,23 +247,11 @@ mod tests {
     #[test]
     fn widget_paint_emits_background_and_header() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![make_tab("a.rs")],
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(vec![make_tab("a.rs")], Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let mut dl = DrawList::new();
         let mut pc =
@@ -302,11 +269,10 @@ mod tests {
     fn sidebar_toggle_paint_stays_in_place_during_hover_animation() {
         let theme = test_theme();
         let config = SidebarConfig { pinned: false, ..SidebarConfig::new_default() };
-        let mut widget = SidebarWidget::new(config, metrics(1.0));
-        widget.set_input(sidebar_widget_input(Vec::new(), None));
+        let mut widget = SidebarWidget::new(config, default_metrics(1.0));
+        widget.set_input(sidebar_widget_input(Vec::new(), None).build());
         let mut measure = NoopMeasure;
-        let mut layout_ctx =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
+        let mut layout_ctx = layout_context(&theme, &mut measure, 1.0);
         let bounds = Rect::new(0.0, 0.0, 220.0, 800.0);
         let paint_toggle = |widget: &SidebarWidget| {
             let mut list = DrawList::new();
@@ -350,23 +316,11 @@ mod tests {
     #[test]
     fn widget_new_document_button_activates_on_matching_mouse_release() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
         let main = w.current_layout().expect("layout must exist").new_btn_rect;
@@ -441,13 +395,8 @@ mod tests {
         let mut shaper = shaping::Shaper::new().expect("按钮间距测试需要字体");
         for dpi in [1.0, 1.5, 2.0] {
             let mut widget = new_document_widget();
-            let mut input = sidebar_widget_input(Vec::new(), None);
-            input.metrics = metrics(dpi);
-            widget.set_input(input);
-            let mut measure = NoopMeasure;
-            let mut layout_ctx =
-                LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi };
-            widget.set_rect(Rect::new(0.0, 0.0, 220.0 * dpi, 800.0 * dpi), &mut layout_ctx);
+            widget.set_input(sidebar_widget_input(Vec::new(), None).dpi(dpi).build());
+            layout_widget(&mut widget, Rect::new(0.0, 0.0, 220.0 * dpi, 800.0 * dpi), &theme, dpi);
             let dropdown = widget.current_layout().expect("侧栏应完成布局").new_menu_btn_rect;
             let mut draw_list = DrawList::new();
             let mut context = PaintCtx::new(&mut draw_list, &theme, dpi);
@@ -594,7 +543,7 @@ mod tests {
         assert!(widget.open_menu().is_some());
 
         let action =
-            widget.on_event(&Event::KeyDown(KeyCode::Escape, Modifiers::NONE), &mut event_ctx);
+            WidgetDriver::new(&mut widget, &mut event_ctx).press(KeyCode::Escape, Modifiers::NONE);
         assert!(action.is_none() || action == Some(WidgetAction::Sidebar(SidebarAction::Hovered)));
         assert!(widget.open_menu().is_none());
     }
@@ -602,25 +551,13 @@ mod tests {
     #[test]
     fn click_in_list_emits_switch_tab() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![make_tab("a.rs"), make_tab("b.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let list_clip = w.current_layout().unwrap().list_clip;
         let cy = list_clip.y + 12.0; // 第一行中点附近
@@ -642,23 +579,11 @@ mod tests {
     #[test]
     fn widget_mousedown_settings_button() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let dpi = 1.0;
         let settings_y = 800.0 - 28.0 * dpi + 10.0;
@@ -675,23 +600,11 @@ mod tests {
     #[test]
     fn widget_capturing_when_menu_open() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![make_tab("a.rs")],
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(vec![make_tab("a.rs")], Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Without menu: not capturing
         assert!(!w.is_capturing(), "should not capture without menu");
@@ -710,15 +623,10 @@ mod tests {
     #[test]
     fn widget_hit_delegates_to_rect() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         assert!(w.hit(100.0, 400.0));
         assert!(!w.hit(300.0, 400.0));
@@ -732,22 +640,12 @@ mod tests {
         // widget.hit() 路由事件，必须额外包含 menu_btn_rect 才能让 hamburger
         // 接到点击（否则 events.rs 的 title-bar guard 会先吞掉点击）。
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
 
         let t = test_theme();
         let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
+        let mut lc = layout_context(&t, &mut m, 1.0);
         // 模拟 dock 给 sidebar 切的 rect 在 title_h 之下
         w.set_rect(Rect::new(0.0, 28.0, 220.0, 772.0), &mut lc);
 
@@ -763,25 +661,13 @@ mod tests {
     #[test]
     fn dirty_tab_has_dot_indicator_in_list() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![make_dirty_tab("unsaved.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Verify list items have Dot indicator
         let items = w.list.items();
@@ -794,10 +680,7 @@ mod tests {
     #[test]
     fn widget_downcast_works() {
         let cfg = SidebarConfig::new_default();
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         let r: &dyn Widget = &w;
         assert!(r.as_any().downcast_ref::<SidebarWidget>().is_some());
     }
@@ -807,10 +690,7 @@ mod tests {
     #[test]
     fn widget_open_menu_initially_none() {
         let cfg = SidebarConfig::new_default();
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         assert!(w.open_menu().is_none());
     }
 
@@ -818,10 +698,7 @@ mod tests {
     fn widget_set_open_menu_then_retrieve() {
         use crate::widgets::popup_menu::PopupMenu;
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         let menu = PopupMenu {
             items: vec![],
             item_rects: vec![],
@@ -838,10 +715,7 @@ mod tests {
     #[test]
     fn widget_dispatch_menu_click_no_menu_returns_none() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         let result = w.dispatch_menu_click(50.0, 50.0);
         assert!(result.is_none());
     }
@@ -849,10 +723,7 @@ mod tests {
     #[test]
     fn widget_is_visible_explicit_pinned_true() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         // explicit pinned=true → Pinned → visible
         assert!(w.is_visible());
     }
@@ -861,10 +732,7 @@ mod tests {
     fn widget_is_visible_hidden_state_false() {
         let mut cfg = SidebarConfig::new_default();
         cfg.pinned = false;
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         // pinned=false → Hidden → not visible
         assert!(!w.is_visible());
     }
@@ -873,16 +741,10 @@ mod tests {
     fn widget_is_visible_pinned_true() {
         let mut cfg = SidebarConfig::new_default();
         cfg.pinned = true;
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         assert!(w.is_visible());
 
-        let mut w2 = SidebarWidget::new(
-            SidebarConfig::new_default(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w2 = SidebarWidget::new(SidebarConfig::new_default(), default_metrics(1.0));
         w2.set_visibility(Visibility::Pinned);
         assert!(w2.is_visible());
     }
@@ -890,18 +752,14 @@ mod tests {
     #[test]
     fn widget_on_scroll_updates_offset() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(
+            SidebarInputBuilder::new(
+                (0..20).map(|i| make_tab(&format!("file{}.rs", i))).collect(),
+                Some(0),
+            )
+            .build(),
         );
-        w.set_input(SidebarWidgetInput {
-            tabs: (0..20).map(|i| make_tab(&format!("file{}.rs", i))).collect(),
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
         let initial = w.list_scroll_offset();
         w.on_scroll(50.0, 20);
         assert!(w.list_scroll_offset() > initial, "scroll offset should increase after on_scroll");
@@ -910,20 +768,14 @@ mod tests {
     #[test]
     fn widget_hovered_index_initially_none() {
         let cfg = SidebarConfig::new_default();
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         assert_eq!(w.hovered_index(), None);
     }
 
     #[test]
     fn widget_set_hovered_index_works() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_hovered_index(Some(3));
         assert_eq!(w.hovered_index(), Some(3));
         w.set_hovered_index(None);
@@ -933,20 +785,14 @@ mod tests {
     #[test]
     fn widget_pinned_default_true() {
         let cfg = SidebarConfig::new_default();
-        let w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let w = SidebarWidget::new(cfg, default_metrics(1.0));
         assert!(w.pinned(), "default should be pinned");
     }
 
     #[test]
     fn widget_set_pinned_works() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_pinned(false);
         assert!(!w.pinned());
         w.set_pinned(true);
@@ -956,10 +802,7 @@ mod tests {
     #[test]
     fn widget_sidebar_width_get_set() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         let initial = w.sidebar_width();
         assert!(initial > 0.0);
         w.set_sidebar_width(300.0);
@@ -969,10 +812,7 @@ mod tests {
     #[test]
     fn widget_set_sidebar_width_clamps() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         // Below min should clamp to 160
         w.set_sidebar_width(50.0);
         assert!((w.sidebar_width() - 160.0).abs() < 0.01);
@@ -984,22 +824,10 @@ mod tests {
     #[test]
     fn widget_hit_test_px_public_delegates() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let main = w.current_layout().expect("sidebar layout must exist").new_btn_rect;
         let result = w.hit_test_px(main.x + main.w * 0.5, main.y + main.h * 0.5);
@@ -1010,40 +838,18 @@ mod tests {
     #[test]
     fn widget_current_layout_delegates() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
         assert!(w.current_layout().is_some());
     }
 
     #[test]
     fn widget_on_mouse_move_full_does_not_panic() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
         // Should not panic
         w.on_mouse_move_full(10.0, 10.0, 1200.0, 800.0);
     }
@@ -1053,22 +859,10 @@ mod tests {
     #[test]
     fn widget_open_settings_menu_creates_popup() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![make_tab("a.rs")],
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(vec![make_tab("a.rs")], Some(0)).build());
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
         assert!(w.open_menu().is_none());
         w.open_settings_menu();
         assert!(w.open_menu().is_some());
@@ -1077,25 +871,13 @@ mod tests {
     #[test]
     fn widget_right_click_on_tab_emits_context_menu() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![make_tab("a.rs"), make_tab("b.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let list_clip = w.current_layout().unwrap().list_clip;
         let cy = list_clip.y + 12.0;
@@ -1117,22 +899,10 @@ mod tests {
     fn widget_settings_menu_click_outside_dismisses() {
         use crate::widgets::popup_menu::PopupMenu;
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![make_tab("a.rs")],
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(vec![make_tab("a.rs")], Some(0)).build());
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Open a menu
         let menu = PopupMenu {
@@ -1160,25 +930,14 @@ mod tests {
     fn hidden_hamburger_click_toggles_visibility() {
         // Bug 1.2 reproduction: hamburger in hidden state should toggle visibility
         let cfg = SidebarConfig { pinned: false, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        w.set_input(SidebarWidgetInput {
-            tabs: vec![],
-            active_index: None,
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (800.0, 600.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
+        w.set_input(SidebarInputBuilder::new(Vec::new(), None).screen_size((800.0, 600.0)).build());
         // Hidden state starts with visibility == Hidden
         assert_eq!(w.visibility(), Visibility::Hidden);
 
         // Compute layout: hamburger btn_rect needs set_rect first
         let t = test_theme();
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut NoopMeasure, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 600.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 600.0), &t, 1.0);
 
         // MouseDown on hamburger (top-left area of the sidebar header)
         let mut ec = EventCtx::new(&t, 1.0);
@@ -1201,10 +960,7 @@ mod tests {
     fn settings_button_click_opens_settings_menu() {
         // Bug 1.3: settings button click should open settings menu
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
         // Add some tabs so layout is computed
         let tabs = vec![TabInfo {
             title: "test.rs".into(),
@@ -1213,19 +969,10 @@ mod tests {
             pinned: false,
             language: "rust".into(),
         }];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (800.0, 600.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).screen_size((800.0, 600.0)).build());
 
         let t = test_theme();
-        let mut ctx =
-            LayoutCtx { ui_measure: None, measure: &mut NoopMeasure, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 600.0), &mut ctx);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 600.0), &t, 1.0);
         // After layout, settings_btn_rect should exist
         assert!(w.hit_test_px(210.0, 590.0).is_some() || true, "Layout computed");
 
@@ -1248,10 +995,7 @@ mod tests {
     fn new_document_button_click_emits_new_document() {
         // Audit test 3: new_btn click → NewDocument
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg.clone(),
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg.clone(), default_metrics(1.0));
         let tabs = vec![TabInfo {
             title: "test.rs".into(),
             file_path: Some(std::path::PathBuf::from("test.rs")),
@@ -1259,18 +1003,10 @@ mod tests {
             pinned: false,
             language: "rust".into(),
         }];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (800.0, 600.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).screen_size((800.0, 600.0)).build());
 
         let t = test_theme();
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut NoopMeasure, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 600.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 600.0), &t, 1.0);
 
         let mut ec = EventCtx::new(&t, 1.0);
         let main = w.current_layout().expect("layout must exist").new_btn_rect;
@@ -1290,10 +1026,7 @@ mod tests {
     #[test]
     fn pinned_tab_has_pinned_field_in_list_item() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![
             make_tab("a.rs"),
@@ -1305,19 +1038,10 @@ mod tests {
                 language: "rust".into(),
             },
         ];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         let items = w.list.items();
         assert_eq!(items.len(), 2);
@@ -1329,25 +1053,13 @@ mod tests {
     #[test]
     fn close_btn_click_on_hovered_item_emits_close_tab() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![make_tab("a.rs"), make_tab("b.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Compute the list rect origin (where list items start)
         let dpi = 1.0f32;
@@ -1357,7 +1069,7 @@ mod tests {
         let hover_x = row_rect.x + row_rect.w * 0.5;
         let hover_y = row_rect.y + row_rect.h * 0.5;
         let mut ec = EventCtx::new(&t, 1.0);
-        let _ = w.on_event(&Event::MouseMove { px: hover_x, py: hover_y }, &mut ec);
+        let _ = WidgetDriver::new(&mut w, &mut ec).hover((hover_x, hover_y));
 
         // Verify the list's hovered_index was set
         assert_eq!(w.list.hovered_index(), Some(0), "List hover should be set to index 0");
@@ -1396,10 +1108,7 @@ mod tests {
         // tab_index_map: [1, 0, 2]
         // close sorted_idx=1 → ws_idx=0, close sorted_idx=2 → ws_idx=2
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![
             make_tab("unpinned_0.rs"),
@@ -1412,19 +1121,10 @@ mod tests {
             },
             make_tab("unpinned_2.rs"),
         ];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Verify sort order: pinned first
         let items = w.list.items();
@@ -1438,7 +1138,7 @@ mod tests {
         let hover_x = row1.x + row1.w * 0.5;
         let hover_y = row1.y + row1.h * 0.5;
         let mut ec = EventCtx::new(&t, 1.0);
-        let _ = w.on_event(&Event::MouseMove { px: hover_x, py: hover_y }, &mut ec);
+        let _ = WidgetDriver::new(&mut w, &mut ec).hover((hover_x, hover_y));
         assert_eq!(w.list.hovered_index(), Some(1));
 
         // Click close button on sorted index 1
@@ -1467,24 +1167,14 @@ mod tests {
     #[test]
     fn dirty_flag_prevents_rebuild_on_set_rect() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs = vec![make_tab("a.rs"), make_tab("b.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
         let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
+        let mut lc = layout_context(&t, &mut m, 1.0);
 
         // First set_rect: dirty=true → rebuilds list items
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
@@ -1499,14 +1189,7 @@ mod tests {
 
         // set_input should re-set dirty
         let tabs2 = vec![make_tab("c.rs")];
-        w.set_input(SidebarWidgetInput {
-            tabs: tabs2,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs2, Some(0)).build());
         assert!(w.list_items_dirty, "dirty should be true after set_input");
 
         // Third set_rect: dirty=true → rebuilds with new data
@@ -1519,24 +1202,14 @@ mod tests {
     #[test]
     fn scroll_moves_items_and_hit_follows() {
         let cfg = SidebarConfig::new_default();
-        let mut w = SidebarWidget::new(
-            cfg,
-            crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
         let tabs: Vec<_> = (0..30).map(|i| make_tab(&format!("t{}.rs", i))).collect();
-        w.set_input(SidebarWidgetInput {
-            tabs,
-            active_index: Some(0),
-            header_layout: SidebarHeaderLayout::Inline,
-            screen_size_px: (1200.0, 800.0),
-            metrics: metrics(1.0),
-            settings: sidebar_settings(),
-        });
+        w.set_input(SidebarInputBuilder::new(tabs, Some(0)).build());
 
         let t = test_theme();
         let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
+        let mut lc = layout_context(&t, &mut m, 1.0);
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
 
         let dpi = 1.0f32;
@@ -1589,15 +1262,19 @@ mod tests {
         for dpi in [1.0, 2.0] {
             for width in [160.0, 220.0, 400.0] {
                 let cfg = SidebarConfig { pinned: true, width };
-                let mut widget = SidebarWidget::new(cfg, metrics(dpi));
-                let mut input = sidebar_widget_input(Vec::new(), None);
-                input.metrics = metrics(dpi);
-                input.screen_size_px = (1200.0 * dpi, 800.0 * dpi);
-                widget.set_input(input);
-                let mut measure = NoopMeasure;
-                let mut layout_ctx =
-                    LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi };
-                widget.set_rect(Rect::new(0.0, 0.0, width * dpi, 800.0 * dpi), &mut layout_ctx);
+                let mut widget = SidebarWidget::new(cfg, default_metrics(dpi));
+                widget.set_input(
+                    sidebar_widget_input(Vec::new(), None)
+                        .dpi(dpi)
+                        .screen_size((1200.0 * dpi, 800.0 * dpi))
+                        .build(),
+                );
+                layout_widget(
+                    &mut widget,
+                    Rect::new(0.0, 0.0, width * dpi, 800.0 * dpi),
+                    &theme,
+                    dpi,
+                );
                 let layout = widget.current_layout().expect("sidebar is laid out").clone();
                 let mut event_ctx = EventCtx::new(&theme, dpi);
                 assert_eq!(
@@ -1614,7 +1291,7 @@ mod tests {
 }
 #[cfg(test)]
 mod sidebar_integration_tests {
-
+    use crate::test_support::default_metrics;
     use crate::view_mode::ViewMode;
     use crate::widgets::sidebar::{
         NewDocumentKind, SidebarAction, SidebarConfig, SidebarHeaderLayout, SidebarKey,
@@ -1679,13 +1356,7 @@ mod sidebar_integration_tests {
         let state = SidebarState::new(&cfg);
         assert_eq!(state.visibility(), Visibility::Pinned);
         assert!(state.is_visible());
-        assert_eq!(
-            state.editor_left_offset(
-                &cfg,
-                &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0)
-            ),
-            220.0
-        );
+        assert_eq!(state.editor_left_offset(&cfg, &default_metrics(1.0)), 220.0);
     }
 
     // ── Cmd+B / Esc ──
@@ -1733,29 +1404,11 @@ mod sidebar_integration_tests {
     fn editor_left_offset_only_when_pinned() {
         let cfg = SidebarConfig { pinned: false, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
-        assert_eq!(
-            state.editor_left_offset(
-                &cfg,
-                &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0)
-            ),
-            0.0
-        );
+        assert_eq!(state.editor_left_offset(&cfg, &default_metrics(1.0)), 0.0);
         state.set_visibility(Visibility::HoverPeek);
-        assert_eq!(
-            state.editor_left_offset(
-                &cfg,
-                &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0)
-            ),
-            0.0
-        );
+        assert_eq!(state.editor_left_offset(&cfg, &default_metrics(1.0)), 0.0);
         state.set_visibility(Visibility::Pinned);
-        assert_eq!(
-            state.editor_left_offset(
-                &cfg,
-                &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0)
-            ),
-            220.0
-        );
+        assert_eq!(state.editor_left_offset(&cfg, &default_metrics(1.0)), 220.0);
     }
 
     // ── Hover 状态机 ──
@@ -1766,19 +1419,8 @@ mod sidebar_integration_tests {
         let mut state = SidebarState::new(&cfg);
         let now = std::time::Instant::now();
         // py=10.0 within header area (HEADER_H=28dp)
-        state.on_mouse_move(
-            1.0,
-            10.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        let (changed, _animating) = state.tick(
-            now,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(1.0, 10.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
+        let (changed, _animating) = state.tick(now, &cfg, &default_metrics(1.0));
         assert!(changed, "should trigger instantly from hot zone");
         assert_eq!(state.visibility(), Visibility::HoverPeek);
     }
@@ -1788,19 +1430,9 @@ mod sidebar_integration_tests {
         let cfg = SidebarConfig { pinned: false, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
         let now = std::time::Instant::now();
-        state.on_mouse_move(
-            20.0,
-            100.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        let (changed, _animating) = state.tick(
-            now + std::time::Duration::from_millis(200),
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(20.0, 100.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
+        let (changed, _animating) =
+            state.tick(now + std::time::Duration::from_millis(200), &cfg, &default_metrics(1.0));
         assert!(!changed);
         assert_eq!(state.visibility(), Visibility::Hidden);
     }
@@ -1810,43 +1442,21 @@ mod sidebar_integration_tests {
         let cfg = SidebarConfig { pinned: false, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
         let now = std::time::Instant::now();
-        state.on_mouse_move(
-            1.0,
-            10.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        let (_changed, _animating) = state.tick(
-            now,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(1.0, 10.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
+        let (_changed, _animating) = state.tick(now, &cfg, &default_metrics(1.0));
         assert_eq!(state.visibility(), Visibility::HoverPeek);
         // Mouse leaves sidebar area
-        state.on_mouse_move(
-            300.0,
-            10.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(300.0, 10.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
         // Next tick should immediately start fading out (0ms leave delay)
         let right_after = std::time::Instant::now();
-        let (changed, _animating) = state.tick(
-            right_after,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let (changed, _animating) = state.tick(right_after, &cfg, &default_metrics(1.0));
         assert!(changed, "should start fading immediately after leave");
         assert_eq!(state.visibility(), Visibility::HoverPeekFadingOut);
         // Fade out completes after 150ms
         let (changed2, _animating2) = state.tick(
             right_after + std::time::Duration::from_millis(151),
             &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
+            &default_metrics(1.0),
         );
         assert!(changed2);
         assert_eq!(state.visibility(), Visibility::Hidden);
@@ -1857,27 +1467,10 @@ mod sidebar_integration_tests {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
         let now = std::time::Instant::now();
-        state.on_mouse_move(
-            1.0,
-            100.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        state.on_mouse_move(
-            300.0,
-            100.0,
-            800.0,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
-        let (changed, _animating) = state.tick(
-            now + std::time::Duration::from_millis(500),
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(1.0, 100.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
+        state.on_mouse_move(300.0, 100.0, 800.0, 600.0, &cfg, &default_metrics(1.0));
+        let (changed, _animating) =
+            state.tick(now + std::time::Duration::from_millis(500), &cfg, &default_metrics(1.0));
         assert!(!changed);
         assert_eq!(state.visibility(), Visibility::Pinned);
     }
@@ -1890,15 +1483,11 @@ mod sidebar_integration_tests {
         let mut state = SidebarState::new(&cfg);
         let tabs = vec![tab_info("a.txt"), tab_info("b.txt")];
         let input = sidebar_input(&tabs, 0);
-        state.update_layout(
-            &input,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,
             600.0,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
+            &default_metrics(1.0),
             &crate::widgets::sidebar::SidebarSettingsInput::default(),
         );
         let menu = state.open_menu();
@@ -1912,15 +1501,11 @@ mod sidebar_integration_tests {
         let mut state = SidebarState::new(&cfg);
         let tabs = vec![tab_info("a.txt")];
         let input = sidebar_input(&tabs, 0);
-        state.update_layout(
-            &input,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,
             600.0,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
+            &default_metrics(1.0),
             &crate::widgets::sidebar::SidebarSettingsInput::default(),
         );
         assert!(state.open_menu().is_some());
@@ -1936,20 +1521,9 @@ mod sidebar_integration_tests {
         let mut state = SidebarState::new(&cfg);
         let narrow_w = 200.0;
         // py=10.0 within header area
-        state.on_mouse_move(
-            1.0,
-            10.0,
-            narrow_w,
-            600.0,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.on_mouse_move(1.0, 10.0, narrow_w, 600.0, &cfg, &default_metrics(1.0));
         let now = std::time::Instant::now();
-        let (changed, _animating) = state.tick(
-            now,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        let (changed, _animating) = state.tick(now, &cfg, &default_metrics(1.0));
         assert!(changed);
         assert_eq!(state.visibility(), Visibility::HoverPeek);
     }
@@ -1965,15 +1539,11 @@ mod sidebar_integration_tests {
 
         let tabs = vec![tab_info("a.txt")];
         let input = sidebar_input(&tabs, 0);
-        state.update_layout(
-            &input,
-            &cfg,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
-        );
+        state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,
             600.0,
-            &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
+            &default_metrics(1.0),
             &crate::widgets::sidebar::SidebarSettingsInput::default(),
         );
         assert!(state.open_menu().is_some());

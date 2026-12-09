@@ -3,6 +3,7 @@ use ui::core::widget::{KeyCode, Modifiers};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::MouseScrollDelta;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::Window;
 
 #[derive(Default)]
 pub struct ImeCursorAreaCache {
@@ -30,6 +31,16 @@ impl ImeCursorAreaCache {
 
     pub fn invalidate(&mut self) {
         self.last_area = None;
+    }
+
+    pub fn submit(&mut self, window: &Window, pixels: Option<(f32, f32, f32, f32)>) {
+        let Some((x, y, width, height)) = pixels else {
+            self.invalidate();
+            return;
+        };
+        if let Some((position, size)) = self.update(x, y, width, height) {
+            window.set_ime_cursor_area(position, size);
+        }
     }
 }
 
@@ -267,44 +278,28 @@ mod tests {
         assert!(command_allowed_during_preedit("", &EditCommand::InsertChar("a".into())));
     }
 
-    #[test]
-    fn keycode_prefers_event_text_for_character_input() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("1".into()), Some("!")),
-            Some(KeyCode::Char('!'))
-        );
+    macro_rules! keycode_cases {
+        ($($name:ident: $key:expr, $event_text:expr => $expected:expr),+ $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    assert_eq!(winit_key_to_keycode(&$key, $event_text), $expected);
+                }
+            )+
+        };
     }
 
-    #[test]
-    fn keycode_falls_back_to_logical_character_after_control_text() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Character("a".into()), Some("\x01")),
-            Some(KeyCode::Char('a'))
-        );
-    }
-
-    #[test]
-    fn keycode_maps_named_control_keys() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Escape), None),
-            Some(KeyCode::Escape)
-        );
-    }
-
-    #[test]
-    fn keycode_maps_named_tab_to_semantic_tab_despite_event_text() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Tab), Some("\t")),
-            Some(KeyCode::Tab)
-        );
-    }
-
-    #[test]
-    fn keycode_maps_named_space_without_event_text() {
-        assert_eq!(
-            winit_key_to_keycode(&Key::Named(NamedKey::Space), None),
-            Some(KeyCode::Char(' '))
-        );
+    keycode_cases! {
+        keycode_prefers_event_text_for_character_input:
+            Key::Character("1".into()), Some("!") => Some(KeyCode::Char('!')),
+        keycode_falls_back_to_logical_character_after_control_text:
+            Key::Character("a".into()), Some("\x01") => Some(KeyCode::Char('a')),
+        keycode_maps_named_control_keys:
+            Key::Named(NamedKey::Escape), None => Some(KeyCode::Escape),
+        keycode_maps_named_tab_to_semantic_tab_despite_event_text:
+            Key::Named(NamedKey::Tab), Some("\t") => Some(KeyCode::Tab),
+        keycode_maps_named_space_without_event_text:
+            Key::Named(NamedKey::Space), None => Some(KeyCode::Char(' ')),
     }
 
     #[test]

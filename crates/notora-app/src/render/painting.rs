@@ -2,6 +2,7 @@
 
 use crate::encrypted_note_dialog::{EncryptedNoteDialog, EncryptedNoteDialogInput};
 use crate::encrypted_note_unlock::{EncryptedNoteUnlock, EncryptedNoteUnlockInput};
+use appkit_shell::canvas_viewport::paint_canvas_scrollbars;
 use appkit_shell::editor_runtime::{EditorFrame, RenderError};
 use ui::canvas_scrollbars::CanvasScrollbarsInput;
 use ui::icon::draw_icon;
@@ -470,10 +471,12 @@ impl NotoraShell {
     }
 
     pub fn paint_canvas_scrollbars(&self, context: &mut ui::PaintCtx<'_>) {
-        if self.canvas_scrollbars_input.is_none() {
-            return;
-        }
-        paint_at(context, self.canvas_rect, |context| self.canvas_scrollbars.paint(context));
+        paint_canvas_scrollbars(
+            &self.canvas_scrollbars,
+            self.canvas_scrollbars_input.is_some(),
+            self.canvas_rect,
+            context,
+        );
     }
 
     fn paint_navigation_splitter(&self, context: &mut ui::PaintCtx<'_>, layout: ShellLayout) {

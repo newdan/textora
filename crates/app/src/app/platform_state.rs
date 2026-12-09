@@ -36,7 +36,6 @@ pub(crate) struct PlatformState {
     accessibility: Option<PlatformAccessibilityAdapter>,
     redraw_state: RedrawState,
     redraw_revision: u64,
-    presenting: bool,
     last_cursor_visible: bool,
     mouse: MouseState,
     input_latency: Option<InputLatencyLog>,
@@ -74,7 +73,6 @@ impl PlatformState {
             accessibility: None,
             redraw_state: RedrawState::Requested,
             redraw_revision: 0,
-            presenting: false,
             last_cursor_visible: true,
             mouse: MouseState::new(),
             input_latency: InputLatencyLog::open(),
@@ -182,16 +180,16 @@ impl PlatformState {
     }
 
     pub(crate) fn begin_present(&mut self) -> bool {
-        if self.presenting || self.redraw_state == RedrawState::DeferredWhileOccluded {
+        let occluded = self.redraw_is_occluded();
+        if !self.frame_pacer.begin_present(occluded) {
             return false;
         }
-        self.presenting = true;
         self.clear_redraw();
         true
     }
 
     pub(crate) fn finish_present(&mut self) {
-        self.presenting = false;
+        self.frame_pacer.finish_present();
     }
 
     #[cfg(target_os = "macos")]
@@ -293,6 +291,20 @@ mod tests {
 
         state.handle_occlusion_changed(false, false);
         assert_eq!(state.redraw_state(), RedrawState::Requested);
+        assert!(state.redraw_pending());
+    }
+
+    #[test]
+    fn begin_present_clears_existing_redraw_but_preserves_a_reentrant_request() {
+        let mut state = test_platform_state();
+        assert!(state.redraw_pending());
+        assert!(state.begin_present());
+        assert!(!state.redraw_pending());
+
+        state.schedule_redraw();
+        assert!(!state.begin_present());
+        assert!(state.redraw_pending());
+        state.finish_present();
         assert!(state.redraw_pending());
     }
 

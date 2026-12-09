@@ -415,24 +415,24 @@ mod tests {
     };
     use crate::DocumentKind;
 
-    #[test]
-    fn markdown_uses_first_level_heading_and_next_content_paragraph() {
-        let summary = parse_note_text_summary(
-            DocumentKind::Markdown,
-            "fallback",
-            "# 设计\n\n> *首个段落*\n\n## 忽略二级标题",
-        );
-
-        assert_eq!(summary.title, "设计");
-        assert_eq!(summary.excerpt, "首个段落");
+    macro_rules! summary_cases {
+        ($($name:ident: $kind:ident, $source:expr => $excerpt:expr $(, $title:expr)?;)+) => {
+            $(
+                #[test]
+                fn $name() {
+                    let summary = parse_note_text_summary(DocumentKind::$kind, "fallback", $source);
+                    $(assert_eq!(summary.title, $title);)?
+                    assert_eq!(summary.excerpt, $excerpt);
+                }
+            )+
+        };
     }
 
-    #[test]
-    fn markdown_extracts_visible_prose_instead_of_source_markers() {
-        let summary = parse_note_text_summary(
-            DocumentKind::Markdown,
-            "fallback",
-            r#"---
+    summary_cases! {
+        markdown_uses_first_level_heading_and_next_content_paragraph:
+            Markdown, "# 设计\n\n> *首个段落*\n\n## 忽略二级标题" => "首个段落", "设计";
+        markdown_extracts_visible_prose_instead_of_source_markers:
+            Markdown, r#"---
 tags: [design]
 ---
 # 设计文档
@@ -444,53 +444,16 @@ let source_marker = "must not leak";
 ```
 
 第一段包含 **重点**、[链接](https://example.com) 和 `inline code`。
-"#,
-        );
-
-        assert_eq!(summary.excerpt, "第一段包含 重点、链接 和 inline code。");
-    }
-
-    #[test]
-    fn markdown_task_list_uses_task_text_without_checkbox_marker() {
-        let summary = parse_note_text_summary(
-            DocumentKind::Markdown,
-            "fallback",
-            "# Tasks\n\n- [x] 完成索引重构\n- [ ] 补充性能测试\n",
-        );
-
-        assert_eq!(summary.excerpt, "完成索引重构");
-    }
-
-    #[test]
-    fn markdown_outline_falls_back_to_direct_section_titles() {
-        let summary = parse_note_text_summary(
-            DocumentKind::Markdown,
-            "fallback",
-            "# 产品设计\n\n## 需求分析\n\n### 边界情况\n\n## 发布计划\n",
-        );
-
-        assert_eq!(summary.excerpt, "需求分析 · 发布计划");
-    }
-
-    #[test]
-    fn text_uses_first_nonempty_line_as_title() {
-        let summary =
-            parse_note_text_summary(DocumentKind::Text, "fallback", "\n\nFirst line\nSecond line");
-
-        assert_eq!(summary.title, "First line");
-        assert_eq!(summary.excerpt, "Second line");
-    }
-
-    #[test]
-    fn text_excerpt_joins_the_first_body_paragraph() {
-        let summary = parse_note_text_summary(
-            DocumentKind::Text,
-            "fallback",
-            "\n周会记录\n\n今天讨论了搜索体验，\n以及索引性能的后续安排。\n\n下一段不应进入摘要。",
-        );
-
-        assert_eq!(summary.title, "周会记录");
-        assert_eq!(summary.excerpt, "今天讨论了搜索体验， 以及索引性能的后续安排。");
+"# => "第一段包含 重点、链接 和 inline code。";
+        markdown_task_list_uses_task_text_without_checkbox_marker:
+            Markdown, "# Tasks\n\n- [x] 完成索引重构\n- [ ] 补充性能测试\n" => "完成索引重构";
+        markdown_outline_falls_back_to_direct_section_titles:
+            Markdown, "# 产品设计\n\n## 需求分析\n\n### 边界情况\n\n## 发布计划\n" => "需求分析 · 发布计划";
+        text_uses_first_nonempty_line_as_title:
+            Text, "\n\nFirst line\nSecond line" => "Second line", "First line";
+        text_excerpt_joins_the_first_body_paragraph:
+            Text, "\n周会记录\n\n今天讨论了搜索体验，\n以及索引性能的后续安排。\n\n下一段不应进入摘要。"
+            => "今天讨论了搜索体验， 以及索引性能的后续安排。", "周会记录";
     }
 
     #[test]

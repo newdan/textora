@@ -3,6 +3,7 @@
 use std::time::Instant;
 use ui::editor_toolbar::EditorToolbarAction;
 
+use appkit_shell::canvas_viewport::{CanvasScrollbarRouting, dispatch_canvas_scrollbar_event};
 use ui::canvas_scrollbars::CanvasScrollbarsAction;
 use ui::tooltip::TooltipHint;
 use ui::{Event, EventCtx, Rect, Widget, WidgetAction};
@@ -520,44 +521,18 @@ impl NotoraShell {
         event: &Event,
         event_context: &mut EventCtx,
     ) -> Option<NotoraEventRoute> {
-        if !matches!(
+        let action = dispatch_canvas_scrollbar_event(
+            &mut self.canvas_scrollbars,
+            self.canvas_scrollbars_input.is_some(),
+            self.canvas_rect,
             event,
-            Event::MouseMove { .. }
-                | Event::MouseDown { .. }
-                | Event::MouseUp { .. }
-                | Event::Wheel { .. }
-        ) {
-            return None;
-        }
-        let was_capturing = self.canvas_scrollbars.is_capturing();
-        if self.canvas_scrollbars_input.is_none() && !was_capturing {
-            return None;
-        }
-        let local_event = translate_event(event, self.canvas_rect.x, self.canvas_rect.y);
-        let pointer_hits_scrollbar = match &local_event {
-            Event::MouseMove { px, py }
-            | Event::MouseDown { px, py, .. }
-            | Event::MouseUp { px, py, .. }
-            | Event::Wheel { px, py, .. } => self.canvas_scrollbars.hit(*px, *py),
-            _ => false,
-        };
-        let should_dispatch =
-            was_capturing || pointer_hits_scrollbar || matches!(event, Event::MouseMove { .. });
-        if !should_dispatch {
-            return None;
-        }
-        let widget_action = self.canvas_scrollbars.on_event(&local_event, event_context);
-        match widget_action {
-            Some(WidgetAction::CanvasScrollbars(action)) => {
-                Some(NotoraEventRoute::canvas_scrollbar(Some(action)))
-            }
-            Some(_) => Some(NotoraEventRoute::canvas_scrollbar(None)),
-            None if matches!(event, Event::Wheel { .. }) => None,
-            None if was_capturing || pointer_hits_scrollbar => {
-                Some(NotoraEventRoute::canvas_scrollbar(None))
-            }
-            None => None,
-        }
+            event_context,
+            CanvasScrollbarRouting::ConsumeTrackPointer,
+        )?;
+        Some(NotoraEventRoute::canvas_scrollbar(match action {
+            WidgetAction::CanvasScrollbars(action) => Some(action),
+            _ => None,
+        }))
     }
 
     fn route_splitter_event(

@@ -152,6 +152,7 @@ pub struct WindowFramePacer {
     pacer: FramePacer,
     clock: Box<dyn DisplayPacingBackend>,
     last_frame_started_at: Option<Instant>,
+    presenting: bool,
 }
 
 impl Default for WindowFramePacer {
@@ -162,7 +163,12 @@ impl Default for WindowFramePacer {
 
 impl WindowFramePacer {
     fn with_clock(clock: impl DisplayPacingBackend + 'static) -> Self {
-        Self { pacer: FramePacer::default(), clock: Box::new(clock), last_frame_started_at: None }
+        Self {
+            pacer: FramePacer::default(),
+            clock: Box::new(clock),
+            last_frame_started_at: None,
+            presenting: false,
+        }
     }
 
     pub fn for_window(window: &Window, proxy: Option<EventLoopProxy<ShellEvent>>) -> Self {
@@ -212,6 +218,18 @@ impl WindowFramePacer {
         self.clock.deadline()
     }
 
+    pub fn begin_present(&mut self, occluded: bool) -> bool {
+        if occluded || self.presenting {
+            return false;
+        }
+        self.presenting = true;
+        true
+    }
+
+    pub fn finish_present(&mut self) {
+        self.presenting = false;
+    }
+
     pub fn stop(&mut self) {
         self.pacer = FramePacer::default();
         self.last_frame_started_at = None;
@@ -222,6 +240,17 @@ impl WindowFramePacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_the_clock_does_not_release_an_in_flight_present() {
+        let mut pacer = WindowFramePacer::default();
+        assert!(!pacer.begin_present(true));
+        assert!(pacer.begin_present(false));
+        pacer.stop();
+        assert!(!pacer.begin_present(false));
+        pacer.finish_present();
+        assert!(pacer.begin_present(false));
+    }
 
     #[test]
     fn isolated_input_is_immediate_and_a_burst_coalesces_until_the_tick() {

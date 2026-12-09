@@ -5,6 +5,9 @@
 use crate::editor_host::EditorHostWidget;
 use appkit_core::tab_set::types::TabId;
 use appkit_shell::SystemClipboard;
+use appkit_shell::canvas_viewport::{
+    CanvasScrollbarRouting, dispatch_canvas_scrollbar_event, paint_canvas_scrollbars,
+};
 use appkit_shell::inspector_panel::{MountedInspectorPanel, StampedInspectorPanelAction};
 #[cfg(test)]
 use appkit_shell::measure_adapter::MeasureFromShaper;
@@ -1442,12 +1445,12 @@ impl UiShell {
     }
 
     fn paint_canvas_scrollbars(&self, ctx: &mut PaintCtx) {
-        if self.canvas_scrollbars_input.is_none() {
-            return;
-        }
-        ctx.with_offset(self.dock.fill_rect.x, self.dock.fill_rect.y, |ctx| {
-            self.canvas_scrollbars.paint(ctx)
-        });
+        paint_canvas_scrollbars(
+            &self.canvas_scrollbars,
+            self.canvas_scrollbars_input.is_some(),
+            self.dock.fill_rect,
+            ctx,
+        );
     }
 
     fn paint_overlay_stack(&self, ctx: &mut PaintCtx) {
@@ -1666,36 +1669,14 @@ impl UiShell {
         ev: &Event,
         ctx: &mut EventCtx,
     ) -> Option<ui::core::widget::WidgetAction> {
-        let is_mouse_event = matches!(
+        dispatch_canvas_scrollbar_event(
+            &mut self.canvas_scrollbars,
+            self.canvas_scrollbars_input.is_some(),
+            self.dock.fill_rect,
             ev,
-            Event::MouseMove { .. }
-                | Event::MouseDown { .. }
-                | Event::MouseUp { .. }
-                | Event::Wheel { .. }
-        );
-        if !is_mouse_event {
-            return None;
-        }
-
-        let is_capturing = self.canvas_scrollbars.is_capturing();
-        if self.canvas_scrollbars_input.is_none() && !is_capturing {
-            return None;
-        }
-
-        let local_event =
-            ui::core::dock::Dock::to_local(ev, self.dock.fill_rect.x, self.dock.fill_rect.y);
-        let should_dispatch = is_capturing
-            || matches!(ev, Event::MouseMove { .. })
-            || matches!(
-                local_event.as_ref(),
-                Event::MouseDown { px, py, .. } | Event::Wheel { px, py, .. }
-                    if self.canvas_scrollbars.hit(*px, *py)
-            );
-        if !should_dispatch {
-            return None;
-        }
-
-        self.canvas_scrollbars.on_event(&local_event, ctx)
+            ctx,
+            CanvasScrollbarRouting::ActionOnly,
+        )
     }
 }
 
@@ -1745,12 +1726,12 @@ fn set_accessibility_focus(
 
 #[cfg(all(test, feature = "markdown"))]
 pub(crate) fn mounted_inspector_for_test() -> MountedInspectorPanel {
-    let mut app = crate::app::App::new(None);
-    app.push_entry_for_test(
-        crate::document_fixture::DocumentFixture::new(vec!["# Root".into()], 80, 10.0),
-        Box::new(textora_mindmap::mindmap_view::MindmapView::new()),
+    use crate::app_test_session::AppTestSession;
+
+    let mut app = AppTestSession::with_plugin(
+        AppTestSession::document(vec!["# Root".into()]),
+        textora_mindmap::mindmap_view::MindmapView::new(),
     );
-    app.switch_workspace_for_test(0);
     app.sync_plugin_state();
     app.editor_runtime.toggle_active_inspector_panel();
     app.editor_runtime.active_inspector_panel().expect("Mindmap mounts an inspector")

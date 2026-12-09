@@ -23,5 +23,7 @@ fn main() {
         std::process::exit(1);
     }
     app.set_event_loop_proxy(event_loop.create_proxy());
-    event_loop.run_app(&mut app).expect("notora event loop failed");
+    event_loop
+        .run_app(&mut appkit_shell::DesktopAppShell::new(app))
+        .expect("notora event loop failed");
 }

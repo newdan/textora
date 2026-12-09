@@ -5,16 +5,13 @@ mod macos_titlebar;
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use appkit_shell::macos::native_window;
-    use winit::platform::macos::WindowAttributesExtMacOS;
+    use appkit_shell::macos::{native_window, with_full_size_content_view};
+    use objc2_app_kit::{NSWindowStyleMask, NSWindowTitleVisibility};
 
     let event_loop = winit::event_loop::EventLoop::new()
         .expect("native titlebar regression must initialize on the main thread");
-    let attributes = winit::window::WindowAttributes::default()
-        .with_visible(false)
-        .with_titlebar_transparent(true)
-        .with_title_hidden(true)
-        .with_fullsize_content_view(true);
+    let attributes =
+        with_full_size_content_view(winit::window::WindowAttributes::default().with_visible(false));
     #[allow(deprecated)]
     let window = event_loop
         .create_window(attributes)
@@ -24,6 +21,9 @@ fn main() {
     macos_titlebar::align_traffic_lights(&window);
     let native_window =
         native_window(&window).expect("the hidden window must have an AppKit window");
+    assert!(native_window.titlebarAppearsTransparent());
+    assert_eq!(native_window.titleVisibility(), NSWindowTitleVisibility::Hidden);
+    assert!(native_window.styleMask().contains(NSWindowStyleMask::FullSizeContentView));
     assert!(
         !native_window.isMovable(),
         "native titlebar dragging must not swallow client button presses"

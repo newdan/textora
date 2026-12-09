@@ -3,21 +3,17 @@
 //! 不知道"tab/menu"概念。调用方喂入 ListItem，命中后返回 ListAction::Selected(index)。
 //! 调用方负责把 index 翻译成自己的强类型 action。
 
-use crate::core::measure::TextMeasure;
 use crate::core::text_util::truncate_title_precise;
+pub use crate::core::virtual_list::Orientation;
+use crate::core::virtual_list::{
+    ListEvent, RowHit, SelectionPolicy, UniformRows, VirtualListCore, VirtualListState,
+};
 use crate::core::widget::ControlAction;
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, DrawCmd, Event, EventCtx, KeyCode, LayoutCtx, Modifiers,
-    MouseButton, PaintCtx, Rect, Widget, WidgetAction, WidgetId,
+    AccessibilityNode, AccessibilityRole, DrawCmd, Event, EventCtx, LayoutCtx, PaintCtx, Rect,
+    Widget, WidgetAction, WidgetId,
 };
-
-/// Layout direction for the list.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Orientation {
-    Vertical,
-    Horizontal,
-}
 
 /// 固定标签左侧竖线宽度（逻辑像素）
 const PIN_BAR_WIDTH_LOGICAL: f32 = 2.0;
@@ -116,27 +112,15 @@ pub enum ListAction {
     ContextRequested { index: usize, anchor_px: (f32, f32) },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ListPressTarget {
-    Row(usize),
-    CloseButton(usize),
-}
-
 pub struct ListWidget {
-    id: Option<WidgetId>,
+    state: VirtualListState,
     rect: Rect,
     items: Vec<ListItem>,
-    active_index: Option<usize>,
-    hovered_index: Option<usize>,
-    close_hovered: bool,
-    press_target: Option<ListPressTarget>,
-    focused: bool,
-    focused_index: Option<usize>,
     style: ListStyle,
     scroll_offset: f32,
     orientation: Orientation,
-    truncated_labels: Vec<String>,
-    truncated_label_widths: Vec<f32>,
+    first_measured: usize,
+    labels: Vec<String>,
     dpi: f32,
     accessibility_label: Option<String>,
 }
@@ -144,27 +128,21 @@ pub struct ListWidget {
 impl ListWidget {
     pub fn new(style: ListStyle, orientation: Orientation) -> Self {
         Self {
-            id: None,
+            state: VirtualListState::default(),
             rect: Rect::ZERO,
             items: Vec::new(),
-            active_index: None,
-            hovered_index: None,
-            close_hovered: false,
-            press_target: None,
-            focused: false,
-            focused_index: None,
             style,
             scroll_offset: 0.0,
             orientation,
-            truncated_labels: Vec::new(),
-            truncated_label_widths: Vec::new(),
+            first_measured: 0,
+            labels: Vec::new(),
             dpi: 1.0,
             accessibility_label: None,
         }
     }
 
     pub fn with_id(mut self, id: WidgetId) -> Self {
-        self.id = Some(id);
+        self.state.id = Some(id);
         self
     }
 
@@ -174,17 +152,10 @@ impl ListWidget {
 
     pub fn set_items(&mut self, items: Vec<ListItem>) {
         self.items = items;
-        if self.press_target.is_some_and(|target| match target {
-            ListPressTarget::Row(index) | ListPressTarget::CloseButton(index) => {
-                index >= self.items.len()
-            }
-        }) {
-            self.press_target = None;
-        }
-        self.normalize_focused_index(false);
+        self.state.reconcile(self.items.len(), |i| self.items[i].kind == ListItemKind::Normal);
     }
     pub fn set_active(&mut self, idx: Option<usize>) {
-        self.active_index = idx;
+        self.state.active = idx;
     }
     pub fn set_style(&mut self, s: ListStyle) {
         self.style = s;
@@ -199,93 +170,18 @@ impl ListWidget {
         &self.items
     }
     pub fn hovered_index(&self) -> Option<usize> {
-        self.hovered_index
+        self.state.hovered()
     }
     pub fn set_hovered_index(&mut self, idx: Option<usize>) {
-        self.hovered_index = idx;
+        self.state.hover = idx.map(RowHit::Row);
     }
 
     pub fn focused_index(&self) -> Option<usize> {
-        self.focused_index
+        self.state.focus
     }
 
     fn is_selectable(&self, index: usize) -> bool {
         self.items.get(index).is_some_and(|item| item.kind == ListItemKind::Normal)
-    }
-
-    fn first_selectable_index(&self) -> Option<usize> {
-        self.items.iter().position(|item| item.kind == ListItemKind::Normal)
-    }
-
-    fn last_selectable_index(&self) -> Option<usize> {
-        self.items.iter().rposition(|item| item.kind == ListItemKind::Normal)
-    }
-
-    fn normalize_focused_index(&mut self, prefer_active: bool) {
-        if prefer_active
-            && let Some(active_index) = self.active_index.filter(|index| self.is_selectable(*index))
-        {
-            self.focused_index = Some(active_index);
-            return;
-        }
-        if self.focused_index.is_some_and(|index| self.is_selectable(index)) {
-            return;
-        }
-        self.focused_index = self.first_selectable_index();
-    }
-
-    fn move_focused_index(&mut self, forward: bool) {
-        self.normalize_focused_index(false);
-        let Some(current_index) = self.focused_index else {
-            return;
-        };
-        self.focused_index = if forward {
-            ((current_index + 1)..self.items.len())
-                .find(|index| self.is_selectable(*index))
-                .or(Some(current_index))
-        } else {
-            (0..current_index)
-                .rev()
-                .find(|index| self.is_selectable(*index))
-                .or(Some(current_index))
-        };
-    }
-
-    fn handle_keyboard_event(
-        &mut self,
-        key: KeyCode,
-        modifiers: Modifiers,
-    ) -> Option<WidgetAction> {
-        if !self.focused || modifiers != Modifiers::NONE {
-            return None;
-        }
-        let move_forward = match (self.orientation, key) {
-            (Orientation::Vertical, KeyCode::Down) | (Orientation::Horizontal, KeyCode::Right) => {
-                Some(true)
-            }
-            (Orientation::Vertical, KeyCode::Up) | (Orientation::Horizontal, KeyCode::Left) => {
-                Some(false)
-            }
-            _ => None,
-        };
-        if let Some(forward) = move_forward {
-            self.move_focused_index(forward);
-            return Some(WidgetAction::Consumed);
-        }
-        match key {
-            KeyCode::Home => {
-                self.focused_index = self.first_selectable_index();
-                Some(WidgetAction::Consumed)
-            }
-            KeyCode::End => {
-                self.focused_index = self.last_selectable_index();
-                Some(WidgetAction::Consumed)
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                self.focused_index.map(|index| WidgetAction::List(ListAction::Selected(index)))
-            }
-            _ => None,
-        }
     }
 
     /// pinned item 左侧竖线占用的总宽度（0 表示非 pinned 或 Horizontal 模式）
@@ -297,49 +193,26 @@ impl ListWidget {
         }
     }
 
-    /// 计算第 i 行的矩形（px，减去 scroll_offset 实现滚动。允许超出 bounds，交由可见行过滤处理）。
-    pub(crate) fn item_rect(&self, i: usize, dpi: f32) -> Rect {
-        match self.orientation {
-            Orientation::Vertical => {
-                let row_h = self.style.row_h_logical * dpi;
-                let pad_y = self.style.pad_y_logical * dpi;
-                let top = self.rect.y + pad_y + i as f32 * row_h - self.scroll_offset;
-                Rect::new(self.rect.x, top, self.rect.w, row_h)
-            }
-            Orientation::Horizontal => {
-                let col_w = self.style.item_w_logical * dpi;
-                let pad_x = self.style.pad_x_logical * dpi;
-                let left = self.rect.x + pad_x + i as f32 * col_w - self.scroll_offset;
-                Rect::new(left, self.rect.y, col_w, self.rect.h)
-            }
+    fn rows(&self, dpi: f32) -> UniformRows {
+        let (padding, extent) = match self.orientation {
+            Orientation::Vertical => (self.style.pad_y_logical, self.style.row_h_logical),
+            Orientation::Horizontal => (self.style.pad_x_logical, self.style.item_w_logical),
+        };
+        UniformRows {
+            rect: self.rect,
+            orientation: self.orientation,
+            padding: padding * dpi,
+            extent: extent * dpi,
+            offset: self.scroll_offset,
         }
     }
 
-    /// 把屏幕 (px, py) 翻译为命中的行 index（仅 Normal）；不可点行返回 None。
-    /// item_rect 已内含 scroll_offset，无需额外传入。
+    pub(crate) fn item_rect(&self, i: usize, dpi: f32) -> Rect {
+        self.rows(dpi).bounds(i)
+    }
+
     pub(crate) fn hit_row(&self, px: f32, py: f32, dpi: f32) -> Option<usize> {
-        if !self.rect.contains(px, py) {
-            return None;
-        }
-        match self.orientation {
-            Orientation::Vertical => {
-                for (i, item) in self.items.iter().enumerate() {
-                    let r = self.item_rect(i, dpi);
-                    if r.contains(px, py) {
-                        return matches!(item.kind, ListItemKind::Normal).then_some(i);
-                    }
-                }
-            }
-            Orientation::Horizontal => {
-                for (i, item) in self.items.iter().enumerate() {
-                    let r = self.item_rect(i, dpi);
-                    if Rect::new(r.x, self.rect.y, r.w, self.rect.h).contains(px, py) {
-                        return matches!(item.kind, ListItemKind::Normal).then_some(i);
-                    }
-                }
-            }
-        }
-        None
+        self.rows(dpi).hit(px, py).filter(|&i| self.is_selectable(i))
     }
 
     /// 检查点击是否在 close button 区域内（仅 hovered 的 closeable item）。
@@ -348,7 +221,7 @@ impl ListWidget {
         if !self.rect.contains(px, py) {
             return None;
         }
-        let i = self.hovered_index?;
+        let i = self.state.hovered()?;
         let item = self.items.get(i)?;
         if !item.closeable || item.kind != ListItemKind::Normal {
             return None;
@@ -374,53 +247,165 @@ impl ListWidget {
     }
 }
 
+fn faded(mut color: [f32; 4], alpha: f32) -> [f32; 4] {
+    color[3] *= alpha;
+    color
+}
+
+impl ListWidget {
+    fn paint_row(&self, ctx: &mut PaintCtx, i: usize, r: Rect) {
+        let item = &self.items[i];
+        let dpi = ctx.dpi;
+        let pad = self.style.pad_x_logical * dpi;
+        let alpha = ctx.global_alpha;
+        let metrics = ctx.theme.control_metrics();
+        if item.kind == ListItemKind::Separator {
+            let t = dpi.max(1.0);
+            let separator = match self.orientation {
+                Orientation::Vertical => {
+                    Rect::new(r.x + pad, r.y + (r.h - t) * 0.5, r.w - 2.0 * pad, t)
+                }
+                Orientation::Horizontal => {
+                    Rect::new(r.x + (r.w - t) * 0.5, r.y + pad, t, r.h - 2.0 * pad)
+                }
+            };
+            ctx.list.fill(separator, faded(self.style.separator, alpha));
+            return;
+        }
+        let active = item.is_active || self.state.active == Some(i);
+        let focused = self.state.focused && self.state.focus == Some(i);
+        let hovered = self.state.hovered() == Some(i) || focused;
+        let style = &self.style;
+        let (fg, bg) = match (active, hovered) {
+            (true, _) => (style.item_active_fg, Some(style.item_active_bg)),
+            (_, true) => (style.item_hover_fg, Some(style.item_hover_bg)),
+            _ => (style.item_fg, None),
+        };
+        if item.kind == ListItemKind::Normal {
+            if let Some(color) = bg {
+                ctx.list.fill_menu_hover(r, faded(color, alpha), dpi);
+            }
+            if focused {
+                let radius = metrics.compact_corner_radius_logical * dpi;
+                ctx.list.stroke_rounded(
+                    r,
+                    ctx.theme.application_theme().focus_ring,
+                    radius,
+                    metrics.focus_ring_width_logical * dpi,
+                );
+            }
+        }
+        if item.pinned {
+            let width = PIN_BAR_WIDTH_LOGICAL * dpi;
+            let inset = metrics.content_spacing_logical * dpi;
+            let bar = match self.orientation {
+                Orientation::Vertical => {
+                    Rect::new(r.x + pad, r.y + inset, width, r.h - 2.0 * inset)
+                }
+                Orientation::Horizontal => {
+                    Rect::new(r.x + inset, r.y + pad, r.w - 2.0 * inset, width)
+                }
+            };
+            ctx.list.fill_rounded(bar, faded(style.item_accent, alpha), width * 0.5);
+        }
+        self.paint_label(ctx, i, r, faded(fg, alpha), active, hovered);
+    }
+
+    fn paint_label(
+        &self,
+        ctx: &mut PaintCtx,
+        i: usize,
+        r: Rect,
+        fg: [f32; 4],
+        active: bool,
+        hovered: bool,
+    ) {
+        let item = &self.items[i];
+        let dpi = ctx.dpi;
+        let size = self.style.font_size_logical * dpi;
+        let pad = self.style.pad_x_logical * dpi;
+        let mut x = r.x + pad + self.pinned_left_offset(item, dpi);
+        if let Some(icon) = &item.icon {
+            crate::widgets::icon::draw_icon(ctx.list, icon, x, r.y + (r.h - size) * 0.5, size, fg);
+            x += size + ctx.theme.control_metrics().compact_spacing_logical * dpi;
+        }
+        let Some(shaper) = &mut ctx.shaper else {
+            return;
+        };
+        let baseline = r.y + r.h * 0.5 + size * 0.35;
+        let label = i
+            .checked_sub(self.first_measured)
+            .and_then(|slot| self.labels.get(slot))
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&item.label);
+        if active {
+            shaper.set_font_weight(shaping::Weight::MEDIUM);
+        }
+        let width = ctx.list.text_shaped(x, baseline, size, fg, label, shaper);
+        if active {
+            shaper.set_font_weight(shaping::Weight::NORMAL);
+        }
+        if item.indicator == ListItemIndicator::Dot {
+            let color = faded(self.style.indicator_color, ctx.global_alpha);
+            let star_y = baseline + size * 0.22;
+            ctx.list.text_shaped(x + width + 2.0 * dpi, star_y, size, color, "*", shaper);
+        }
+        let right = r.right() - pad;
+        if let Some(extra) = &item.extra_label {
+            let left = right - EXTRA_LABEL_WIDTH_LOGICAL * dpi;
+            ctx.list.text_shaped(left, baseline, size, fg, extra, shaper);
+        }
+        if item.closeable && hovered {
+            let theme = ctx.theme.application_theme();
+            let color = if self.state.hover == Some(RowHit::Close(i)) {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            let center = right - CLOSE_BTN_SIZE_LOGICAL * dpi * 0.5;
+            ctx.list.text_shaped(
+                center,
+                baseline,
+                size,
+                faded(color, ctx.global_alpha),
+                "x",
+                shaper,
+            );
+        }
+    }
+}
+
 impl Widget for ListWidget {
     fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
         self.rect = rect;
         let dpi = ctx.dpi;
         self.dpi = dpi;
         let font_size = self.style.font_size_logical * dpi;
-        let measure: &mut dyn TextMeasure = ctx.measure;
-        let pad_x = self.style.pad_x_logical * dpi;
-        let dot_r = (font_size * 0.18).max(2.0);
-        self.truncated_labels = self
-            .items
-            .iter()
-            .map(|item| {
-                if !matches!(item.kind, ListItemKind::Normal | ListItemKind::Header) {
-                    return String::new();
-                }
-                let left_offset = self.pinned_left_offset(item, dpi);
-                let dot_extra = if matches!(item.indicator, ListItemIndicator::Dot) {
-                    dot_r * 2.0 + 4.0 * dpi
-                } else {
-                    0.0
-                };
-                let icon_extra = if item.icon.is_some() {
-                    (self.style.font_size_logical + 4.0) * dpi
-                } else {
-                    0.0
-                };
-                let close_extra = if item.closeable {
-                    (CLOSE_BTN_SIZE_LOGICAL + CLOSE_BTN_LABEL_GAP_LOGICAL) * dpi
-                } else {
-                    0.0
-                };
-                let row_w = match self.orientation {
-                    Orientation::Vertical => rect.w,
-                    Orientation::Horizontal => self.style.item_w_logical * dpi,
-                };
-                let label_max_w =
-                    (row_w - pad_x * 2.0 - left_offset - dot_extra - icon_extra - close_extra)
-                        .max(0.0);
-                truncate_title_precise(&item.label, label_max_w, font_size, measure)
-            })
-            .collect();
-        self.truncated_label_widths = self
-            .truncated_labels
-            .iter()
-            .map(|label| if label.is_empty() { 0.0 } else { measure.measure(label, font_size) })
-            .collect();
+        let visible = self.rows(dpi).visible(self.items.len());
+        self.first_measured = visible.start;
+        self.labels.clear();
+        for i in visible {
+            let item = &self.items[i];
+            if item.kind == ListItemKind::Separator {
+                self.labels.push(String::new());
+                continue;
+            }
+            let mut available = self.item_rect(i, dpi).w
+                - self.style.pad_x_logical * dpi * 2.0
+                - self.pinned_left_offset(item, dpi);
+            if matches!(item.indicator, ListItemIndicator::Dot) {
+                available -= (font_size * 0.18).max(2.0) * 2.0 + 4.0 * dpi;
+            }
+            if item.icon.is_some() {
+                available -= font_size + 4.0 * dpi;
+            }
+            if item.closeable {
+                available -= (CLOSE_BTN_SIZE_LOGICAL + CLOSE_BTN_LABEL_GAP_LOGICAL) * dpi;
+            }
+            let label =
+                truncate_title_precise(&item.label, available.max(0.0), font_size, ctx.measure);
+            self.labels.push(label);
+        }
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
@@ -428,235 +413,13 @@ impl Widget for ListWidget {
             return;
         }
 
-        let alpha = ctx.global_alpha;
-
         if self.style.bg[3] > 0.0 {
-            let mut bg = self.style.bg;
-            bg[3] *= alpha;
-            ctx.list.fill(Rect::new(self.rect.x, self.rect.y, self.rect.w, self.rect.h), bg);
+            ctx.list.fill(self.rect, faded(self.style.bg, ctx.global_alpha));
         }
-        // Clip to list rect so items don't overflow header/settings area
-        let clip_rect = Rect::new(
-            self.rect.x + ctx.list.offset.0,
-            self.rect.y + ctx.list.offset.1,
-            self.rect.w,
-            self.rect.h,
-        );
-        ctx.list.cmds.push(DrawCmd::PushClip(clip_rect));
-
-        let dpi = ctx.dpi;
-        let metrics = ctx.theme.control_metrics();
-        let pad_x = self.style.pad_x_logical * dpi;
-        let font_size = self.style.font_size_logical * dpi;
-
-        // 可见行过滤：只绘制在 self.rect 范围内的行（考虑 pad_y 偏移）
-        let row_h = self.style.row_h_logical * dpi;
-        let pad_y = self.style.pad_y_logical * dpi;
-        // item i 严格可见：底部 > scroll_offset 且 顶部 < scroll_offset + rect.h
-        // first_visible = ceil((scroll_offset - pad_y) / row_h)
-        // last_visible (exclusive) = floor((scroll_offset + rect.h - pad_y) / row_h) + 1
-        //   若 bottom 恰好对齐（item 刚刚完全滚出），first_visible 会跳过它
-        //   若 top 恰好对齐（item 底边贴底），+1 不含它
-        let first_visible = if row_h > 0.0 {
-            (((self.scroll_offset - pad_y) / row_h).ceil().max(0.0)) as usize
-        } else {
-            0
-        };
-        let last_visible = if row_h > 0.0 {
-            // item i 的顶部 < visible_bottom → i < (scroll_offset + rect.h - pad_y) / row_h
-            // last_visible (exclusive) = floor(...)，不 +1，保证 item 不超出 rect 底部
-            (((self.scroll_offset + self.rect.h - pad_y) / row_h).floor() as usize)
-                .min(self.items.len())
-        } else {
-            self.items.len()
-        };
-
-        for i in first_visible..last_visible {
-            let item = &self.items[i];
-            let row_rect = self.item_rect(i, dpi);
-
-            match item.kind {
-                ListItemKind::Separator => {
-                    let mut sep = self.style.separator;
-                    sep[3] *= alpha;
-                    match self.orientation {
-                        Orientation::Vertical => {
-                            let sep_h = (1.0 * dpi).max(1.0);
-                            let y = row_rect.y + (row_rect.h - sep_h) * 0.5;
-                            ctx.list.fill(
-                                Rect::new(row_rect.x + pad_x, y, row_rect.w - pad_x * 2.0, sep_h),
-                                sep,
-                            );
-                        }
-                        Orientation::Horizontal => {
-                            let sep_w = (1.0 * dpi).max(1.0);
-                            let x = row_rect.x + (row_rect.w - sep_w) * 0.5;
-                            ctx.list.fill(
-                                Rect::new(x, row_rect.y + pad_x, sep_w, row_rect.h - pad_x * 2.0),
-                                sep,
-                            );
-                        }
-                    }
-                    continue;
-                }
-                ListItemKind::Header | ListItemKind::Normal => {
-                    let is_active = item.is_active || Some(i) == self.active_index;
-                    let is_keyboard_focused = self.focused && Some(i) == self.focused_index;
-                    let is_hovered = Some(i) == self.hovered_index || is_keyboard_focused;
-
-                    if matches!(item.kind, ListItemKind::Normal) {
-                        if is_active {
-                            let mut color = self.style.item_active_bg;
-                            color[3] *= alpha;
-                            ctx.list.fill_menu_hover(row_rect, color, dpi);
-                        } else if is_hovered {
-                            let mut color = self.style.item_hover_bg;
-                            color[3] *= alpha;
-                            ctx.list.fill_menu_hover(row_rect, color, dpi);
-                        }
-                        if is_keyboard_focused {
-                            ctx.list.stroke_rounded(
-                                row_rect,
-                                ctx.theme.application_theme().focus_ring,
-                                metrics.compact_corner_radius_logical * dpi,
-                                metrics.focus_ring_width_logical * dpi,
-                            );
-                        }
-                    }
-
-                    // Pin bar
-                    if item.pinned {
-                        let bar_len = PIN_BAR_WIDTH_LOGICAL * dpi;
-                        let bar_pad = metrics.content_spacing_logical * dpi;
-                        let mut bar_color = self.style.item_accent;
-                        bar_color[3] *= alpha;
-                        match self.orientation {
-                            Orientation::Vertical => {
-                                let bar_x = row_rect.x + pad_x;
-                                ctx.list.fill_rounded(
-                                    Rect::new(
-                                        bar_x,
-                                        row_rect.y + bar_pad,
-                                        bar_len,
-                                        row_rect.h - bar_pad * 2.0,
-                                    ),
-                                    bar_color,
-                                    bar_len * 0.5,
-                                );
-                            }
-                            Orientation::Horizontal => {
-                                let bar_y = row_rect.y + pad_x;
-                                ctx.list.fill_rounded(
-                                    Rect::new(
-                                        row_rect.x + bar_pad,
-                                        bar_y,
-                                        row_rect.w - bar_pad * 2.0,
-                                        bar_len,
-                                    ),
-                                    bar_color,
-                                    bar_len * 0.5,
-                                );
-                            }
-                        }
-                    }
-
-                    let baseline = row_rect.y + row_rect.h * 0.5 + font_size * 0.35;
-                    let mut fg = if is_active {
-                        self.style.item_active_fg
-                    } else if is_hovered {
-                        self.style.item_hover_fg
-                    } else {
-                        self.style.item_fg
-                    };
-                    fg[3] *= alpha;
-                    let left_offset = self.pinned_left_offset(item, dpi);
-                    let icon_extra = if item.icon.is_some() {
-                        (self.style.font_size_logical + metrics.compact_spacing_logical) * dpi
-                    } else {
-                        0.0
-                    };
-                    let mut text_x = row_rect.x + pad_x + left_offset;
-
-                    // Icon
-                    if let Some(ref icon_name) = item.icon {
-                        let icon_sz = font_size;
-                        let icon_y = row_rect.y + (row_rect.h - icon_sz) * 0.5;
-                        crate::widgets::icon::draw_icon(
-                            ctx.list, icon_name, text_x, icon_y, icon_sz, fg,
-                        );
-                        text_x += icon_extra;
-                    }
-
-                    let label = self
-                        .truncated_labels
-                        .get(i)
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| item.label.clone());
-
-                    let mut actual_w = self.truncated_label_widths.get(i).copied().unwrap_or(0.0);
-
-                    if let Some(ref mut shaper) = ctx.shaper {
-                        if is_active {
-                            shaper.set_font_weight(shaping::Weight::MEDIUM);
-                        }
-                        actual_w =
-                            ctx.list.text_shaped(text_x, baseline, font_size, fg, &label, shaper);
-                        if is_active {
-                            shaper.set_font_weight(shaping::Weight::NORMAL);
-                        }
-                    }
-
-                    // Indicator dot
-                    if matches!(item.indicator, ListItemIndicator::Dot) {
-                        let mut ind = self.style.indicator_color;
-                        ind[3] *= alpha;
-                        if let Some(ref mut shaper) = ctx.shaper {
-                            // '*' is naturally drawn high in most fonts, so shift baseline down slightly to visually center it
-                            let star_y = baseline + font_size * 0.22;
-                            ctx.list.text_shaped(
-                                text_x + actual_w + 2.0 * dpi,
-                                star_y,
-                                font_size,
-                                ind,
-                                "*",
-                                shaper,
-                            );
-                        }
-                    }
-
-                    // Extra label (right side)
-                    if let Some(ref extra) = item.extra_label {
-                        let extra_x =
-                            row_rect.x + row_rect.w - pad_x - EXTRA_LABEL_WIDTH_LOGICAL * dpi;
-                        if let Some(ref mut shaper) = ctx.shaper {
-                            ctx.list.text_shaped(extra_x, baseline, font_size, fg, extra, shaper);
-                        }
-                    }
-
-                    // Close button on hovered closeable items
-                    if item.closeable && is_hovered {
-                        let btn_size = CLOSE_BTN_SIZE_LOGICAL * dpi;
-                        let application = ctx.theme.application_theme();
-                        let mut close_fg = if self.close_hovered {
-                            application.text_primary
-                        } else {
-                            application.text_secondary
-                        };
-                        close_fg[3] *= alpha;
-                        if let Some(ref mut shaper) = ctx.shaper {
-                            ctx.list.text_shaped(
-                                row_rect.x + row_rect.w - pad_x - btn_size * 0.5,
-                                baseline,
-                                font_size,
-                                close_fg,
-                                "x",
-                                shaper,
-                            );
-                        }
-                    }
-                }
-            }
+        ctx.list.push_clip(self.rect);
+        let rows = self.rows(ctx.dpi);
+        for i in rows.visible(self.items.len()) {
+            self.paint_row(ctx, i, rows.bounds(i));
         }
         ctx.list.cmds.push(DrawCmd::PopClip);
     }
@@ -666,22 +429,24 @@ impl Widget for ListWidget {
     }
 
     fn id(&self) -> Option<WidgetId> {
-        self.id
+        self.state.id
     }
 
     fn is_focusable(&self) -> bool {
-        self.id.is_some()
+        self.state.id.is_some()
     }
 
     fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.focused = self.id.is_some_and(|id| focused_id == Some(id));
-        if self.focused {
-            self.normalize_focused_index(true);
+        self.state.focused = self.state.id.is_some_and(|id| focused_id == Some(id));
+        if self.state.focused
+            && let Some(active) = self.state.active.filter(|&i| self.is_selectable(i))
+        {
+            self.state.focus = Some(active);
         }
     }
 
     fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let id = self.id?;
+        let id = self.state.id?;
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return None;
         }
@@ -689,17 +454,16 @@ impl Widget for ListWidget {
         let mut root =
             AccessibilityNode::new(root_id, AccessibilityRole::List, ctx.screen_bounds(self.rect))
                 .with_name(self.accessibility_label.as_deref().unwrap_or("列表"))
-                .with_focused(self.focused && self.focused_index.is_none())
+                .with_focused(self.state.focused && self.state.focus.is_none())
                 .with_action(AccessibilityAction::Focus);
-        for (index, item) in self.items.iter().enumerate() {
+        let rows = self.rows(self.dpi);
+        for index in rows.intersecting(self.items.len()) {
+            let item = &self.items[index];
             if item.kind != ListItemKind::Normal {
                 continue;
             }
-            let item_rect = self.item_rect(index, self.dpi);
-            if item_rect.bottom() <= self.rect.top() || item_rect.top() >= self.rect.bottom() {
-                continue;
-            }
-            let selected = item.is_active || self.active_index == Some(index);
+            let item_rect = rows.bounds(index);
+            let selected = item.is_active || self.state.active == Some(index);
             let child = AccessibilityNode::new(
                 root_id.child(index as u64 + 1),
                 AccessibilityRole::ListItem,
@@ -707,7 +471,7 @@ impl Widget for ListWidget {
             )
             .with_name(item.label.clone())
             .with_selected(selected)
-            .with_focused(self.focused && self.focused_index == Some(index))
+            .with_focused(self.state.focused && self.state.focus == Some(index))
             .with_action(AccessibilityAction::Focus)
             .with_action(AccessibilityAction::Activate);
             root.children.push(child);
@@ -719,7 +483,7 @@ impl Widget for ListWidget {
         &mut self,
         request: &AccessibilityActionRequest,
     ) -> Option<WidgetAction> {
-        let id = self.id?;
+        let id = self.state.id?;
         let root_id = AccessibilityId::from(id);
         if request.target == root_id && request.action == AccessibilityAction::Focus {
             return Some(WidgetAction::Control(ControlAction::FocusRequested { id }));
@@ -729,7 +493,7 @@ impl Widget for ListWidget {
         })?;
         match request.action {
             AccessibilityAction::Focus => {
-                self.focused_index = Some(index);
+                self.state.focus = Some(index);
                 Some(WidgetAction::Control(ControlAction::FocusRequested { id }))
             }
             AccessibilityAction::Activate => Some(WidgetAction::List(ListAction::Selected(index))),
@@ -738,78 +502,36 @@ impl Widget for ListWidget {
     }
 
     fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        match ev {
-            Event::MouseDown { px, py, button: MouseButton::Left } => {
-                self.press_target = self
-                    .hit_close_btn(*px, *py, ctx.dpi)
-                    .map(ListPressTarget::CloseButton)
-                    .or_else(|| self.hit_row(*px, *py, ctx.dpi).map(ListPressTarget::Row));
-                self.press_target?;
-                if let Some(id) = self.id
-                    && !self.focused
-                {
-                    return Some(WidgetAction::Control(ControlAction::FocusRequested { id }));
-                }
-                Some(WidgetAction::Consumed)
+        let target = VirtualListCore::target(ev, |x, y| {
+            self.hit_close_btn(x, y, ctx.dpi)
+                .map(RowHit::Close)
+                .or_else(|| self.hit_row(x, y, ctx.dpi).map(RowHit::Row))
+        });
+        let event = VirtualListCore::dispatch(
+            &mut self.state,
+            SelectionPolicy::Deferred(self.orientation),
+            ev,
+            ctx,
+            target,
+            self.items.len(),
+            |i| self.items[i].kind == ListItemKind::Normal,
+        )?;
+        Some(match event {
+            ListEvent::Focus(id) => WidgetAction::Control(ControlAction::FocusRequested { id }),
+            ListEvent::Select(i) | ListEvent::Activate(i) => {
+                WidgetAction::List(ListAction::Selected(i))
             }
-            Event::MouseDown { px, py, button: MouseButton::Right } => {
-                self.hit_row(*px, *py, ctx.dpi).map(|index| {
-                    WidgetAction::List(ListAction::ContextRequested {
-                        index,
-                        anchor_px: (*px, *py),
-                    })
-                })
+            ListEvent::Close(i) => WidgetAction::List(ListAction::CloseRequested(i)),
+            ListEvent::Context(index, anchor_px) => {
+                WidgetAction::List(ListAction::ContextRequested { index, anchor_px })
             }
-            Event::MouseUp { px, py, button: MouseButton::Left } => {
-                let press_target = self.press_target.take()?;
-                let action = match press_target {
-                    ListPressTarget::Row(index)
-                        if self.hit_row(*px, *py, ctx.dpi) == Some(index)
-                            && self.hit_close_btn(*px, *py, ctx.dpi).is_none() =>
-                    {
-                        WidgetAction::List(ListAction::Selected(index))
-                    }
-                    ListPressTarget::CloseButton(index)
-                        if self.hit_close_btn(*px, *py, ctx.dpi) == Some(index) =>
-                    {
-                        WidgetAction::List(ListAction::CloseRequested(index))
-                    }
-                    _ => WidgetAction::Consumed,
-                };
-                Some(action)
-            }
-            Event::MouseMove { px, py } => {
-                let new = self.hit_row(*px, *py, ctx.dpi);
-                if new.is_some() {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                let close_now = self.hit_close_btn(*px, *py, ctx.dpi).is_some();
-                if new != self.hovered_index || close_now != self.close_hovered {
-                    self.hovered_index = new;
-                    self.close_hovered = close_now;
-                    Some(WidgetAction::Consumed)
-                } else {
-                    None
-                }
-            }
-            Event::PointerLeave => {
-                let hover_changed =
-                    self.hovered_index.take().is_some() | std::mem::take(&mut self.close_hovered);
-                hover_changed.then_some(WidgetAction::Consumed)
-            }
-            Event::InteractionCancel => {
-                let interaction_changed = self.hovered_index.take().is_some()
-                    | std::mem::take(&mut self.close_hovered)
-                    | self.press_target.take().is_some();
-                interaction_changed.then_some(WidgetAction::Consumed)
-            }
-            Event::KeyDown(key, modifiers) => self.handle_keyboard_event(*key, *modifiers),
-            _ => None,
-        }
+            ListEvent::Consumed => WidgetAction::Consumed,
+            _ => return None,
+        })
     }
 
     fn is_capturing(&self) -> bool {
-        self.press_target.is_some()
+        self.state.capturing()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -824,7 +546,11 @@ impl Widget for ListWidget {
 mod tests {
     use super::*;
     use crate::Theme;
-    use crate::core::{DrawCmd, DrawList, NoopMeasure};
+    use crate::core::{DrawCmd, NoopMeasure, TextMeasure};
+    use crate::test_support::{
+        CharWidthMeasure, ListItemBuilder, WidgetDriver, default_theme, layout_context,
+        layout_widget, paint_with_shaper,
+    };
 
     fn style() -> ListStyle {
         ListStyle {
@@ -845,26 +571,11 @@ mod tests {
         }
     }
 
-    /// Mock measure that uses char_width for realistic text width estimation.
-    /// Unlike NoopMeasure (returns 0.0), this actually measures text so truncation works.
-    struct CharWidthMeasure;
-    impl crate::core::TextMeasure for CharWidthMeasure {
-        fn measure(&mut self, s: &str, font_size: f32) -> f32 {
-            s.chars().map(|ch| crate::core::text_util::char_width(ch, font_size)).sum()
-        }
-    }
-
-    fn layout_ctx<'a>(theme: &'a Theme, m: &'a mut dyn crate::core::TextMeasure) -> LayoutCtx<'a> {
-        LayoutCtx { ui_measure: None, measure: m, theme, dpi: 1.0 }
-    }
-
     fn make_list(items: Vec<ListItem>, rect: Rect) -> ListWidget {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
+        let theme = default_theme();
         let mut w = ListWidget::new(style(), Orientation::Vertical);
         w.set_items(items);
-        w.set_rect(rect, &mut layout);
+        layout_widget(&mut w, rect, &theme, 1.0);
         w
     }
 
@@ -913,22 +624,10 @@ mod tests {
     fn painted_close_icon_color(theme: &Theme, close_hovered: bool) -> [f32; 4] {
         let mut widget = ListWidget::new(ListStyle::from_theme(theme), Orientation::Vertical);
         widget.set_items(vec![item("Document")]);
-        widget.hovered_index = Some(0);
-        widget.close_hovered = close_hovered;
+        widget.state.hover = Some(if close_hovered { RowHit::Close(0) } else { RowHit::Row(0) });
 
-        let mut measure = NoopMeasure;
-        let mut layout = LayoutCtx { ui_measure: None, measure: &mut measure, theme, dpi: 2.0 };
-        widget.set_rect(Rect::new(0.0, 0.0, 440.0, 80.0), &mut layout);
-
-        let mut draw_list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().expect("test shaper should initialize");
-        widget.paint(&mut PaintCtx {
-            global_alpha: 1.0,
-            list: &mut draw_list,
-            theme,
-            dpi: 2.0,
-            shaper: Some(&mut shaper),
-        });
+        layout_widget(&mut widget, Rect::new(0.0, 0.0, 440.0, 80.0), theme, 2.0);
+        let draw_list = paint_with_shaper(&widget, theme, 2.0);
 
         draw_list
             .cmds
@@ -940,17 +639,12 @@ mod tests {
             .expect("hovered closeable row should paint a close icon")
     }
 
+    fn separator() -> ListItem {
+        ListItemBuilder::new("").kind(ListItemKind::Separator).build()
+    }
+
     fn item(label: &str) -> ListItem {
-        ListItem {
-            label: label.into(),
-            kind: ListItemKind::Normal,
-            icon: None,
-            indicator: ListItemIndicator::None,
-            pinned: false,
-            extra_label: None,
-            is_active: false,
-            closeable: true,
-        }
+        ListItemBuilder::new(label).closeable().build()
     }
 
     #[test]
@@ -960,9 +654,8 @@ mod tests {
         widget.set_accessibility_label(Some("打开的文档".into()));
         widget.set_items(vec![item("a.rs"), item("b.rs")]);
         widget.set_active(Some(1));
-        let theme = crate::theme::test_theme();
-        let mut measure = NoopMeasure;
-        widget.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout_ctx(&theme, &mut measure));
+        let theme = default_theme();
+        layout_widget(&mut widget, Rect::new(0.0, 0.0, 220.0, 100.0), &theme, 1.0);
         widget.set_keyboard_focus(Some(id));
         let node = widget
             .accessibility_node(&crate::core::AccessibilityContext::new(10.0, 20.0))
@@ -985,35 +678,17 @@ mod tests {
     }
 
     fn pinned_item(label: &str) -> ListItem {
-        ListItem {
-            label: label.into(),
-            kind: ListItemKind::Normal,
-            icon: None,
-            indicator: ListItemIndicator::None,
-            pinned: true,
-            extra_label: None,
-            is_active: false,
-            closeable: false,
-        }
+        ListItemBuilder::new(label).pinned().build()
     }
 
     #[test]
     fn paint_emits_bg_plus_text_per_visible_row() {
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let w = make_list(
             vec![item("a.rs"), item("b.rs"), item("c.rs")],
             Rect::new(0.0, 0.0, 220.0, 100.0),
         );
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
+        let list = paint_with_shaper(&w, &theme, 1.0);
         // bg + PushClip + 3 text + PopClip = 6
         assert_eq!(list.cmds.len(), 6);
     }
@@ -1021,21 +696,12 @@ mod tests {
     #[test]
     fn rows_overflowing_rect_are_truncated() {
         // rect 高 60px, pad_y=4, row=24 → 可见行: item0(y=4..28), item1(y=28..52) ✓; item2(y=52..76) ✗
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let w = make_list(
             vec![item("a"), item("b"), item("c"), item("d")],
             Rect::new(0.0, 0.0, 220.0, 60.0),
         );
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
+        let list = paint_with_shaper(&w, &theme, 1.0);
         // bg + PushClip + 2 text + PopClip = 5
         assert_eq!(list.cmds.len(), 5);
     }
@@ -1044,22 +710,16 @@ mod tests {
     fn click_in_row_returns_selected_index() {
         let mut w =
             make_list(vec![item("a"), item("b"), item("c")], Rect::new(0.0, 0.0, 220.0, 100.0));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
         // 第二行：top = 4 + 24 = 28；中线 40
         assert_eq!(
-            w.on_event(
-                &Event::MouseDown { px: 100.0, py: 40.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).mouse_down((100.0, 40.0)),
             Some(WidgetAction::Consumed)
         );
         assert!(w.is_capturing());
         assert_eq!(
-            w.on_event(
-                &Event::MouseUp { px: 100.0, py: 40.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).mouse_up((100.0, 40.0)),
             Some(WidgetAction::List(ListAction::Selected(1)))
         );
         assert!(!w.is_capturing());
@@ -1069,60 +729,33 @@ mod tests {
     fn releasing_on_another_row_or_outside_cancels_selection() {
         let mut w =
             make_list(vec![item("a"), item("b"), item("c")], Rect::new(0.0, 0.0, 220.0, 100.0));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
-        assert_eq!(
-            w.on_event(
-                &Event::MouseDown { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::Consumed)
-        );
-        assert_eq!(
-            w.on_event(
-                &Event::MouseUp { px: 100.0, py: 40.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::Consumed)
-        );
-
-        assert_eq!(
-            w.on_event(
-                &Event::MouseDown { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::Consumed)
-        );
-        assert_eq!(
-            w.on_event(
-                &Event::MouseUp { px: 300.0, py: 160.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::Consumed)
-        );
+        let mut driver = WidgetDriver::new(&mut w, &mut ctx);
+        for release_position in [(100.0, 40.0), (300.0, 160.0)] {
+            assert_eq!(driver.mouse_down((100.0, 16.0)), Some(WidgetAction::Consumed));
+            assert_eq!(driver.mouse_up(release_position), Some(WidgetAction::Consumed));
+        }
     }
 
     #[test]
     fn list_leave_preserves_press_and_cancel_is_idempotent() {
         let mut widget = make_list(vec![item("a"), item("b")], Rect::new(0.0, 0.0, 220.0, 100.0));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            widget.on_event(&Event::MouseMove { px: 100.0, py: 16.0 }, &mut ctx),
+            WidgetDriver::new(&mut widget, &mut ctx).hover((100.0, 16.0)),
             Some(WidgetAction::Consumed)
         );
         assert_eq!(
-            widget.on_event(
-                &Event::MouseDown { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut widget, &mut ctx).mouse_down((100.0, 16.0)),
             Some(WidgetAction::Consumed)
         );
         assert_eq!(widget.on_event(&Event::PointerLeave, &mut ctx), Some(WidgetAction::Consumed));
         assert_eq!(widget.hovered_index(), None);
-        assert!(!widget.close_hovered);
+        assert_eq!(widget.state.hover, None);
         assert!(widget.is_capturing());
 
         assert_eq!(
@@ -1131,39 +764,23 @@ mod tests {
         );
         assert!(!widget.is_capturing());
         assert_eq!(widget.on_event(&Event::InteractionCancel, &mut ctx), None);
-        assert_eq!(
-            widget.on_event(
-                &Event::MouseUp { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            None
-        );
+        assert_eq!(WidgetDriver::new(&mut widget, &mut ctx).mouse_up((100.0, 16.0)), None);
     }
 
     #[test]
     fn close_press_release_emits_only_close_action() {
         let mut w = make_list(vec![item("a")], Rect::new(0.0, 0.0, 220.0, 40.0));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
         let row_rect = w.item_rect(0, 1.0);
         let close_x = row_rect.right() - style().pad_x_logical - CLOSE_BTN_SIZE_LOGICAL * 0.5;
         let close_y = row_rect.y + row_rect.h * 0.5;
-        let _ = w.on_event(&Event::MouseMove { px: close_x, py: close_y }, &mut ctx);
+        let mut driver = WidgetDriver::new(&mut w, &mut ctx);
+        driver.hover((close_x, close_y));
+        let (pressed, released) = driver.click((close_x, close_y));
 
-        assert_eq!(
-            w.on_event(
-                &Event::MouseDown { px: close_x, py: close_y, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::Consumed)
-        );
-        assert_eq!(
-            w.on_event(
-                &Event::MouseUp { px: close_x, py: close_y, button: MouseButton::Left },
-                &mut ctx,
-            ),
-            Some(WidgetAction::List(ListAction::CloseRequested(0)))
-        );
+        assert_eq!(pressed, Some(WidgetAction::Consumed));
+        assert_eq!(released, Some(WidgetAction::List(ListAction::CloseRequested(0))));
     }
 
     #[test]
@@ -1171,48 +788,37 @@ mod tests {
         let list_id = crate::WidgetId(41);
         let mut w = ListWidget::new(style(), Orientation::Vertical).with_id(list_id);
         w.set_items(vec![
-            ListItem { label: "Header".into(), kind: ListItemKind::Header, ..ListItem::default() },
+            ListItemBuilder::new("Header").kind(ListItemKind::Header).build(),
             item("a"),
-            ListItem { kind: ListItemKind::Separator, ..ListItem::default() },
+            separator(),
             item("b"),
         ]);
-        let theme = crate::theme::test_theme();
-        let mut measure = NoopMeasure;
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 120.0), &mut layout_ctx(&theme, &mut measure));
+        let theme = default_theme();
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 120.0), &theme, 1.0);
         let mut focusable_ids = Vec::new();
         w.collect_focusable_ids(&mut focusable_ids);
         assert_eq!(focusable_ids, vec![list_id]);
 
         let mut ctx = EventCtx::new(&theme, 1.0);
         assert_eq!(
-            w.on_event(
-                &Event::KeyDown(crate::KeyCode::Down, crate::core::Modifiers::NONE),
-                &mut ctx
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).press(crate::KeyCode::Down, crate::Modifiers::NONE),
             None
         );
         w.set_keyboard_focus(Some(list_id));
         assert_eq!(w.focused_index(), Some(1));
         assert_eq!(
-            w.on_event(
-                &Event::KeyDown(crate::KeyCode::Down, crate::core::Modifiers::NONE),
-                &mut ctx
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).press(crate::KeyCode::Down, crate::Modifiers::NONE),
             Some(WidgetAction::Consumed)
         );
         assert_eq!(w.focused_index(), Some(3));
         assert_eq!(
-            w.on_event(
-                &Event::KeyDown(crate::KeyCode::Enter, crate::core::Modifiers::NONE),
-                &mut ctx
-            ),
+            WidgetDriver::new(&mut w, &mut ctx)
+                .press(crate::KeyCode::Enter, crate::Modifiers::NONE),
             Some(WidgetAction::List(ListAction::Selected(3)))
         );
         assert_eq!(
-            w.on_event(
-                &Event::KeyDown(crate::KeyCode::Char(' '), crate::core::Modifiers::NONE),
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut w, &mut ctx)
+                .press(crate::KeyCode::Char(' '), crate::Modifiers::NONE),
             Some(WidgetAction::List(ListAction::Selected(3)))
         );
     }
@@ -1223,30 +829,24 @@ mod tests {
         let mut w = ListWidget::new(style(), Orientation::Horizontal).with_id(list_id);
         w.set_items(vec![item("a"), item("b"), item("c")]);
         w.set_keyboard_focus(Some(list_id));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(w.focused_index(), Some(0));
         assert_eq!(
-            w.on_event(
-                &Event::KeyDown(crate::KeyCode::Right, crate::core::Modifiers::NONE),
-                &mut ctx
-            ),
+            WidgetDriver::new(&mut w, &mut ctx)
+                .press(crate::KeyCode::Right, crate::Modifiers::NONE),
             Some(WidgetAction::Consumed)
         );
         assert_eq!(w.focused_index(), Some(1));
-        let _ = w
-            .on_event(&Event::KeyDown(crate::KeyCode::End, crate::core::Modifiers::NONE), &mut ctx);
+        let _ =
+            WidgetDriver::new(&mut w, &mut ctx).press(crate::KeyCode::End, crate::Modifiers::NONE);
         assert_eq!(w.focused_index(), Some(2));
-        let _ = w.on_event(
-            &Event::KeyDown(crate::KeyCode::Home, crate::core::Modifiers::NONE),
-            &mut ctx,
-        );
+        let _ =
+            WidgetDriver::new(&mut w, &mut ctx).press(crate::KeyCode::Home, crate::Modifiers::NONE);
         assert_eq!(w.focused_index(), Some(0));
-        let _ = w.on_event(
-            &Event::KeyDown(crate::KeyCode::Left, crate::core::Modifiers::NONE),
-            &mut ctx,
-        );
+        let _ =
+            WidgetDriver::new(&mut w, &mut ctx).press(crate::KeyCode::Left, crate::Modifiers::NONE);
         assert_eq!(w.focused_index(), Some(0));
     }
 
@@ -1272,372 +872,106 @@ mod tests {
         let list_id = crate::WidgetId(44);
         let mut w = ListWidget::new(style(), Orientation::Vertical).with_id(list_id);
         w.set_items(vec![item("a")]);
-        let theme = crate::theme::test_theme();
-        let mut measure = NoopMeasure;
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout_ctx(&theme, &mut measure));
+        let theme = default_theme();
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 40.0), &theme, 1.0);
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            w.on_event(
-                &Event::MouseDown { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).mouse_down((100.0, 16.0)),
             Some(WidgetAction::Control(crate::core::widget::ControlAction::FocusRequested {
                 id: list_id,
             }))
         );
         w.set_keyboard_focus(Some(list_id));
         assert_eq!(
-            w.on_event(
-                &Event::MouseUp { px: 100.0, py: 16.0, button: MouseButton::Left },
-                &mut ctx,
-            ),
+            WidgetDriver::new(&mut w, &mut ctx).mouse_up((100.0, 16.0)),
             Some(WidgetAction::List(ListAction::Selected(0)))
         );
     }
 
-    #[test]
-    fn click_on_separator_returns_none() {
-        let mut w = make_list(
-            vec![
-                item("a.rs"),
-                ListItem {
-                    label: "".into(),
-                    kind: ListItemKind::Separator,
-                    icon: None,
-                    indicator: ListItemIndicator::None,
-                    pinned: false,
-                    extra_label: None,
-                    is_active: false,
-                    closeable: false,
-                },
-                item("b.rs"),
-            ],
-            Rect::new(0.0, 0.0, 220.0, 100.0),
-        );
-        let theme = crate::theme::test_theme();
+    macro_rules! rows {
+        ($($name:ident: $case:expr),+ $(,)?) => {
+            $(#[test] fn $name() { $case; })+
+        };
+    }
+
+    fn dirty(label: &str) -> ListItem {
+        ListItemBuilder::new(label).indicator(ListItemIndicator::Dot).closeable().build()
+    }
+
+    fn header() -> ListItem {
+        ListItemBuilder::new("Section").kind(ListItemKind::Header).build()
+    }
+
+    fn misses_row(items: Vec<ListItem>, y: f32) {
+        let list = make_list(items, Rect::new(0.0, 0.0, 220.0, 100.0));
+        assert_eq!(list.hit_row(100.0, y, 1.0), None);
+    }
+
+    fn ignores_click(items: Vec<ListItem>, y: f32) {
+        let mut list = make_list(items, Rect::new(0.0, 0.0, 220.0, 100.0));
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
-        // Separator 行中线: pad_y(4) + row_h(24) + row_h/2 = 4+24+12 = 40
-        let action = w.on_event(
-            &Event::MouseDown { px: 100.0, py: 40.0, button: MouseButton::Left },
-            &mut ctx,
-        );
-        assert!(action.is_none(), "Clicking a separator should return None");
+        assert!(WidgetDriver::new(&mut list, &mut ctx).mouse_down((100.0, y)).is_none());
     }
 
-    #[test]
-    fn click_on_header_returns_none() {
-        let mut w = make_list(
-            vec![
-                ListItem {
-                    label: "Section".into(),
-                    kind: ListItemKind::Header,
-                    icon: None,
-                    indicator: ListItemIndicator::None,
-                    pinned: false,
-                    extra_label: None,
-                    is_active: false,
-                    closeable: false,
-                },
-                item("a.rs"),
-            ],
-            Rect::new(0.0, 0.0, 220.0, 100.0),
-        );
-        let theme = crate::theme::test_theme();
-        let mut ctx = EventCtx::new(&theme, 1.0);
-        // Header 行中线: pad_y(4) + row_h/2 = 4+12 = 16
-        let action = w.on_event(
-            &Event::MouseDown { px: 100.0, py: 16.0, button: MouseButton::Left },
-            &mut ctx,
-        );
-        assert!(action.is_none(), "Clicking a header should return None");
+    fn full_width(items: Vec<ListItem>, index: usize, height: f32) {
+        let list = make_list(items, Rect::new(0.0, 0.0, 300.0, height));
+        assert_eq!(list.item_rect(index, 1.0).w, 300.0);
     }
 
-    #[test]
-    fn active_item_gets_active_bg() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![item("a.rs"), item("b.rs"), item("c.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout);
-        w.set_active(Some(1));
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        // bg fill + fill_menu_hover for active row + 3 text = 5
-        assert_eq!(
-            list.cmds.len(),
-            7,
-            "Should have bg + active highlight + 3 labels + PushClip + PopClip"
-        );
+    fn one_row(item: ListItem) -> ListWidget {
+        make_list(vec![item], Rect::new(0.0, 0.0, 220.0, 40.0))
     }
 
-    #[test]
-    fn separator_item_does_not_emit_text() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![
-            item("before"),
-            ListItem {
-                label: "".into(),
-                kind: ListItemKind::Separator,
-                icon: None,
-                indicator: ListItemIndicator::None,
-                pinned: false,
-                extra_label: None,
-                is_active: false,
-                closeable: false,
-            },
-            item("after"),
-        ]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout);
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        let text_count =
-            list.cmds.iter().filter(|c| matches!(c, DrawCmd::TextLayout { .. })).count();
-        assert_eq!(text_count, 2, "Only non-separator items should emit text");
-    }
-
-    #[test]
-    fn separator_item_rect_spans_full_width() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![
-            item("a"),
-            ListItem {
-                label: "".into(),
-                kind: ListItemKind::Separator,
-                icon: None,
-                indicator: ListItemIndicator::None,
-                pinned: false,
-                extra_label: None,
-                is_active: false,
-                closeable: false,
-            },
-        ]);
-        w.set_rect(Rect::new(0.0, 0.0, 300.0, 80.0), &mut layout);
-
-        let sep_rect = w.item_rect(1, 1.0);
-        assert_eq!(sep_rect.w, 300.0, "Separator should span full width");
-    }
-
-    #[test]
-    fn hit_row_returns_none_for_separator() {
-        let w = make_list(
-            vec![
-                item("a.rs"),
-                ListItem {
-                    label: "".into(),
-                    kind: ListItemKind::Separator,
-                    icon: None,
-                    indicator: ListItemIndicator::None,
-                    pinned: false,
-                    extra_label: None,
-                    is_active: false,
-                    closeable: false,
-                },
-                item("b.rs"),
-            ],
-            Rect::new(0.0, 0.0, 220.0, 100.0),
-        );
-        // Separator 行中线: pad_y(4) + row_h(24) + row_h/2 = 4+24+12 = 40
-        assert_eq!(w.hit_row(100.0, 40.0, 1.0), None, "Separator should not be hittable");
-    }
-
-    #[test]
-    fn hit_row_returns_none_for_header() {
-        let w = make_list(
-            vec![
-                ListItem {
-                    label: "Section".into(),
-                    kind: ListItemKind::Header,
-                    icon: None,
-                    indicator: ListItemIndicator::None,
-                    pinned: false,
-                    extra_label: None,
-                    is_active: false,
-                    closeable: false,
-                },
-                item("a.rs"),
-            ],
-            Rect::new(0.0, 0.0, 220.0, 100.0),
-        );
-        assert_eq!(w.hit_row(100.0, 16.0, 1.0), None, "Header should not be hittable");
-    }
-
-    #[test]
-    fn indicator_dot_emits_asterisk_after_label() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![ListItem {
-            label: "x".into(),
-            kind: ListItemKind::Normal,
-            icon: None,
-            indicator: ListItemIndicator::Dot,
-            pinned: false,
-            extra_label: None,
-            is_active: false,
-            closeable: true,
-        }]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        let texts: Vec<&str> = list
-            .cmds
+    fn painted_labels(draw: &crate::DrawList) -> Vec<&str> {
+        draw.cmds
             .iter()
-            .filter_map(|c| match c {
+            .filter_map(|cmd| match cmd {
                 DrawCmd::TextLayout { layout, .. } => Some(layout.text.as_str()),
                 _ => None,
             })
-            .collect();
-        assert_eq!(texts, vec!["x", "*"], "Should emit label then indicator dot");
+            .collect()
     }
 
-    #[test]
-    fn indicator_dot_item_rect_spans_full_width() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![ListItem {
-            label: "main.rs".into(),
-            kind: ListItemKind::Normal,
-            icon: None,
-            indicator: ListItemIndicator::Dot,
-            pinned: false,
-            extra_label: None,
-            is_active: false,
-            closeable: true,
-        }]);
-        w.set_rect(Rect::new(0.0, 0.0, 300.0, 40.0), &mut layout);
-
-        let r = w.item_rect(0, 1.0);
-        assert_eq!(r.w, 300.0, "Item rect should span full container width");
-    }
-
-    #[test]
-    fn indicator_dot_hit_center_returns_index() {
-        let w = make_list(
-            vec![ListItem {
-                label: "x".into(),
-                kind: ListItemKind::Normal,
-                icon: None,
-                indicator: ListItemIndicator::Dot,
-                pinned: false,
-                extra_label: None,
-                is_active: false,
-                closeable: true,
-            }],
-            Rect::new(0.0, 0.0, 220.0, 40.0),
-        );
-        let center_y = 4.0 + 12.0; // pad_y + row_h/2
-        assert_eq!(w.hit_row(110.0, center_y, 1.0), Some(0));
-    }
-
-    #[test]
-    fn pinned_item_has_accent_bar() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![pinned_item("main.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        let rounded_count = list
-            .cmds
-            .iter()
-            .filter(|c| matches!(c, DrawCmd::FillRect { radius, .. } if *radius > 0.0))
-            .count();
-        assert!(rounded_count >= 1, "Pinned item should have a rounded accent bar");
-    }
-
-    #[test]
-    fn pinned_item_rect_spans_full_width() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![pinned_item("main.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 300.0, 40.0), &mut layout);
-
-        let r = w.item_rect(0, 1.0);
-        assert_eq!(r.w, 300.0, "Pinned item rect should span full container width");
-    }
-
-    #[test]
-    fn pinned_item_hit_center_returns_index() {
-        let w = make_list(vec![pinned_item("main.rs")], Rect::new(0.0, 0.0, 220.0, 40.0));
-        let center_y = 4.0 + 12.0;
-        assert_eq!(w.hit_row(110.0, center_y, 1.0), Some(0));
+    rows! {
+        click_on_separator_returns_none: ignores_click(vec![item("a.rs"),separator(),item("b.rs")],40.0),
+        click_on_header_returns_none: ignores_click(vec![header(),item("a.rs")],16.0),
+        hit_row_returns_none_for_separator: misses_row(vec![item("a.rs"),separator(),item("b.rs")],40.0),
+        hit_row_returns_none_for_header: misses_row(vec![header(),item("a.rs")],16.0),
+        separator_item_rect_spans_full_width: full_width(vec![item("a"),separator()],1,80.0),
+        indicator_dot_item_rect_spans_full_width: full_width(vec![dirty("main.rs")],0,40.0),
+        pinned_item_rect_spans_full_width: full_width(vec![pinned_item("main.rs")],0,40.0),
+        indicator_dot_hit_center_returns_index: assert_eq!(one_row(dirty("x")).hit_row(110.0,16.0,1.0),Some(0)),
+        pinned_item_hit_center_returns_index: assert_eq!(one_row(pinned_item("main.rs")).hit_row(110.0,16.0,1.0),Some(0)),
+        active_item_gets_active_bg: {
+            let mut list = make_list(vec![item("a.rs"), item("b.rs"), item("c.rs")], Rect::new(0.0,0.0,220.0,100.0));
+            list.set_active(Some(1));
+            assert_eq!(paint_with_shaper(&list, &default_theme(), 1.0).cmds.len(), 7);
+        },
+        separator_item_does_not_emit_text: {
+            let list = make_list(vec![item("before"), separator(), item("after")], Rect::new(0.0,0.0,220.0,100.0));
+            assert_eq!(painted_labels(&paint_with_shaper(&list, &default_theme(), 1.0)), ["before", "after"]);
+        },
+        indicator_dot_emits_asterisk_after_label: {
+            let draw = paint_with_shaper(&one_row(dirty("x")), &default_theme(), 1.0);
+            assert_eq!(painted_labels(&draw), ["x", "*"]);
+        },
+        pinned_item_has_accent_bar: {
+            let draw = paint_with_shaper(&one_row(pinned_item("main.rs")), &default_theme(), 1.0);
+            assert!(draw.cmds.iter().any(|c| matches!(c, DrawCmd::FillRect { radius, .. } if *radius > 0.0)));
+        },
     }
 
     #[test]
     fn pinned_bar_position_changes_with_pad_x() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
+        let theme = default_theme();
 
         let s1 = ListStyle { pad_x_logical: 4.0, ..style() };
         let mut w1 = ListWidget::new(s1, Orientation::Vertical);
         w1.set_items(vec![pinned_item("x.rs")]);
-        w1.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-        let mut list1 = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint1 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list1,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w1.paint(&mut paint1);
+        layout_widget(&mut w1, Rect::new(0.0, 0.0, 220.0, 40.0), &theme, 1.0);
+        let list1 = paint_with_shaper(&w1, &theme, 1.0);
         let bar1 = list1
             .cmds
             .iter()
@@ -1647,17 +981,8 @@ mod tests {
         let s2 = ListStyle { pad_x_logical: 20.0, ..style() };
         let mut w2 = ListWidget::new(s2, Orientation::Vertical);
         w2.set_items(vec![pinned_item("x.rs")]);
-        w2.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-        let mut list2 = DrawList::new();
-        let mut shaper2 = shaping::Shaper::new().unwrap();
-        let mut paint2 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list2,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper2),
-        };
-        w2.paint(&mut paint2);
+        layout_widget(&mut w2, Rect::new(0.0, 0.0, 220.0, 40.0), &theme, 1.0);
+        let list2 = paint_with_shaper(&w2, &theme, 1.0);
         let bar2 = list2
             .cmds
             .iter()
@@ -1680,23 +1005,12 @@ mod tests {
 
     #[test]
     fn pinned_item_label_starts_after_bar() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
+        let theme = default_theme();
         let mut w = ListWidget::new(style(), Orientation::Vertical);
         w.set_items(vec![pinned_item("main.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 40.0), &theme, 1.0);
 
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
+        let list = paint_with_shaper(&w, &theme, 1.0);
 
         let bar = list
             .cmds
@@ -1722,289 +1036,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn long_label_is_truncated_with_ellipsis() {
-        let theme = crate::theme::test_theme();
-        let mut m = CharWidthMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![pinned_item("very_long_filename_that_exceeds_width.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 120.0, 40.0), &mut layout);
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        let label = list
-            .cmds
-            .iter()
-            .find_map(|c| match c {
-                DrawCmd::TextLayout { layout, .. } if layout.text != "*" => {
-                    Some(layout.text.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        assert!(
-            label.contains('\u{2026}')
-                || label.len() < "very_long_filename_that_exceeds_width.rs".len(),
-            "Long label should be truncated: '{}'",
-            label
+    fn truncated(row: ListItem, hovered: bool) -> String {
+        let theme = default_theme();
+        let mut list = ListWidget::new(style(), Orientation::Vertical);
+        let original = row.label.clone();
+        list.set_items(vec![row]);
+        list.set_rect(
+            Rect::new(0.0, 0.0, 120.0, 40.0),
+            &mut layout_context(&theme, &mut CharWidthMeasure, 1.0),
         );
+        list.set_hovered_index(hovered.then_some(0));
+        let draw = paint_with_shaper(&list, &theme, 1.0);
+        let label = painted_labels(&draw)
+            .into_iter()
+            .find(|s| !matches!(*s, "x" | "*"))
+            .expect("file label");
+        assert!(label.contains('…') || label.len() < original.len(), "{label}");
+        label.into()
     }
 
-    #[test]
-    fn pinned_item_close_button_not_shown() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![pinned_item("pinned.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-        w.set_hovered_index(Some(0));
-
-        let dpi = 1.0f32;
-        let row_rect = w.item_rect(0, dpi);
-        let pad_x = 8.0f32;
-        let btn_size = 12.0f32;
-        let btn_x = row_rect.x + row_rect.w - pad_x - btn_size + 6.0;
-        let btn_y = row_rect.y + row_rect.h * 0.5;
-
-        let hit = w.hit_close_btn(btn_x, btn_y, dpi);
-        assert_eq!(hit, None, "Pinned items should not have close button");
+    fn close_hits(items: Vec<ListItem>, checks: &[(Option<usize>, usize, Option<usize>)]) {
+        let height = if items.len() == 1 { 40.0 } else { 100.0 };
+        let mut list = make_list(items, Rect::new(0.0, 0.0, 220.0, height));
+        for &(hovered, index, expected) in checks {
+            list.set_hovered_index(hovered);
+            let row = list.item_rect(index, 1.0);
+            let x = row.right() - style().pad_x_logical - CLOSE_BTN_SIZE_LOGICAL * 0.5;
+            assert_eq!(list.hit_close_btn(x, row.y + row.h * 0.5, 1.0), expected);
+        }
     }
 
-    #[test]
-    fn nonpinned_item_close_button_shown_on_hover() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![item("file.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
-        w.set_hovered_index(Some(0));
-
-        let dpi = 1.0f32;
-        let row_rect = w.item_rect(0, dpi);
-        let pad_x = 8.0f32;
-        let btn_size = 12.0f32;
-        let btn_x = row_rect.x + row_rect.w - pad_x - btn_size + 6.0;
-        let btn_y = row_rect.y + row_rect.h * 0.5;
-
-        let hit = w.hit_close_btn(btn_x, btn_y, dpi);
-        assert_eq!(hit, Some(0), "Hovered non-pinned item should have close button");
-    }
-
-    #[test]
-    fn nonpinned_item_close_button_not_shown_without_hover() {
-        let w = make_list(vec![item("file.rs")], Rect::new(0.0, 0.0, 220.0, 40.0));
-
-        let dpi = 1.0f32;
-        let row_rect = w.item_rect(0, dpi);
-        let pad_x = 8.0f32;
-        let btn_size = 12.0f32;
-        let btn_x = row_rect.x + row_rect.w - pad_x - btn_size + 6.0;
-        let btn_y = row_rect.y + row_rect.h * 0.5;
-
-        let hit = w.hit_close_btn(btn_x, btn_y, dpi);
-        assert_eq!(hit, None, "Non-hovered item should not have close button hit");
-    }
-
-    #[test]
-    fn truncation_considers_close_button_space() {
-        let theme = crate::theme::test_theme();
-        let mut m = CharWidthMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![item("abcdefghijklmnop.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 120.0, 40.0), &mut layout);
-
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
-
-        let text = list
-            .cmds
-            .iter()
-            .find_map(|c| match c {
-                DrawCmd::TextLayout { layout, .. } if layout.text != "x" && layout.text != "*" => {
-                    Some(layout.text.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        assert!(
-            text.contains('\u{2026}') || text.len() < "abcdefghijklmnop.rs".len(),
-            "Label should be truncated to make room for close button: '{}'",
-            text
-        );
-    }
-
-    #[test]
-    fn hover_truncation_same_as_nonhover_for_nonpinned() {
-        let theme = crate::theme::test_theme();
-
-        // Non-hovered
-        let mut m1 = CharWidthMeasure;
-        let mut layout1 = layout_ctx(&theme, &mut m1);
-        let mut w1 = ListWidget::new(style(), Orientation::Vertical);
-        w1.set_items(vec![item("abcdefghijklmnop.rs")]);
-        w1.set_rect(Rect::new(0.0, 0.0, 120.0, 40.0), &mut layout1);
-        let mut list1 = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint1 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list1,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w1.paint(&mut paint1);
-        let text_no_hover = list1
-            .cmds
-            .iter()
-            .find_map(|c| match c {
-                DrawCmd::TextLayout { layout, .. } if layout.text != "*" => {
-                    Some(layout.text.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // Hovered
-        let mut m2 = CharWidthMeasure;
-        let mut layout2 = layout_ctx(&theme, &mut m2);
-        let mut w2 = ListWidget::new(style(), Orientation::Vertical);
-        w2.set_items(vec![item("abcdefghijklmnop.rs")]);
-        w2.set_rect(Rect::new(0.0, 0.0, 120.0, 40.0), &mut layout2);
-        w2.set_hovered_index(Some(0));
-        let mut list2 = DrawList::new();
-        let mut shaper2 = shaping::Shaper::new().unwrap();
-        let mut paint2 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list2,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper2),
-        };
-        w2.paint(&mut paint2);
-        let text_hover = list2
-            .cmds
-            .iter()
-            .find_map(|c| match c {
-                DrawCmd::TextLayout { layout, .. } if layout.text != "x" && layout.text != "*" => {
-                    Some(layout.text.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-
-        // closeable 项无论是否 hover 都预留关闭按钮空间，因此标签相同
-        assert_eq!(
-            text_hover, text_no_hover,
-            "Non-pinned labels should be same regardless of hover: hover='{}' vs no_hover='{}'",
-            text_hover, text_no_hover
-        );
-        assert!(text_no_hover.contains('…'), "Label should be truncated: '{text_no_hover}'");
-    }
-
-    #[test]
-    fn all_pinned_items_no_close_button() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![pinned_item("a.rs"), pinned_item("b.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout);
-        w.set_hovered_index(Some(0));
-
-        let dpi = 1.0f32;
-        let row_rect = w.item_rect(0, dpi);
-        let btn_x = row_rect.x + row_rect.w - 8.0 - 12.0 + 6.0;
-        let btn_y = row_rect.y + row_rect.h * 0.5;
-
-        let hit = w.hit_close_btn(btn_x, btn_y, dpi);
-        assert_eq!(hit, None, "All pinned items should have no close button");
-    }
-
-    #[test]
-    fn mixed_pinned_close_btn_only_on_unpinned() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Vertical);
-        // pinned first after sort, then unpinned
-        w.set_items(vec![pinned_item("pinned.rs"), item("normal.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout);
-        let dpi = 1.0f32;
-
-        // Hover pinned item (index 0) — no close button
-        w.set_hovered_index(Some(0));
-        let row0 = w.item_rect(0, dpi);
-        let btn_x = row0.x + row0.w - 8.0 - 12.0 + 6.0;
-        let btn_y = row0.y + row0.h * 0.5;
-        assert_eq!(
-            w.hit_close_btn(btn_x, btn_y, dpi),
-            None,
-            "Pinned item should not have close button"
-        );
-
-        // Hover unpinned item (index 1) — has close button
-        w.set_hovered_index(Some(1));
-        let row1 = w.item_rect(1, dpi);
-        let btn_x2 = row1.x + row1.w - 8.0 - 12.0 + 6.0;
-        let btn_y2 = row1.y + row1.h * 0.5;
-        assert_eq!(
-            w.hit_close_btn(btn_x2, btn_y2, dpi),
-            Some(1),
-            "Unpinned item should have close button"
-        );
+    const FILENAME: &str = "abcdefghijklmnop.rs";
+    rows! {
+        long_label_is_truncated_with_ellipsis: truncated(pinned_item("very_long_filename_that_exceeds_width.rs"), false),
+        truncation_considers_close_button_space: truncated(item(FILENAME), false),
+        hover_truncation_same_as_nonhover_for_nonpinned: {
+            let label = truncated(item(FILENAME), false);
+            assert_eq!(label, truncated(item(FILENAME), true));
+            assert!(label.contains('…'));
+        },
+        pinned_item_close_button_not_shown: close_hits(vec![pinned_item("pinned.rs")], &[(Some(0), 0, None)]),
+        nonpinned_item_close_button_shown_on_hover: close_hits(vec![item("file.rs")], &[(Some(0), 0, Some(0))]),
+        nonpinned_item_close_button_not_shown_without_hover: close_hits(vec![item("file.rs")], &[(None, 0, None)]),
+        all_pinned_items_no_close_button: close_hits(vec![pinned_item("a.rs"), pinned_item("b.rs")], &[(Some(0), 0, None)]),
+        mixed_pinned_close_btn_only_on_unpinned:
+            close_hits(vec![pinned_item("pinned.rs"), item("normal.rs")], &[(Some(0), 0, None), (Some(1), 1, Some(1))]),
     }
 
     #[test]
     fn pinned_dirty_dot_not_covered_by_filename() {
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
+        let mut layout = layout_context(&theme, &mut m, 1.0);
         let mut w = ListWidget::new(style(), Orientation::Vertical);
-        w.set_items(vec![ListItem {
-            label: "main.rs".into(),
-            kind: ListItemKind::Normal,
-            icon: None,
-            indicator: ListItemIndicator::Dot,
-            pinned: true,
-            extra_label: None,
-            is_active: false,
-            closeable: false,
-        }]);
+        w.set_items(vec![
+            ListItemBuilder::new("main.rs").indicator(ListItemIndicator::Dot).pinned().build(),
+        ]);
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 100.0), &mut layout);
 
-        let mut list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut paint);
+        let list = paint_with_shaper(&w, &theme, 1.0);
 
         // Find label text and dot text commands
         let text_cmds: Vec<(f32, &str)> = list
@@ -2040,64 +1130,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn horizontal_item_rects_layout_left_to_right() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Horizontal);
-        w.set_items(vec![item("a"), item("b"), item("c")]);
-        w.set_rect(Rect::new(0.0, 0.0, 400.0, 28.0), &mut layout);
-
-        let r0 = w.item_rect(0, 1.0);
-        let r1 = w.item_rect(1, 1.0);
-        let r2 = w.item_rect(2, 1.0);
-
-        assert_eq!(r0.x, 8.0); // pad_x
-        assert_eq!(r1.x, 8.0 + 120.0); // pad_x + item_w
-        assert_eq!(r2.x, 8.0 + 240.0);
-        assert_eq!(r0.h, 28.0);
+    fn horizontal(items: Vec<ListItem>) -> ListWidget {
+        let mut list = ListWidget::new(style(), Orientation::Horizontal);
+        list.set_items(items);
+        layout_widget(&mut list, Rect::new(0.0, 0.0, 400.0, 28.0), &default_theme(), 1.0);
+        list
     }
 
-    #[test]
-    fn horizontal_hit_row() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Horizontal);
-        w.set_items(vec![item("a"), item("b")]);
-        w.set_rect(Rect::new(0.0, 0.0, 400.0, 28.0), &mut layout);
-
-        // First item center
-        assert_eq!(w.hit_row(8.0 + 60.0, 14.0, 1.0), Some(0));
-        // Second item center
-        assert_eq!(w.hit_row(8.0 + 120.0 + 60.0, 14.0, 1.0), Some(1));
-    }
-
-    #[test]
-    fn horizontal_pinned_item_has_no_left_offset() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
-        let mut w = ListWidget::new(style(), Orientation::Horizontal);
-        let pinned = pinned_item("pinned.rs");
-        w.set_items(vec![pinned.clone()]);
-        w.set_rect(Rect::new(0.0, 0.0, 400.0, 28.0), &mut layout);
-
-        // In Horizontal mode, pinned_left_offset should be 0 (pin bar is at top, not left)
-        let dpi = 1.0f32;
-        let offset = w.pinned_left_offset(&pinned, dpi);
-        assert_eq!(offset, 0.0, "Horizontal pinned item should have 0 left offset, got {}", offset);
+    rows! {
+        horizontal_item_rects_layout_left_to_right: {
+            let list = horizontal(vec![item("a"), item("b"), item("c")]);
+            for (index, x) in [8.0, 128.0, 248.0].into_iter().enumerate() {
+                assert_eq!(list.item_rect(index, 1.0), Rect::new(x, 0.0, 120.0, 28.0));
+            }
+        },
+        horizontal_hit_row: {
+            let list = horizontal(vec![item("a"), item("b")]);
+            assert_eq!(list.hit_row(68.0, 14.0, 1.0), Some(0));
+            assert_eq!(list.hit_row(188.0, 14.0, 1.0), Some(1));
+        },
+        horizontal_pinned_item_has_no_left_offset: {
+            let list = horizontal(vec![pinned_item("pinned.rs")]);
+            assert_eq!(list.pinned_left_offset(&list.items()[0], 1.0), 0.0);
+        },
     }
 
     #[test]
     fn hit_close_btn_clipped_by_row_rect() {
-        let theme = crate::theme::test_theme();
-        let mut m = NoopMeasure;
-        let mut layout = layout_ctx(&theme, &mut m);
+        let theme = default_theme();
         let mut w = ListWidget::new(style(), Orientation::Vertical);
         w.set_items(vec![item("file.rs")]);
-        w.set_rect(Rect::new(0.0, 0.0, 220.0, 40.0), &mut layout);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 40.0), &theme, 1.0);
         w.set_hovered_index(Some(0));
 
         let dpi = 1.0f32;
@@ -2133,5 +1196,31 @@ mod tests {
             Some(0),
             "Click at btn center inside row_rect should hit"
         );
+    }
+
+    #[test]
+    fn horizontal_viewport_measures_and_paints_only_visible_columns() {
+        #[derive(Default)]
+        struct Counter(usize);
+        impl TextMeasure for Counter {
+            fn measure(&mut self, text: &str, _: f32) -> f32 {
+                self.0 += 1;
+                text.len() as f32
+            }
+        }
+        let theme = default_theme();
+        let mut list = ListWidget::new(style(), Orientation::Horizontal);
+        list.set_items((0..10_000).map(|i| item(&i.to_string())).collect());
+        let mut measure = Counter::default();
+        list.set_scroll_offset(120.0 * 100.0);
+        list.set_rect(
+            Rect::new(0.0, 0.0, 368.0, 28.0),
+            &mut layout_context(&theme, &mut measure, 1.0),
+        );
+        assert!(measure.0 < 20, "measured {} strings", measure.0);
+        let draw = paint_with_shaper(&list, &theme, 1.0);
+        let labels = painted_labels(&draw);
+        assert_eq!(labels, ["100", "101", "102"]);
+        assert_eq!(list.hit_row(128.0, 10.0, 1.0), Some(101));
     }
 }

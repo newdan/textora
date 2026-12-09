@@ -4,18 +4,21 @@ mod layout;
 
 use std::any::Any;
 
+use crate::core::virtual_list::{
+    ListEvent, RowHit, SelectionPolicy, VirtualListCore, VirtualListState,
+};
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, DrawCmd, Event, EventCtx, KeyCode, LayoutCtx,
-    MouseButton, PaintCtx, Rect, Widget, WidgetAction,
+    AccessibilityNode, AccessibilityRole, DrawCmd, Event, EventCtx, LayoutCtx, PaintCtx, Rect,
+    Widget, WidgetAction,
 };
 use crate::widgets::icon::draw_icon;
 use crate::widgets::tooltip::TooltipHint;
 
 pub use layout::{CardGeometry, VirtualCardListLayout};
 
-use self::layout::{build_virtual_card_layout, card_text_lines};
+use self::layout::card_text_lines;
 
 /// 仅在单帧 UI 输入中有效的卡片键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,39 +63,22 @@ pub enum VirtualCardListAction {
 }
 
 /// 仅布局可见卡片范围的纵向列表组件。
+#[derive(Default)]
 pub struct VirtualCardListWidget {
-    id: Option<WidgetId>,
+    state: VirtualListState,
     rect: Rect,
     input: VirtualCardListInput,
     layout: VirtualCardListLayout,
-    selected_key: Option<CardKey>,
-    hovered_key: Option<CardKey>,
-    focused: bool,
     accessibility_label: Option<String>,
-}
-
-impl Default for VirtualCardListWidget {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl VirtualCardListWidget {
     pub fn new() -> Self {
-        Self {
-            id: None,
-            rect: Rect::ZERO,
-            input: VirtualCardListInput::default(),
-            layout: VirtualCardListLayout::default(),
-            selected_key: None,
-            hovered_key: None,
-            focused: false,
-            accessibility_label: None,
-        }
+        Self::default()
     }
 
     pub fn with_id(mut self, id: WidgetId) -> Self {
-        self.id = Some(id);
+        self.state.id = Some(id);
         self
     }
 
@@ -103,23 +89,29 @@ impl VirtualCardListWidget {
     /// 更新当前帧输入，同时按稳定键保留仍存在的选择和悬停状态。
     pub fn set_input(&mut self, mut input: VirtualCardListInput) {
         debug_assert!(has_unique_keys(&input.cards), "card keys must be unique per frame");
-        let input_selected_key = input
+        let index_of = |key| input.cards.iter().position(|card| card.key == key);
+        let hover = self.state.hovered().map(|i| self.input.cards[i].key);
+        self.state.active = input
             .cards
             .iter()
-            .find(|card| card.selection == CardSelection::Selected)
-            .map(|card| card.key);
-        let preserved_selected_key =
-            self.selected_key.filter(|key| input.cards.iter().any(|card| card.key == *key));
-        self.selected_key = input_selected_key.or(preserved_selected_key);
-        for card in &mut input.cards {
-            card.selection = if Some(card.key) == self.selected_key {
+            .position(|card| card.selection == CardSelection::Selected)
+            .or_else(|| self.selected_key().and_then(index_of));
+        self.state.hover = hover.and_then(index_of).map(RowHit::Row);
+        // Position depends on wrapping, but not on selection, tags or scroll offset.
+        if self.input.cards.len() != input.cards.len()
+            || self.input.cards.iter().zip(&input.cards).any(|(a, b)| {
+                a.closable != b.closable || a.title != b.title || a.excerpt != b.excerpt
+            })
+        {
+            self.layout = VirtualCardListLayout::default();
+        }
+        for (i, card) in input.cards.iter_mut().enumerate() {
+            card.selection = if Some(i) == self.state.active {
                 CardSelection::Selected
             } else {
                 CardSelection::Unselected
             };
         }
-        self.hovered_key =
-            self.hovered_key.filter(|key| input.cards.iter().any(|card| card.key == *key));
         self.input = input;
     }
 
@@ -132,79 +124,30 @@ impl VirtualCardListWidget {
     }
 
     pub fn selected_key(&self) -> Option<CardKey> {
-        self.selected_key
+        self.state.active.map(|i| self.input.cards[i].key)
     }
 
-    fn max_scroll_offset(&self) -> f32 {
-        (self.layout.content_height_px - self.rect.h).max(0.0)
-    }
-
-    fn card_at(&self, px: f32, py: f32) -> Option<usize> {
-        if !self.rect.contains(px, py) {
-            return None;
-        }
-        self.layout
-            .visible_range
-            .clone()
-            .find(|index| self.layout.card_geometry(*index).card_rect.contains(px, py))
-    }
-
-    fn close_button_at(&self, px: f32, py: f32) -> Option<CardKey> {
-        if !self.rect.contains(px, py) {
-            return None;
-        }
-        self.layout.visible_range.clone().find_map(|index| {
-            let card = self.input.cards.get(index)?;
-            (card.closable
-                && self.hovered_key == Some(card.key)
-                && self.layout.card_geometry(index).close_rect.contains(px, py))
-            .then_some(card.key)
-        })
-    }
-
-    fn update_hover(&mut self, px: f32, py: f32) -> Option<VirtualCardListAction> {
-        let hovered_key =
-            self.card_at(px, py).and_then(|index| self.input.cards.get(index)).map(|card| card.key);
-        if hovered_key == self.hovered_key {
-            return None;
-        }
-        self.hovered_key = hovered_key;
-        Some(VirtualCardListAction::HoverChanged(hovered_key))
-    }
-
-    fn select_adjacent_card(&self, direction: i32) -> Option<VirtualCardListAction> {
-        let selected_index = self
-            .input
-            .cards
-            .iter()
-            .position(|card| card.selection == CardSelection::Selected)
-            .unwrap_or(0);
-        let next_index = if direction.is_negative() {
-            selected_index.saturating_sub(1)
-        } else {
-            (selected_index + 1).min(self.input.cards.len().saturating_sub(1))
-        };
-        self.input.cards.get(next_index).map(|card| VirtualCardListAction::Selected(card.key))
-    }
-
-    fn select_card(&mut self, key: CardKey) {
-        self.selected_key = Some(key);
-        for card in &mut self.input.cards {
-            card.selection =
-                if card.key == key { CardSelection::Selected } else { CardSelection::Unselected };
-        }
+    fn target(&self, x: f32, y: f32) -> Option<RowHit> {
+        let i = self.layout.row_at(x, y)?;
+        let card = self.input.cards.get(i)?;
+        Some(
+            if card.closable
+                && self.state.hovered() == Some(i)
+                && self.layout.card_geometry(i).close_rect.contains(x, y)
+            {
+                RowHit::Close(i)
+            } else {
+                RowHit::Row(i)
+            },
+        )
     }
 }
 
 impl Widget for VirtualCardListWidget {
     fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
         self.rect = rect;
-        self.layout = build_virtual_card_layout(
-            &self.input.cards,
-            rect,
-            self.input.scroll_offset_px,
-            ctx.dpi,
-        );
+        self.input.scroll_offset_px =
+            self.layout.layout(&self.input.cards, rect, self.input.scroll_offset_px, ctx.dpi);
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
@@ -212,20 +155,14 @@ impl Widget for VirtualCardListWidget {
             return;
         }
 
-        let clip_rect = Rect::new(
-            self.rect.x + ctx.list.offset.0,
-            self.rect.y + ctx.list.offset.1,
-            self.rect.w,
-            self.rect.h,
-        );
-        ctx.list.cmds.push(DrawCmd::PushClip(clip_rect));
+        ctx.list.push_clip(self.rect);
         for index in self.layout.visible_range.clone() {
             let Some(card) = self.input.cards.get(index) else {
                 continue;
             };
             let geometry = self.layout.card_geometry(index);
             let is_selected = card.selection == CardSelection::Selected;
-            let is_hovered = self.hovered_key == Some(card.key);
+            let is_hovered = self.state.hovered() == Some(index);
             let background = if is_selected {
                 Some(ctx.theme.palette.sidebar_active_bg)
             } else if is_hovered {
@@ -314,19 +251,19 @@ impl Widget for VirtualCardListWidget {
     }
 
     fn id(&self) -> Option<WidgetId> {
-        self.id
+        self.state.id
     }
 
     fn is_focusable(&self) -> bool {
-        self.id.is_some()
+        self.state.id.is_some()
     }
 
     fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.focused = self.id.is_some_and(|id| focused_id == Some(id));
+        self.state.focused = self.state.id.is_some_and(|id| focused_id == Some(id));
     }
 
     fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let id = self.id?;
+        let id = self.state.id?;
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return None;
         }
@@ -334,7 +271,7 @@ impl Widget for VirtualCardListWidget {
         let mut root =
             AccessibilityNode::new(root_id, AccessibilityRole::List, ctx.screen_bounds(self.rect))
                 .with_name(self.accessibility_label.as_deref().unwrap_or("卡片列表"))
-                .with_focused(self.focused)
+                .with_focused(self.state.focused)
                 .with_action(AccessibilityAction::Focus);
         for index in self.layout.visible_range.clone() {
             let Some(card) = self.input.cards.get(index) else {
@@ -383,7 +320,7 @@ impl Widget for VirtualCardListWidget {
         &mut self,
         request: &AccessibilityActionRequest,
     ) -> Option<WidgetAction> {
-        let id = self.id?;
+        let id = self.state.id?;
         let root_id = AccessibilityId::from(id);
         if request.target == root_id && request.action == AccessibilityAction::Focus {
             return Some(WidgetAction::Control(ControlAction::FocusRequested { id }));
@@ -409,51 +346,50 @@ impl Widget for VirtualCardListWidget {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        if self.id.is_some() && !self.focused && matches!(event, Event::KeyDown(..)) {
+        if let Event::Wheel { px, py, .. } = event
+            && !self.hit(*px, *py)
+        {
             return None;
         }
-        let action = match event {
-            Event::MouseMove { px, py } => {
-                if self.hit(*px, *py) {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
+        let target = VirtualListCore::target(event, |x, y| self.target(x, y));
+        let cards = &mut self.input.cards;
+        let action = match VirtualListCore::dispatch(
+            &mut self.state,
+            SelectionPolicy::Immediate,
+            event,
+            ctx,
+            target,
+            cards.len(),
+            |_| true,
+        )? {
+            ListEvent::Select(i) => {
+                if let Some(old) = self.state.active.replace(i) {
+                    cards[old].selection = CardSelection::Unselected;
                 }
-                self.update_hover(*px, *py)
+                cards[i].selection = CardSelection::Selected;
+                VirtualCardListAction::Selected(cards[i].key)
             }
-            Event::MouseDown { px, py, button: MouseButton::Left } => self
-                .close_button_at(*px, *py)
-                .map(VirtualCardListAction::CloseRequested)
-                .or_else(|| {
-                    self.card_at(*px, *py)
-                        .and_then(|index| self.input.cards.get(index))
-                        .map(|card| VirtualCardListAction::Selected(card.key))
-                }),
-            Event::Wheel { dy, px, py, .. } if self.hit(*px, *py) => {
-                let next_offset =
-                    (self.input.scroll_offset_px - *dy).clamp(0.0, self.max_scroll_offset());
-                if (next_offset - self.input.scroll_offset_px).abs() <= f32::EPSILON {
-                    None
-                } else {
-                    self.input.scroll_offset_px = next_offset;
-                    Some(VirtualCardListAction::ScrollOffsetChanged(next_offset))
-                }
+            ListEvent::Hover(i) => VirtualCardListAction::HoverChanged(i.map(|i| cards[i].key)),
+            ListEvent::Close(i) => VirtualCardListAction::CloseRequested(cards[i].key),
+            ListEvent::Activate(i) => VirtualCardListAction::Activated(cards[i].key),
+            ListEvent::Scroll(delta) => {
+                let offset = VirtualListCore::scroll_by(
+                    &mut self.input.scroll_offset_px,
+                    delta,
+                    self.layout.content_height_px,
+                    self.rect.h,
+                )?;
+                self.layout.update_viewport(self.rect, offset);
+                VirtualCardListAction::ScrollOffsetChanged(offset)
             }
-            Event::KeyDown(KeyCode::Up, _) => self.select_adjacent_card(-1),
-            Event::KeyDown(KeyCode::Down, _) => self.select_adjacent_card(1),
-            Event::KeyDown(KeyCode::Enter, _) => {
-                self.selected_key.map(VirtualCardListAction::Activated)
-            }
-            _ => None,
-        }?;
-        if let VirtualCardListAction::Selected(key) = action {
-            self.select_card(key);
-        }
+            _ => return None,
+        };
         Some(WidgetAction::VirtualCardList(action))
     }
 
     fn tooltip_at(&self, px: f32, py: f32) -> Option<TooltipHint> {
-        let card_key = self.close_button_at(px, py)?;
-        let card = self.input.cards.iter().find(|card| card.key == card_key)?;
-        let card_index = self.input.cards.iter().position(|card| card.key == card_key)?;
+        let RowHit::Close(card_index) = self.target(px, py)? else { return None };
+        let card = &self.input.cards[card_index];
         Some(TooltipHint {
             label: format!("关闭 {}", card.title),
             target_rect: self.layout.card_geometry(card_index).close_rect,
@@ -503,7 +439,8 @@ fn paint_card_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{EventCtx, LayoutCtx, Modifiers, NoopMeasure};
+    use crate::core::{EventCtx, KeyCode, LayoutCtx, Modifiers, MouseButton, NoopMeasure};
+    use layout::build_virtual_card_layout;
 
     #[test]
     fn long_card_title_and_excerpt_wrap_within_their_visible_rows() {
@@ -767,7 +704,7 @@ mod tests {
         let close_x = close_rect.x + close_rect.w * 0.5;
         let close_y = close_rect.y + close_rect.h * 0.5;
 
-        assert_eq!(widget.close_button_at(close_x, close_y), None);
+        assert!(!matches!(widget.target(close_x, close_y), Some(RowHit::Close(_))));
         assert_eq!(
             widget.on_event(&Event::MouseMove { px: close_x, py: close_y }, &mut context),
             Some(WidgetAction::VirtualCardList(VirtualCardListAction::HoverChanged(Some(

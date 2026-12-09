@@ -1,24 +1,7 @@
 use crate::app::App;
 use crate::app::SettingsPersistenceState;
 use crate::app_effect::AppEffect;
-
-const SETTINGS_OVERLAY_PREFERRED_WIDTH_LOGICAL: f32 = 720.0;
-const SETTINGS_OVERLAY_PREFERRED_HEIGHT_LOGICAL: f32 = 560.0;
-const SETTINGS_OVERLAY_MIN_MARGIN_LOGICAL: f32 = 24.0;
-const SETTINGS_OVERLAY_MAX_WIDTH_RATIO: f32 = 0.92;
-const SETTINGS_OVERLAY_MAX_HEIGHT_RATIO: f32 = 0.90;
-
-fn settings_overlay_layout() -> ui::OverlayLayout {
-    ui::OverlayLayout::CenteredWithinBounds {
-        preferred_size: (
-            SETTINGS_OVERLAY_PREFERRED_WIDTH_LOGICAL,
-            SETTINGS_OVERLAY_PREFERRED_HEIGHT_LOGICAL,
-        ),
-        min_margin: SETTINGS_OVERLAY_MIN_MARGIN_LOGICAL,
-        max_width_ratio: SETTINGS_OVERLAY_MAX_WIDTH_RATIO,
-        max_height_ratio: SETTINGS_OVERLAY_MAX_HEIGHT_RATIO,
-    }
-}
+use ui::modal_frame::SETTINGS_PANEL_LAYOUT;
 
 impl SettingsPersistenceState {
     pub(crate) fn to_view(&self) -> ui::settings_view::SettingsPersistenceView {
@@ -55,7 +38,7 @@ impl App {
         self.ui_shell.clear_overlays();
         self.ui_shell.push_overlay_with_policy(
             Box::new(frame),
-            settings_overlay_layout(),
+            SETTINGS_PANEL_LAYOUT,
             ui::OverlayInputPolicy::Modal,
             ui::DismissPolicy::EscapeBackdropOrExplicit,
         );
@@ -326,7 +309,7 @@ mod tests {
     #[test]
     fn settings_overlay_uses_expanded_preferred_height() {
         assert_eq!(
-            settings_overlay_layout().resolve(ui::Rect::new(0.0, 0.0, 1200.0, 800.0), 1.0),
+            SETTINGS_PANEL_LAYOUT.resolve(ui::Rect::new(0.0, 0.0, 1200.0, 800.0), 1.0),
             ui::Rect::new(240.0, 120.0, 720.0, 560.0),
         );
     }

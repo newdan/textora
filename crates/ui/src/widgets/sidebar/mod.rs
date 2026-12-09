@@ -421,8 +421,8 @@ impl Widget for SidebarWidget {
             self.list.set_items(self.list_items.clone());
         }
         self.list.set_active(self.active_index);
-        self.list.set_rect(list_rect, ctx);
         self.list.set_scroll_offset(self.list_scroll_offset());
+        self.list.set_rect(list_rect, ctx);
         self.new_document_button.set_rect(new_document_rect, ctx);
     }
 

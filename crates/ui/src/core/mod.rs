@@ -2,11 +2,14 @@ pub mod accessibility;
 pub mod child_event_router;
 pub mod dock;
 pub mod geom;
+pub(crate) mod interactive;
 pub mod measure;
 pub mod overlay;
 pub mod paint;
+pub mod stack;
 pub mod text_layout;
 pub mod text_util;
+pub(crate) mod virtual_list;
 pub mod widget;
 
 pub use accessibility::{

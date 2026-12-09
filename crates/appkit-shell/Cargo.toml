@@ -41,6 +41,7 @@ objc2-foundation.workspace = true
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CABase", "CADisplayLink", "CAFrameRateRange", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["ico"] }
 wgpu = { workspace = true, features = ["gles", "dx12"] }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging"] }
 

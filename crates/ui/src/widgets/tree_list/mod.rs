@@ -3,7 +3,9 @@
 mod layout;
 
 use std::any::Any;
+use std::ops::Range;
 
+use crate::core::virtual_list::{VirtualListCore, adjacent_row};
 use crate::core::widget::{ControlAction, TextPayload, WidgetId};
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
@@ -270,14 +272,21 @@ impl TreeListWidget {
         self.input.editor.is_some() && self.inline_editor.advance_cursor_blink(now)
     }
 
-    fn max_scroll_offset(&self) -> f32 {
-        (self.layout.content_height_px - self.rect.h).max(0.0)
+    fn row_at(&self, px: f32, py: f32) -> Option<usize> {
+        if !self.rect.contains(px, py) {
+            return None;
+        }
+        let viewport = VirtualListCore::new(self.rect.top()..self.rect.bottom());
+        viewport.row_at(&self.layout.rows, |row| row.row_rect.top()..row.row_rect.bottom(), py)
     }
 
-    fn row_at(&self, px: f32, py: f32) -> Option<usize> {
-        self.rect
-            .contains(px, py)
-            .then(|| self.layout.rows.iter().position(|row| row.row_rect.contains(px, py)))?
+    fn visible_rows(&self) -> Range<usize> {
+        let viewport = VirtualListCore::new(self.rect.top()..self.rect.bottom());
+        viewport.intersecting_rows(
+            &self.layout.rows,
+            |row| row.row_rect.top()..row.row_rect.bottom(),
+            0,
+        )
     }
 
     fn update_hover(&mut self, px: f32, py: f32) -> Option<TreeListAction> {
@@ -299,21 +308,6 @@ impl TreeListWidget {
             .zip(&row_layout.action_rects)
             .find(|(_, action_rect)| action_rect.contains(px, py))
             .map(|(action, _)| (row.key, action.key, action.enabled))
-    }
-
-    fn select_adjacent_row(&self, direction: i32) -> Option<TreeListAction> {
-        let selected_index = self
-            .input
-            .rows
-            .iter()
-            .position(|row| row.selection == TreeRowSelection::Selected)
-            .unwrap_or(0);
-        let next_index = if direction.is_negative() {
-            selected_index.saturating_sub(1)
-        } else {
-            (selected_index + 1).min(self.input.rows.len().saturating_sub(1))
-        };
-        self.input.rows.get(next_index).map(|row| TreeListAction::Selected(row.key))
     }
 
     fn select_row(&mut self, key: TreeRowKey) {
@@ -390,20 +384,13 @@ impl Widget for TreeListWidget {
             return;
         }
 
-        let clip_rect = Rect::new(
-            self.rect.x + ctx.list.offset.0,
-            self.rect.y + ctx.list.offset.1,
-            self.rect.w,
-            self.rect.h,
-        );
-        ctx.list.cmds.push(DrawCmd::PushClip(clip_rect));
+        ctx.list.push_clip(self.rect);
 
-        for (row, row_layout) in self.input.rows.iter().zip(&self.layout.rows) {
-            if row_layout.row_rect.bottom() <= self.rect.top()
-                || row_layout.row_rect.top() >= self.rect.bottom()
-            {
+        for index in self.visible_rows() {
+            let Some(row) = self.input.rows.get(index) else {
                 continue;
-            }
+            };
+            let row_layout = &self.layout.rows[index];
 
             let is_hovered = self.hovered_key == Some(row.key);
             let is_selected = row.selection == TreeRowSelection::Selected;
@@ -442,13 +429,7 @@ impl Widget for TreeListWidget {
             let baseline =
                 row_layout.label_rect.y + row_layout.label_rect.h * 0.5 + font_size * 0.35;
             if row_layout.label_rect.w > 0.0 {
-                let label_clip = Rect::new(
-                    row_layout.label_rect.x + ctx.list.offset.0,
-                    row_layout.label_rect.y + ctx.list.offset.1,
-                    row_layout.label_rect.w,
-                    row_layout.label_rect.h,
-                );
-                ctx.list.cmds.push(DrawCmd::PushClip(label_clip));
+                ctx.list.push_clip(row_layout.label_rect);
                 ctx.text_with_font(
                     row_layout.label_rect.x,
                     baseline,
@@ -555,12 +536,11 @@ impl Widget for TreeListWidget {
                 .with_name(self.accessibility_label.as_deref().unwrap_or("树列表"))
                 .with_focused(self.focused)
                 .with_action(AccessibilityAction::Focus);
-        for (row, row_layout) in self.input.rows.iter().zip(&self.layout.rows) {
-            if row_layout.row_rect.bottom() <= self.rect.top()
-                || row_layout.row_rect.top() >= self.rect.bottom()
-            {
+        for index in self.visible_rows() {
+            let Some(row) = self.input.rows.get(index) else {
                 continue;
-            }
+            };
+            let row_layout = &self.layout.rows[index];
             let mut child = AccessibilityNode::new(
                 root_id.child(row.key.0),
                 AccessibilityRole::TreeItem,
@@ -727,18 +707,19 @@ impl Widget for TreeListWidget {
                     return None;
                 }
             }
-            Event::Wheel { dy, px, py, .. } if self.hit(*px, *py) => {
-                let next_offset =
-                    (self.input.scroll_offset_px - *dy).clamp(0.0, self.max_scroll_offset());
-                if (next_offset - self.input.scroll_offset_px).abs() <= f32::EPSILON {
-                    None
-                } else {
-                    self.input.scroll_offset_px = next_offset;
-                    Some(TreeListAction::ScrollOffsetChanged(next_offset))
-                }
+            Event::Wheel { dy, px, py, .. } if self.hit(*px, *py) => VirtualListCore::scroll_by(
+                &mut self.input.scroll_offset_px,
+                -*dy,
+                self.layout.content_height_px,
+                self.rect.h,
+            )
+            .map(TreeListAction::ScrollOffsetChanged),
+            Event::KeyDown(key @ (KeyCode::Up | KeyCode::Down), _) => {
+                adjacent_row(&self.input.rows, *key == KeyCode::Down, |row| {
+                    row.selection == TreeRowSelection::Selected
+                })
+                .map(|row| TreeListAction::Selected(row.key))
             }
-            Event::KeyDown(KeyCode::Up, _) => self.select_adjacent_row(-1),
-            Event::KeyDown(KeyCode::Down, _) => self.select_adjacent_row(1),
             Event::KeyDown(KeyCode::Left, _) => self
                 .input
                 .rows
@@ -814,7 +795,8 @@ fn paint_expansion_indicator(ctx: &mut PaintCtx, expansion: TreeRowExpansion, re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{EventCtx, LayoutCtx, Modifiers, NoopMeasure};
+    use crate::core::{EventCtx, Modifiers};
+    use crate::test_support::{TreeListInputBuilder, default_theme, layout_widget};
 
     fn row(key: u64, depth: usize, expansion: TreeRowExpansion) -> TreeRowInput {
         TreeRowInput {
@@ -841,10 +823,8 @@ mod tests {
     }
 
     fn layout(widget: &mut TreeListWidget, rect: Rect, dpi: f32) {
-        let theme = crate::theme::test_theme();
-        let mut measure = NoopMeasure;
-        let mut context = LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi };
-        widget.set_rect(rect, &mut context);
+        let theme = default_theme();
+        layout_widget(widget, rect, &theme, dpi);
     }
 
     fn event_context(theme: &crate::Theme) -> EventCtx<'_> {
@@ -877,16 +857,14 @@ mod tests {
         let mut selected = row(1, 0, TreeRowExpansion::Leaf);
         selected.selection = TreeRowSelection::Selected;
         let mut widget = TreeListWidget::new();
-        widget.set_input(TreeListInput {
-            rows: vec![selected, row(2, 0, TreeRowExpansion::Leaf)],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(
+            TreeListInputBuilder::new(vec![selected, row(2, 0, TreeRowExpansion::Leaf)]).build(),
+        );
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 100.0), 1.0);
         let second_label = widget.layout().rows[1].label_rect;
         let px = second_label.x + 1.0;
         let py = second_label.y + second_label.h * 0.5;
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut shaper = shaping::Shaper::new().expect("row weight test requires system fonts");
         for (event, expected) in [
             (None, [Weight::SEMIBOLD, Weight::NORMAL]),
@@ -912,13 +890,11 @@ mod tests {
         widget.set_accessibility_label(Some("工作区文件".into()));
         let mut expanded = row(1, 0, TreeRowExpansion::Expanded);
         expanded.selection = TreeRowSelection::Selected;
-        widget.set_input(TreeListInput {
-            rows: vec![expanded, row(2, 1, TreeRowExpansion::Leaf)],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(
+            TreeListInputBuilder::new(vec![expanded, row(2, 1, TreeRowExpansion::Leaf)]).build(),
+        );
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         assert_eq!(
             widget.on_event(
                 &Event::KeyDown(KeyCode::Down, Modifiers::NONE),
@@ -952,16 +928,17 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut selected = row(7, 0, TreeRowExpansion::Leaf);
         selected.selection = TreeRowSelection::Selected;
-        widget.set_input(TreeListInput {
-            rows: vec![row(3, 0, TreeRowExpansion::Leaf), selected],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
-        widget.set_input(TreeListInput {
-            rows: vec![row(9, 0, TreeRowExpansion::Leaf), row(7, 0, TreeRowExpansion::Leaf)],
-            editor: None,
-            scroll_offset_px: 42.0,
-        });
+        widget.set_input(
+            TreeListInputBuilder::new(vec![row(3, 0, TreeRowExpansion::Leaf), selected]).build(),
+        );
+        widget.set_input(
+            TreeListInputBuilder::new(vec![
+                row(9, 0, TreeRowExpansion::Leaf),
+                row(7, 0, TreeRowExpansion::Leaf),
+            ])
+            .scroll_offset(42.0)
+            .build(),
+        );
 
         assert_eq!(widget.selected_key(), Some(TreeRowKey(7)));
         assert_eq!(
@@ -980,13 +957,15 @@ mod tests {
     fn section_gap_is_not_hittable_and_following_row_keeps_its_key() {
         let mut widget = TreeListWidget::new();
         widget.set_section_starts(vec![TreeRowKey(2)]);
-        widget.set_input(TreeListInput {
-            rows: vec![row(1, 0, TreeRowExpansion::Leaf), row(2, 0, TreeRowExpansion::Leaf)],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(
+            TreeListInputBuilder::new(vec![
+                row(1, 0, TreeRowExpansion::Leaf),
+                row(2, 0, TreeRowExpansion::Leaf),
+            ])
+            .build(),
+        );
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 100.0), 1.0);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
 
         assert_eq!(
@@ -1018,11 +997,7 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut deep_row = row(2, 4, TreeRowExpansion::Collapsed);
         deep_row.badge = Some(12);
-        widget.set_input(TreeListInput {
-            rows: vec![deep_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![deep_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 300.0, 80.0), 2.0);
 
         let geometry = &widget.layout().rows[0];
@@ -1033,15 +1008,13 @@ mod tests {
     #[test]
     fn expansion_and_selection_emit_distinct_typed_actions() {
         let mut widget = TreeListWidget::new();
-        widget.set_input(TreeListInput {
-            rows: vec![row(1, 0, TreeRowExpansion::Collapsed)],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(
+            TreeListInputBuilder::new(vec![row(1, 0, TreeRowExpansion::Collapsed)]).build(),
+        );
         layout(&mut widget, Rect::new(20.0, 30.0, 240.0, 80.0), 1.0);
         let expander_rect = widget.layout().rows[0].expander_rect;
         let label_rect = widget.layout().rows[0].label_rect;
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
 
         assert_eq!(
@@ -1073,12 +1046,10 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut selected = row(1, 0, TreeRowExpansion::Leaf);
         selected.selection = TreeRowSelection::Selected;
-        widget.set_input(TreeListInput {
-            rows: vec![selected, row(2, 0, TreeRowExpansion::Leaf)],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
-        let theme = crate::theme::test_theme();
+        widget.set_input(
+            TreeListInputBuilder::new(vec![selected, row(2, 0, TreeRowExpansion::Leaf)]).build(),
+        );
+        let theme = default_theme();
         let mut context = event_context(&theme);
 
         assert_eq!(
@@ -1096,14 +1067,10 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut input_row = row(1, 0, TreeRowExpansion::Collapsed);
         input_row.trailing_actions = vec![action(9, true)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
         let action_rect = widget.layout().rows[0].action_rects[0];
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
         let px = action_rect.x + action_rect.w * 0.5;
         let py = action_rect.y + action_rect.h * 0.5;
@@ -1129,14 +1096,10 @@ mod tests {
         input_row.label = "这是一个远远超过窄侧栏可用宽度的目录名称".repeat(4);
         input_row.selection = TreeRowSelection::Selected;
         input_row.trailing_actions = vec![action(9, true), action(10, true)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 150.0, 40.0), 1.0);
         let label_rect = widget.layout().rows[0].label_rect;
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut draw_list = crate::core::DrawList::new();
         let mut shaper = shaping::Shaper::new().expect("test shaper should initialize");
         let mut paint_context = PaintCtx {
@@ -1165,13 +1128,9 @@ mod tests {
         input_row.icon = None;
         input_row.selection = TreeRowSelection::Selected;
         input_row.trailing_actions = vec![action(9, true)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
 
         let paint_triangle_count = |widget: &TreeListWidget| {
             let mut draw_list = crate::core::DrawList::new();
@@ -1207,14 +1166,10 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut input_row = row(1, 0, TreeRowExpansion::Leaf);
         input_row.trailing_actions = vec![action(9, false)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
         let action_rect = widget.layout().rows[0].action_rects[0];
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
         let px = action_rect.x + 1.0;
         let py = action_rect.y + 1.0;
@@ -1235,14 +1190,10 @@ mod tests {
         let mut widget = TreeListWidget::new();
         let mut input_row = row(1, 0, TreeRowExpansion::Leaf);
         input_row.trailing_actions = vec![action(9, true)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
         let action_rect = widget.layout().rows[0].action_rects[0];
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
         let px = action_rect.x + 1.0;
         let py = action_rect.y + 1.0;
@@ -1267,11 +1218,7 @@ mod tests {
         let mut input_row = row(5, 0, TreeRowExpansion::Leaf);
         input_row.tooltip = Some("/workspace/root".to_owned());
         input_row.trailing_actions = vec![action(2, true), action(3, false)];
-        widget.set_input(TreeListInput {
-            rows: vec![input_row],
-            editor: None,
-            scroll_offset_px: 0.0,
-        });
+        widget.set_input(TreeListInputBuilder::new(vec![input_row]).build());
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 80.0), 1.0);
 
         let first_action_rect = widget.layout().rows[0].action_rects[0];
@@ -1309,17 +1256,20 @@ mod tests {
     fn inline_editor_widget(value: &str) -> TreeListWidget {
         let tree_id = WidgetId(90);
         let mut widget = TreeListWidget::new().with_id(tree_id);
-        widget.set_input(TreeListInput {
-            rows: vec![row(1, 0, TreeRowExpansion::Expanded), row(2, 0, TreeRowExpansion::Leaf)],
-            editor: Some(TreeRowEditorInput {
+        widget.set_input(
+            TreeListInputBuilder::new(vec![
+                row(1, 0, TreeRowExpansion::Expanded),
+                row(2, 0, TreeRowExpansion::Leaf),
+            ])
+            .editor(TreeRowEditorInput {
                 key: TreeRowKey(99),
                 parent_key: TreeRowKey(1),
                 depth: 1,
                 value: value.to_owned(),
                 placeholder: "新目录名称".to_owned(),
-            }),
-            scroll_offset_px: 0.0,
-        });
+            })
+            .build(),
+        );
         widget.set_keyboard_focus(Some(tree_id));
         layout(&mut widget, Rect::new(0.0, 0.0, 240.0, 120.0), 1.0);
         widget
@@ -1328,7 +1278,7 @@ mod tests {
     #[test]
     fn inline_editor_forwards_ime_text_and_enter_commit() {
         let mut widget = inline_editor_widget("");
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = event_context(&theme);
 
         assert_eq!(
@@ -1350,7 +1300,7 @@ mod tests {
     #[test]
     fn inline_editor_escape_cancels_without_committing() {
         let mut widget = inline_editor_widget("draft");
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
 
         assert_eq!(
             widget.on_event(
@@ -1363,7 +1313,7 @@ mod tests {
 
     #[test]
     fn clicking_outside_inline_editor_commits_non_empty_and_cancels_empty_values() {
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         for (value, expected) in [
             (
                 "draft",

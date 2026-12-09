@@ -26,6 +26,52 @@ use appkit_shell::editor_runtime::{
 };
 use notora_core::{DocumentIdentity, DocumentKind, NavigationScope, WorkspaceId};
 
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+
+// An absolute deadline lets consecutive phases share their original timeout.
+fn poll_until<T>(deadline: Instant, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut interval = INITIAL_POLL_INTERVAL;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        thread::sleep(interval.min(remaining));
+        interval = (interval * 2).min(MAX_POLL_INTERVAL);
+    }
+}
+
+fn wait_until<T>(
+    app: &mut NotoraRuntime,
+    deadline: Instant,
+    mut probe: impl FnMut(&mut NotoraRuntime) -> Option<T>,
+) -> Option<T> {
+    poll_until(deadline, || {
+        app.drain_product_events();
+        probe(app)
+    })
+}
+
+// Preserve the condition-before-drain order when a phase can already be complete.
+fn wait_while(
+    app: &mut NotoraRuntime,
+    deadline: Instant,
+    mut pending: impl FnMut(&NotoraRuntime) -> bool,
+) -> Option<()> {
+    poll_until(deadline, || {
+        if !pending(app) {
+            return Some(());
+        }
+        app.drain_product_events();
+        None
+    })
+}
+
 #[test]
 fn product_pointer_cursor_takes_priority_over_editor_feedback() {
     use winit::window::CursorIcon;
@@ -89,11 +135,12 @@ fn encryption_runtime_test_guard() -> MutexGuard<'static, ()> {
 
 fn finish_pending_session_restore(app: &mut NotoraRuntime) {
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.session_restore_runtime.is_active() {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "session restore should complete promptly");
-        thread::yield_now();
-    }
+    wait_while(app, deadline, |app| app.session_restore_runtime.is_active())
+        .expect("session restore should complete promptly");
+}
+
+fn selected_document_tab(app: &NotoraRuntime) -> Option<appkit_core::tab_set::types::TabId> {
+    app.state().library.selected_card.and_then(|identity| app.document_tab_for(identity))
 }
 
 pub(super) fn install_registered_note(
@@ -170,16 +217,16 @@ fn encrypted_creation_installs_empty_editor_with_unlocked_session() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let (identity, tab_id) = loop {
-        app.drain_product_events();
+    let (identity, tab_id) = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_runtime.tab_for(identity)
         {
-            break (identity, tab_id);
+            Some((identity, tab_id))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "encrypted creation should finish promptly");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("encrypted creation should finish promptly");
 
     assert!(matches!(identity, DocumentIdentity::Note(_)));
     assert!(app.document_runtime.unlocked_note_session(tab_id).is_some());
@@ -222,16 +269,16 @@ fn encrypted_note_requires_password_after_runtime_restart() {
         creating_app.dispatch_action(action);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let identity = loop {
-        creating_app.drain_product_events();
+    let identity = wait_until(&mut creating_app, deadline, |creating_app| {
         if let Some(identity) = creating_app.action_runtime.state().library.selected_card
             && creating_app.document_runtime.tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "encrypted creation should finish promptly");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("encrypted creation should finish promptly");
     creating_app
         .execute_workspace_command(WorkspaceCommand::Close)
         .expect("first runtime should close its workspace");
@@ -245,17 +292,14 @@ fn encrypted_note_requires_password_after_runtime_restart() {
         .expect("workspace should reopen");
     reopening_app.dispatch_action(NotoraAction::CardSelected(identity));
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        reopening_app.drain_product_events();
-        if matches!(
+    wait_until(&mut reopening_app, deadline, |reopening_app| {
+        matches!(
             reopening_app.action_runtime.state().encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Editing { .. }
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "encrypted note should request an unlock password");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("encrypted note should request an unlock password");
     assert!(reopening_app.document_runtime.tab_for(identity).is_none());
 
     reopening_app.dispatch_action(NotoraAction::EncryptedNotePasswordChanged(SensitiveText::new(
@@ -263,20 +307,17 @@ fn encrypted_note_requires_password_after_runtime_restart() {
     )));
     reopening_app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        reopening_app.drain_product_events();
-        if matches!(
+    wait_until(&mut reopening_app, deadline, |reopening_app| {
+        matches!(
             &reopening_app.action_runtime.state().encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Editing {
                 error_message: Some(message),
                 ..
             } if message == "密码错误"
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "wrong password should return a stable failure");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("wrong password should return a stable failure");
     assert!(reopening_app.document_runtime.tab_for(identity).is_none());
 
     reopening_app.dispatch_action(NotoraAction::EncryptedNotePasswordChanged(SensitiveText::new(
@@ -284,14 +325,10 @@ fn encrypted_note_requires_password_after_runtime_restart() {
     )));
     reopening_app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let tab_id = loop {
-        reopening_app.drain_product_events();
-        if let Some(tab_id) = reopening_app.document_runtime.tab_for(identity) {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "correct password should unlock the note");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut reopening_app, deadline, |reopening_app| {
+        reopening_app.document_runtime.tab_for(identity)
+    })
+    .expect("correct password should unlock the note");
     assert!(reopening_app.document_runtime.unlocked_note_session(tab_id).is_some());
     assert_eq!(
         reopening_app
@@ -318,18 +355,17 @@ fn encrypted_note_reopens_from_the_process_cache_without_another_password() {
 
     app.dispatch_action(NotoraAction::CardSelected(encrypted_identity));
     let deadline = Instant::now() + Duration::from_secs(3);
-    let reopened_tab_id = loop {
-        app.drain_product_events();
+    let reopened_tab_id = wait_until(&mut app, deadline, |app| {
         if let Some(tab_id) = app.document_runtime.tab_for(encrypted_identity) {
-            break tab_id;
+            return Some(tab_id);
         }
-        assert!(Instant::now() < deadline, "cached encrypted note should reopen promptly");
         assert!(matches!(
             app.action_runtime.state().encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Inactive
         ));
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        None
+    })
+    .expect("cached encrypted note should reopen promptly");
 
     assert_ne!(reopened_tab_id, encrypted_tab_id);
     assert!(matches!(
@@ -402,16 +438,16 @@ fn create_encrypted_note_for_test(
         app.dispatch_action(action);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        app.drain_product_events();
+    wait_until(app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_runtime.tab_for(identity)
         {
-            return (identity, tab_id);
+            Some((identity, tab_id))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "encrypted creation should finish promptly");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    })
+    .expect("encrypted creation should finish promptly")
 }
 
 #[test]
@@ -448,18 +484,16 @@ fn newly_created_encrypted_note_persists_immediate_title_and_body_edits() {
         .root
         .join(format!("{TITLE}.md"));
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        app.drain_product_events();
+    wait_until(&mut app, deadline, |app| {
         let path_synchronized = app
             .document_runtime
             .tab_for(identity)
             .and_then(|tab_id| app.document_runtime.editor_runtime.document_summary(tab_id))
             .is_some_and(|summary| summary.path.as_deref() == Some(&expected_path));
-        if path_synchronized && expected_path.is_file() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
+        (path_synchronized && expected_path.is_file()).then_some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
             "title and body should persist promptly; summary={:?}, error={:?}, files={:?}",
             app.document_runtime
                 .tab_for(identity)
@@ -467,8 +501,7 @@ fn newly_created_encrypted_note_persists_immediate_title_and_body_edits() {
             app.action_runtime.state().library.last_command_error,
             regular_files_below(workspace.path()),
         );
-        thread::sleep(Duration::from_millis(10));
-    }
+    });
 
     let prepared = app
         .document_runtime
@@ -605,6 +638,7 @@ fn encrypted_save_transforms_plaintext_and_requires_session() {
 fn encrypted_note_plaintext_and_password_never_reach_workspace_catalog_or_snapshots() {
     const PLAINTEXT_MARKER: &str = "encrypted-leakage-marker-7e654a";
     const PASSWORD_MARKER: &str = "leakage-test-password";
+    const REINDEX_OBSERVATION_STEPS: usize = 50;
 
     let _encryption_test_guard = encryption_runtime_test_guard();
     let workspace = tempfile::tempdir().expect("workspace fixture should exist");
@@ -641,9 +675,10 @@ fn encrypted_note_plaintext_and_password_never_reach_workspace_catalog_or_snapsh
         .and_then(|summary| summary.path)
         .expect("encrypted workspace note should have a saved path");
     app.request_catalog_reindex_after_note_save(tab_id, Some(&saved_path));
-    for _ in 0..50 {
+    // Give the background reindex time to write any artifacts before scanning for secrets.
+    for _ in 0..REINDEX_OBSERVATION_STEPS {
         app.drain_product_events();
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(OBSERVATION_INTERVAL);
     }
 
     for root in [workspace.path(), app.paths.config_directory.as_path()] {
@@ -695,11 +730,8 @@ fn external_conflict_copy_saves_local_edits_without_an_open_workspace() {
     assert_eq!(app.action_runtime.state().library.last_command_error, None);
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.action_runtime.has_save_conflict(identity) {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "external conflict copy should complete promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| app.action_runtime.has_save_conflict(identity))
+        .expect("external conflict copy should complete promptly");
     assert_eq!(std::fs::read_to_string(&target_path).expect("copy should exist"), snapshot.text);
     assert_eq!(
         std::fs::read_to_string(&source_path).expect("source should exist"),
@@ -742,11 +774,8 @@ fn encrypted_conflict_copy_uses_a_new_document_identity_and_never_writes_plainte
     }
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !target_path.is_file() {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "encrypted conflict copy should finish promptly");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |_| !target_path.is_file())
+        .expect("encrypted conflict copy should finish promptly");
     app.drain_product_events();
 
     let copied_envelope =
@@ -807,17 +836,14 @@ fn encrypted_conflict_reload_relocks_when_the_external_document_identity_changes
     ));
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        app.drain_product_events();
-        if matches!(
+    wait_until(&mut app, deadline, |app| {
+        matches!(
             app.action_runtime.state().encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Editing { .. }
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "replacement should require a fresh unlock");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("replacement should require a fresh unlock");
     assert!(app.document_runtime.tab_for(identity).is_none());
     assert!(app.document_runtime.unlocked_note_session(original_tab_id).is_none());
 
@@ -825,14 +851,9 @@ fn encrypted_conflict_reload_relocks_when_the_external_document_identity_changes
         "replacement-password".to_owned(),
     )));
     app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
-    let reopened_tab_id = loop {
-        app.drain_product_events();
-        if let Some(tab_id) = app.document_runtime.tab_for(identity) {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "replacement password should unlock the new file");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let reopened_tab_id =
+        wait_until(&mut app, deadline, |app| app.document_runtime.tab_for(identity))
+            .expect("replacement password should unlock the new file");
     assert_ne!(reopened_tab_id, original_tab_id);
     assert_eq!(
         app.document_runtime
@@ -1163,20 +1184,16 @@ fn drain_until_document_text(
     expected_text: &str,
     deadline: Instant,
 ) {
-    loop {
-        app.drain_product_events();
+    wait_until(app, deadline, |app| {
         let text = app
             .document_runtime
             .editor_runtime
             .document_text_snapshot(tab_id)
             .expect("document text should remain available")
             .text;
-        if text == expected_text {
-            return;
-        }
-        assert!(Instant::now() < deadline, "document text should reach {expected_text:?}");
-        thread::sleep(Duration::from_millis(10));
-    }
+        (text == expected_text).then_some(())
+    })
+    .unwrap_or_else(|| panic!("document text should reach {expected_text:?}"));
 }
 
 #[test]
@@ -1858,11 +1875,10 @@ fn session_restore_registers_all_external_paths_but_activates_only_the_saved_las
     app.restore_pending_session();
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.action_runtime.state.external_files.sessions().len() < 2 {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "external sessions should restore promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| {
+        app.action_runtime.state.external_files.sessions().len() < 2
+    })
+    .expect("external sessions should restore promptly");
     let selected_identity = app
         .action_runtime
         .state
@@ -1929,17 +1945,14 @@ fn settings_persistence_failure_is_visible_and_retry_clears_it() {
 
     assert_eq!(app.action_runtime.state.library.last_command_error, None);
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        app.drain_product_events();
-        if matches!(
+    wait_until(&mut app, deadline, |app| {
+        matches!(
             app.persistence_runtime.settings_state,
             SettingsPersistenceState::SaveFailed { .. }
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "settings persistence failure should arrive");
-        thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("settings persistence failure should arrive");
 
     assert!(matches!(
         app.persistence_runtime.settings_state.to_view(),
@@ -1950,14 +1963,10 @@ fn settings_persistence_failure_is_visible_and_retry_clears_it() {
     app.dispatch_action(NotoraAction::RetryProductSettingsPersistence);
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        app.drain_product_events();
-        if app.persistence_runtime.settings_state == SettingsPersistenceState::Saved {
-            break;
-        }
-        assert!(Instant::now() < deadline, "settings persistence retry should complete");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(&mut app, deadline, |app| {
+        (app.persistence_runtime.settings_state == SettingsPersistenceState::Saved).then_some(())
+    })
+    .expect("settings persistence retry should complete");
     assert!(!crate::settings::load_product_settings(&retry_path).settings.editor.word_wrap);
 }
 
@@ -1997,17 +2006,14 @@ fn active_workspace_note_creation_reaches_the_worker_and_updates_product_state()
 
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        app.drain_product_events();
-        if matches!(
+    wait_until(&mut app, deadline, |app| {
+        matches!(
             app.action_runtime.state().library.selected_card,
             Some(notora_core::DocumentIdentity::Note(_))
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "note completion should update product state");
-        thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("note completion should update product state");
 
     assert!(workspace_directory.path().join("无标题.md").is_file());
     assert_eq!(app.action_runtime.state().library.last_command_error, None);
@@ -2032,17 +2038,11 @@ fn typed_menu_creation_uses_the_selected_directory_and_opens_the_note() {
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Text));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        app.drain_product_events();
-        if matches!(
-            app.action_runtime.state().library.selected_card,
-            Some(DocumentIdentity::Note(_))
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "configured note should be created");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(&mut app, deadline, |app| {
+        matches!(app.action_runtime.state().library.selected_card, Some(DocumentIdentity::Note(_)))
+            .then_some(())
+    })
+    .expect("configured note should be created");
 
     assert!(notes_directory.join("无标题.txt").is_file());
     assert_eq!(app.action_runtime.state().layout.overlay, OverlayState::None);
@@ -2065,11 +2065,10 @@ fn creation_failure_closes_the_menu_and_reports_the_error() {
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.action_runtime.state().library.last_command_error.is_none() {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "creation failure should return to the app");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| {
+        app.action_runtime.state().library.last_command_error.is_none()
+    })
+    .expect("creation failure should return to the app");
 
     assert_eq!(app.action_runtime.state().layout.overlay, OverlayState::None);
     assert!(!workspace_directory.path().join("missing").exists());
@@ -2087,38 +2086,30 @@ fn new_markdown_title_commit_renames_the_note_without_modifying_the_body() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let identity = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card {
-            break identity;
-        }
-        assert!(Instant::now() < deadline, "note completion should select a note");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(tab_id) = app.document_tab_for(identity) {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created note should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let identity =
+        wait_until(&mut app, deadline, |app| app.action_runtime.state().library.selected_card)
+            .expect("note completion should select a note");
+    let tab_id = wait_until(&mut app, deadline, |app| app.document_tab_for(identity))
+        .expect("created note should have an editor tab");
 
     app.dispatch_action(NotoraAction::TitleCommitRequested("项目路线图".to_owned()));
 
-    while !workspace_directory.path().join("项目路线图.md").is_file()
-        || app
-            .state()
-            .library
-            .active_editor_metadata
-            .as_ref()
-            .is_none_or(|metadata| metadata.metadata.title_revision < 1)
-    {
-        app.drain_runtime_save_completions();
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "first title should rename its entity file",);
-        thread::sleep(Duration::from_millis(10));
-    }
+    poll_until(deadline, || {
+        if !workspace_directory.path().join("项目路线图.md").is_file()
+            || app
+                .state()
+                .library
+                .active_editor_metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.metadata.title_revision < 1)
+        {
+            app.drain_runtime_save_completions();
+            app.drain_product_events();
+            return None;
+        }
+        Some(())
+    })
+    .expect("first title should rename its entity file");
 
     let snapshot = app
         .document_runtime
@@ -2130,11 +2121,16 @@ fn new_markdown_title_commit_renames_the_note_without_modifying_the_body() {
 
     app.dispatch_action(NotoraAction::TitleCommitRequested("独立的 Notora 标题".to_owned()));
     let second_deadline = Instant::now() + Duration::from_secs(2);
-    while !workspace_directory.path().join("独立的 Notora 标题.md").is_file() {
-        app.drain_runtime_save_completions();
-        app.drain_product_events();
-        assert!(
-            Instant::now() < second_deadline,
+    poll_until(second_deadline, || {
+        if !workspace_directory.path().join("独立的 Notora 标题.md").is_file() {
+            app.drain_runtime_save_completions();
+            app.drain_product_events();
+            return None;
+        }
+        Some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
             "independent title should persist; dirty={:?}, error={:?}, revision={:?}",
             app.document_runtime
                 .editor_runtime
@@ -2148,8 +2144,7 @@ fn new_markdown_title_commit_renames_the_note_without_modifying_the_body() {
                 .as_ref()
                 .map(|metadata| metadata.metadata.title_revision),
         );
-        thread::sleep(Duration::from_millis(10));
-    }
+    });
     assert!(!workspace_directory.path().join("项目路线图.md").exists());
     assert_eq!(
         app.document_runtime
@@ -2173,16 +2168,8 @@ fn leaving_title_focus_commits_the_current_draft() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created note should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created note should have an editor tab");
     app.render().expect("created note should render its title editor");
 
     assert!(app.route_product_event(&ui::Event::ImeCommit("项目路线图".to_owned())));
@@ -2190,11 +2177,8 @@ fn leaving_title_focus_commits_the_current_draft() {
 
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
 
-    while !workspace_directory.path().join("项目路线图.md").is_file() {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "title commit should rename the markdown file");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |_| !workspace_directory.path().join("项目路线图.md").is_file())
+        .expect("title commit should rename the markdown file");
     app.render().expect("committed title should render");
     assert_eq!(app.frame_runtime.shell.editor_title_text(), "项目路线图");
     assert_eq!(
@@ -2218,18 +2202,18 @@ fn first_saved_markdown_h1_initializes_the_title_and_then_becomes_independent() 
     .expect("workspace should open");
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let (note_id, tab_id) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id) = wait_until(&mut app, deadline, |app| {
         if let Some(DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(DocumentIdentity::Note(note_id))
             && app.action_runtime.state().library.active_editor_metadata.is_some()
         {
-            break (note_id, tab_id);
+            Some((note_id, tab_id))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should finish loading");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should finish loading");
     let snapshot = app
         .document_runtime
         .editor_runtime
@@ -2254,13 +2238,12 @@ fn first_saved_markdown_h1_initializes_the_title_and_then_becomes_independent() 
         .content_revision;
     app.handle_editor_notification(&EditorNotification::SaveCompleted { tab_id, content_revision });
 
-    while app.document_runtime.pending_metadata_mutations.iter().any(|mutation| {
-        matches!(mutation, MetadataMutation::CompleteTitleInitializationFromDocument { .. })
-    }) {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "document initialization should persist");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| {
+        app.document_runtime.pending_metadata_mutations.iter().any(|mutation| {
+            matches!(mutation, MetadataMutation::CompleteTitleInitializationFromDocument { .. })
+        })
+    })
+    .expect("document initialization should persist");
     let catalog =
         notora_core::Catalog::open(&workspace_directory.path().join(".notora/catalog.sqlite3"))
             .expect("catalog should reopen for verification");
@@ -2275,16 +2258,13 @@ fn first_saved_markdown_h1_initializes_the_title_and_then_becomes_independent() 
 
     app.dispatch_action(NotoraAction::TitleCommitRequested("后改的 Notora 标题".to_owned()));
     let second_deadline = Instant::now() + Duration::from_secs(2);
-    while app
-        .document_runtime
-        .pending_metadata_mutations
-        .iter()
-        .any(|mutation| matches!(mutation, MetadataMutation::SetTitle { .. }))
-    {
-        app.drain_product_events();
-        assert!(Instant::now() < second_deadline, "independent title should persist");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, second_deadline, |app| {
+        app.document_runtime
+            .pending_metadata_mutations
+            .iter()
+            .any(|mutation| matches!(mutation, MetadataMutation::SetTitle { .. }))
+    })
+    .expect("independent title should persist");
     assert_eq!(
         app.document_runtime
             .editor_runtime
@@ -2307,16 +2287,8 @@ fn mindmap_title_commit_renames_the_existing_empty_root() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
     assert_eq!(
         app.document_runtime
             .editor_runtime
@@ -2328,18 +2300,15 @@ fn mindmap_title_commit_renames_the_existing_empty_root() {
 
     app.dispatch_action(NotoraAction::TitleCommitRequested("项目路线图".to_owned()));
 
-    while app
-        .document_runtime
-        .editor_runtime
-        .document_text_snapshot(tab_id)
-        .expect("created mmap source should remain available")
-        .text
-        == "#"
-    {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "mmap title initialization should complete");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| {
+        app.document_runtime
+            .editor_runtime
+            .document_text_snapshot(tab_id)
+            .expect("created mmap source should remain available")
+            .text
+            == "#"
+    })
+    .expect("mmap title initialization should complete");
 
     let snapshot = app
         .document_runtime
@@ -2410,16 +2379,8 @@ fn tab_after_typing_into_an_empty_mindmap_root_creates_a_child() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
     app.render().expect("created mmap should render its empty root");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     let Some(mut tab) = app.document_runtime.editor_runtime.tab_session_mut(tab_id) else {
@@ -2470,16 +2431,8 @@ fn tab_from_an_untitled_new_mindmap_root_creates_a_child_without_spaces() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
     app.render().expect("created mmap should render its empty root editor");
     assert_eq!(
         app.document_runtime
@@ -2527,16 +2480,8 @@ fn tab_from_a_new_mindmap_title_hands_input_to_the_canvas_and_creates_a_child() 
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
     app.render().expect("created mmap should render its title editor");
     assert!(app.route_product_event(&ui::Event::ImeCommit("项目路线图".to_owned())));
     assert_eq!(app.action_runtime.state().layout.focus_target, FocusTarget::EditorTitle);
@@ -2587,26 +2532,15 @@ fn tab_from_a_new_markdown_title_focuses_the_empty_body_without_seeding_a_headin
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created markdown should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created markdown should have an editor tab");
     app.render().expect("created markdown should render its title editor");
     assert!(app.route_product_event(&ui::Event::ImeCommit("项目记录".to_owned())));
 
     let tab_event = ui::Event::KeyDown(ui::KeyCode::Tab, ui::core::Modifiers::NONE);
     assert!(app.route_product_event(&tab_event));
-    while !workspace_directory.path().join("项目记录.md").is_file() {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "title commit should rename the markdown file");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |_| !workspace_directory.path().join("项目记录.md").is_file())
+        .expect("title commit should rename the markdown file");
 
     let snapshot = app
         .document_runtime
@@ -2629,16 +2563,8 @@ fn source_view_backspace_and_delete_edit_graphemes_through_product_routing() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
     app.dispatch_action(NotoraAction::TitleCommitRequested("项目路线图".to_owned()));
     drain_until_document_text(&mut app, tab_id, "# 项目路线图", deadline);
     app.dispatch_action(NotoraAction::ToggleSourceViewRequested);
@@ -2692,17 +2618,17 @@ fn markdown_and_mindmap_toolbar_actions_toggle_real_source_views() {
     ] {
         app.dispatch_action(NotoraAction::CreateRequested(kind));
         let deadline = Instant::now() + Duration::from_secs(2);
-        let (identity, tab_id) = loop {
-            app.drain_product_events();
+        let (identity, tab_id) = wait_until(&mut app, deadline, |app| {
             if let Some(identity) = app.action_runtime.state().library.selected_card
                 && Some(identity) != previous_identity
                 && let Some(tab_id) = app.document_tab_for(identity)
             {
-                break (identity, tab_id);
+                Some((identity, tab_id))
+            } else {
+                None
             }
-            assert!(Instant::now() < deadline, "created note should install its visual view");
-            thread::sleep(Duration::from_millis(10));
-        };
+        })
+        .expect("created note should install its visual view");
         previous_identity = Some(identity);
         assert_eq!(
             app.document_runtime
@@ -2749,16 +2675,8 @@ fn inspector_selection_writes_one_revision_and_schedules_autosave() {
     .expect("workspace should open");
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Mindmap));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created mmap should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("created mmap should have an editor tab");
 
     app.document_runtime.set_autosave_idle_delay(Duration::ZERO);
     app.dispatch_action(NotoraAction::ToggleInspectorPanelRequested);
@@ -3087,22 +3005,11 @@ fn title_text_change_does_not_update_the_active_note_before_explicit_commit() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let identity = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.action_runtime.state().library.selected_card {
-            break identity;
-        }
-        assert!(Instant::now() < deadline, "note completion should select a note");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(tab_id) = app.document_tab_for(identity) {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "created note should have an editor tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let identity =
+        wait_until(&mut app, deadline, |app| app.action_runtime.state().library.selected_card)
+            .expect("note completion should select a note");
+    let tab_id = wait_until(&mut app, deadline, |app| app.document_tab_for(identity))
+        .expect("created note should have an editor tab");
 
     app.dispatch_action(NotoraAction::TitleTextChanged("项目路线图".to_owned()));
 
@@ -3127,24 +3034,23 @@ fn completed_tag_mutation_refreshes_active_editor_chips() {
 
     app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(2);
-    let note_id = loop {
-        app.drain_product_events();
+    let note_id = wait_until(&mut app, deadline, |app| {
         if let Some(DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && app.action_runtime.state().library.active_editor_metadata.is_some()
         {
-            break note_id;
+            Some(note_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note metadata should load");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note metadata should load");
 
     app.dispatch_action(NotoraAction::MetadataMutationRequested(
         MetadataMutation::AttachTagByName { note_id, display_name: "产品/Notora".to_owned() },
     ));
 
-    loop {
-        app.drain_product_events();
+    wait_until(&mut app, deadline, |app| {
         let labels = app
             .state()
             .library
@@ -3154,12 +3060,9 @@ fn completed_tag_mutation_refreshes_active_editor_chips() {
                 snapshot.tags.iter().map(|tag| tag.display_name.as_str()).collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if labels == ["产品/Notora"] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "completed tag mutation should refresh chips");
-        thread::sleep(Duration::from_millis(10));
-    }
+        (labels == ["产品/Notora"]).then_some(())
+    })
+    .expect("completed tag mutation should refresh chips");
 }
 
 #[test]
@@ -3219,28 +3122,24 @@ fn completed_note_creation_is_persisted_and_restored_after_restart() {
     first_app.process_due_session_persistence();
 
     let workspace_session_deadline = Instant::now() + Duration::from_secs(2);
-    while crate::session::load_product_session(&paths.session_file).session.workspace_root.is_none()
-    {
-        assert!(
-            Instant::now() < workspace_session_deadline,
-            "selected workspace should be persisted before note completion"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    poll_until(workspace_session_deadline, || {
+        crate::session::load_product_session(&paths.session_file).session.workspace_root.map(|_| ())
+    })
+    .expect("selected workspace should be persisted before note completion");
 
     first_app.dispatch_action(NotoraAction::CreateRequested(DocumentKind::Markdown));
     let creation_deadline = Instant::now() + Duration::from_secs(2);
-    let note_id = loop {
-        first_app.drain_product_events();
+    let note_id = wait_until(&mut first_app, creation_deadline, |first_app| {
         if let Some(DocumentIdentity::Note(note_id)) =
             first_app.action_runtime.state().library.selected_card
             && first_app.document_tab_for(DocumentIdentity::Note(note_id)).is_some()
         {
-            break note_id;
+            Some(note_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < creation_deadline, "created note should load promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should load promptly");
 
     assert!(
         first_app.persistence_runtime.session_persist_at.is_some(),
@@ -3257,38 +3156,28 @@ fn completed_note_creation_is_persisted_and_restored_after_restart() {
     assert_eq!(first_app.action_runtime.state().library.last_command_error, None);
     drop(first_app);
     let note_session_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    poll_until(note_session_deadline, || {
         let loaded_session = crate::session::load_product_session(&paths.session_file);
-        if loaded_session.session.last_document
-            == Some(crate::session::SavedDocument::Note { note_id })
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < note_session_deadline,
-            "created note should become the persisted last document: {loaded_session:?}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+        (loaded_session.session.last_document
+            == Some(crate::session::SavedDocument::Note { note_id }))
+        .then_some(())
+    })
+    .unwrap_or_else(|| {
+        let loaded_session = crate::session::load_product_session(&paths.session_file);
+        panic!("created note should become the persisted last document: {loaded_session:?}");
+    });
 
     let mut restarted_app =
         NotoraRuntime::with_paths(paths).expect("restarted app should construct");
     restarted_app.restore_pending_session();
     let restore_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        restarted_app.drain_product_events();
+    wait_until(&mut restarted_app, restore_deadline, |restarted_app| {
         let identity = DocumentIdentity::Note(note_id);
-        if card_page_contains_note(&restarted_app.action_runtime.state().library.card_page, note_id)
-            && restarted_app.document_tab_for(identity).is_some()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < restore_deadline,
-            "restarted app should restore the new note in the workspace"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+        (card_page_contains_note(&restarted_app.action_runtime.state().library.card_page, note_id)
+            && restarted_app.document_tab_for(identity).is_some())
+        .then_some(())
+    })
+    .expect("restarted app should restore the new note in the workspace");
     assert_eq!(restarted_app.action_runtime.state().layout.focus_target, FocusTarget::Editor);
     assert_eq!(restarted_app.action_runtime.state().layout.compact_content, CompactContent::Editor);
     assert!(matches!(
@@ -3308,17 +3197,17 @@ fn dirty_note_is_not_moved_to_trash_when_its_required_save_fails() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let note_id = loop {
-        app.drain_product_events();
+    let note_id = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && app.document_tab_for(notora_core::DocumentIdentity::Note(note_id)).is_some()
         {
-            break note_id;
+            Some(note_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let identity = notora_core::DocumentIdentity::Note(note_id);
     let tab_id = app.document_tab_for(identity).expect("note should have an open tab");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
@@ -3351,6 +3240,8 @@ fn dirty_note_is_not_moved_to_trash_when_its_required_save_fails() {
 
 #[test]
 fn dirty_note_move_waits_for_save_before_worker_command() {
+    const MOVE_OBSERVATION_WINDOW: Duration = Duration::from_secs(1);
+
     let workspace_directory = tempfile::tempdir().expect("workspace fixture should be created");
     let archive_directory = workspace_directory.path().join("archive");
     std::fs::create_dir(&archive_directory).expect("move target directory should be created");
@@ -3362,8 +3253,7 @@ fn dirty_note_move_waits_for_save_before_worker_command() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let (note_id, tab_id, original_path) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id, original_path) = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(notora_core::DocumentIdentity::Note(note_id))
@@ -3373,11 +3263,12 @@ fn dirty_note_move_waits_for_save_before_worker_command() {
                 .document_summary(tab_id)
                 .and_then(|summary| summary.path)
         {
-            break (note_id, tab_id, path);
+            Some((note_id, tab_id, path))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("unsaved edit".to_owned());
     assert!(
@@ -3395,10 +3286,11 @@ fn dirty_note_move_waits_for_save_before_worker_command() {
 
     let moved_path = archive_directory
         .join(original_path.file_name().expect("created note should have a file name"));
-    let move_check_deadline = Instant::now() + Duration::from_secs(1);
+    // Watch for an unexpected asynchronous move throughout the observation window.
+    let move_check_deadline = Instant::now() + MOVE_OBSERVATION_WINDOW;
     while Instant::now() < move_check_deadline && original_path.is_file() && !moved_path.is_file() {
         app.drain_product_events();
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(OBSERVATION_INTERVAL);
     }
     assert!(original_path.is_file());
     assert!(!moved_path.is_file());
@@ -3503,18 +3395,18 @@ fn pending_trash_move_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let (note_id, tab_id, saved_revision) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id, saved_revision) = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(notora_core::DocumentIdentity::Note(note_id))
             && let Some(summary) = app.document_runtime.editor_runtime.document_summary(tab_id)
         {
-            break (note_id, tab_id, summary.content_revision);
+            Some((note_id, tab_id, summary.content_revision))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let pending_move = PendingTrashMove { note_id, content_revision: saved_revision };
     assert!(app.pending_trash_move_has_current_saved_document(tab_id, pending_move));
 
@@ -3535,18 +3427,18 @@ fn pending_note_move_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let (note_id, tab_id, saved_revision) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id, saved_revision) = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(notora_core::DocumentIdentity::Note(note_id))
             && let Some(summary) = app.document_runtime.editor_runtime.document_summary(tab_id)
         {
-            break (note_id, tab_id, summary.content_revision);
+            Some((note_id, tab_id, summary.content_revision))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let pending_move = PendingNoteMove {
         request: notora_core::note_command::MoveNoteRequest {
             note_id,
@@ -3573,18 +3465,18 @@ fn pending_title_update_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let (note_id, tab_id, saved_revision) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id, saved_revision) = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(notora_core::DocumentIdentity::Note(note_id))
             && let Some(summary) = app.document_runtime.editor_runtime.document_summary(tab_id)
         {
-            break (note_id, tab_id, summary.content_revision);
+            Some((note_id, tab_id, summary.content_revision))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let pending_update = PendingTitleUpdate {
         request: notora_core::UpdateNoteTitleRequest {
             note_id,
@@ -3652,30 +3544,24 @@ fn clean_note_moves_to_trash_and_closes_its_runtime_after_the_worker_confirms() 
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let note_id = loop {
-        app.drain_product_events();
+    let note_id = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && app.document_tab_for(notora_core::DocumentIdentity::Note(note_id)).is_some()
         {
-            break note_id;
+            Some(note_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let identity = notora_core::DocumentIdentity::Note(note_id);
     app.dispatch_action(NotoraAction::TrashOperationRequested(
         crate::action::TrashOperation::MoveToTrash { note_id },
     ));
 
-    loop {
-        app.drain_product_events();
-        if app.document_tab_for(identity).is_none() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "trash completion should close the matching tab");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(&mut app, deadline, |app| app.document_tab_for(identity).is_none().then_some(()))
+        .expect("trash completion should close the matching tab");
 
     assert!(!workspace_directory.path().join("无标题.md").exists());
     assert_eq!(app.action_runtime.state().library.selected_card, None);
@@ -3694,52 +3580,37 @@ fn selecting_a_trashed_note_loads_a_read_only_runtime_document() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let note_id = loop {
-        app.drain_product_events();
+    let note_id = wait_until(&mut app, deadline, |app| {
         if let Some(DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && app.document_tab_for(DocumentIdentity::Note(note_id)).is_some()
         {
-            break note_id;
+            Some(note_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview tab");
     let identity = DocumentIdentity::Note(note_id);
     app.dispatch_action(NotoraAction::TrashOperationRequested(
         crate::action::TrashOperation::MoveToTrash { note_id },
     ));
-    loop {
-        app.drain_product_events();
-        if app.document_tab_for(identity).is_none() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "trash move should close the editable tab");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(&mut app, deadline, |app| app.document_tab_for(identity).is_none().then_some(()))
+        .expect("trash move should close the editable tab");
 
     app.dispatch_action(NotoraAction::NavigationSelected(NavigationScope::Trash));
-    loop {
-        app.drain_product_events();
-        if matches!(
+    wait_until(&mut app, deadline, |app| {
+        matches!(
             &app.action_runtime.state().library.card_page,
             CardPageState::Ready { cards, .. }
                 if cards.iter().any(|card| card.note_id == note_id)
-        ) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "trash card should load promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+        )
+        .then_some(())
+    })
+    .expect("trash card should load promptly");
     app.dispatch_action(NotoraAction::CardSelected(identity));
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(tab_id) = app.document_tab_for(identity) {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "trash document should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| app.document_tab_for(identity))
+        .expect("trash document should install promptly");
     let before = app
         .document_runtime
         .editor_runtime
@@ -3770,20 +3641,13 @@ fn selecting_a_trashed_note_loads_a_read_only_runtime_document() {
     app.dispatch_action(NotoraAction::TrashOperationRequested(
         crate::action::TrashOperation::Restore { note_id },
     ));
-    loop {
-        app.drain_product_events();
-        if app.document_tab_for(identity).is_none()
+    wait_until(&mut app, deadline, |app| {
+        (app.document_tab_for(identity).is_none()
             && app.action_runtime.state().library.selected_card.is_none()
-            && workspace_directory.path().join("无标题.md").is_file()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "restore should close the read-only tab and clear its selection"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+            && workspace_directory.path().join("无标题.md").is_file())
+        .then_some(())
+    })
+    .expect("restore should close the read-only tab and clear its selection");
 }
 
 #[test]
@@ -3798,16 +3662,16 @@ fn selected_note_is_loaded_by_the_worker_and_installed_as_a_preview_tab() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let selected_identity = loop {
-        app.drain_product_events();
+    let selected_identity = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && app.document_tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "selected note should install a preview tab");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("selected note should install a preview tab");
 
     assert_eq!(app.editor_runtime_tab_count(), 1);
     assert!(app.document_tab_for(selected_identity).is_some());
@@ -3825,18 +3689,18 @@ fn external_note_relocation_rebinds_the_open_runtime_and_refreshes_title_revisio
     .expect("workspace should open");
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
     let deadline = Instant::now() + Duration::from_secs(3);
-    let (note_id, tab_id) = loop {
-        app.drain_product_events();
+    let (note_id, tab_id) = wait_until(&mut app, deadline, |app| {
         if let Some(notora_core::DocumentIdentity::Note(note_id)) =
             app.action_runtime.state().library.selected_card
             && let Some(tab_id) = app.document_tab_for(notora_core::DocumentIdentity::Note(note_id))
             && app.action_runtime.state().library.active_editor_metadata.is_some()
         {
-            break (note_id, tab_id);
+            Some((note_id, tab_id))
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "created note should install a preview");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("created note should install a preview");
     let original_path = workspace_directory.path().join("无标题.md");
     let finder_path = workspace_directory.path().join("Finder 改名.md");
     std::fs::rename(&original_path, &finder_path).expect("Finder rename should succeed");
@@ -3882,30 +3746,30 @@ fn promoting_a_preview_preserves_its_tab_when_the_next_preview_opens() {
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let first_identity = loop {
-        app.drain_product_events();
+    let first_identity = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && app.document_tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "first preview should install");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("first preview should install");
     app.request_preview_promotion();
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Text));
 
-    loop {
-        app.drain_product_events();
+    wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && identity != first_identity
             && app.document_tab_for(identity).is_some()
         {
-            break;
+            Some(())
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "second preview should install");
-        thread::sleep(Duration::from_millis(10));
-    }
+    })
+    .expect("second preview should install");
 
     assert_eq!(app.editor_runtime_tab_count(), 2);
     assert!(app.document_tab_for(first_identity).is_some());
@@ -3923,16 +3787,16 @@ fn first_content_change_promotes_the_active_preview_before_the_next_preview_open
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Markdown));
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let first_identity = loop {
-        app.drain_product_events();
+    let first_identity = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && app.document_tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "first preview should install");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("first preview should install");
     let first_tab_id =
         app.document_tab_for(first_identity).expect("first preview should have a registered tab");
     app.handle_editor_notification(
@@ -3947,17 +3811,17 @@ fn first_content_change_promotes_the_active_preview_before_the_next_preview_open
     ));
     app.dispatch_action(NotoraAction::CreateRequested(notora_core::DocumentKind::Text));
 
-    loop {
-        app.drain_product_events();
+    wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && identity != first_identity
             && app.document_tab_for(identity).is_some()
         {
-            break;
+            Some(())
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "second preview should install");
-        thread::sleep(Duration::from_millis(10));
-    }
+    })
+    .expect("second preview should install");
 
     assert_eq!(app.editor_runtime_tab_count(), 2);
     assert!(app.document_tab_for(first_identity).is_some());
@@ -3979,16 +3843,16 @@ fn open_external_path_switches_to_files_and_reuses_the_existing_tab() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    let identity = loop {
-        app.drain_product_events();
+    let identity = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && app.document_tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "external preview should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("external preview should install promptly");
     assert_eq!(
         app.action_runtime.state().library.navigation_scope,
         notora_core::NavigationScope::ExternalFiles
@@ -4011,16 +3875,8 @@ fn open_plain_text_fixture(
     let mut app = NotoraRuntime::with_paths(paths).expect("test runtime should initialize");
     app.receive_system_open_paths(vec![path.clone()]);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "external text fixture should open promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("external text fixture should open promptly");
     (app, tab_id, path)
 }
 
@@ -4146,17 +4002,17 @@ fn closing_a_clean_external_file_removes_its_card_record_and_runtime_tab() {
     let mut app = app();
     app.receive_system_open_paths(vec![path]);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let external_file_id = loop {
-        app.drain_product_events();
+    let external_file_id = wait_until(&mut app, deadline, |app| {
         if let Some(DocumentIdentity::ExternalFile(external_file_id)) =
             app.action_runtime.state().library.selected_card
             && app.document_tab_for(DocumentIdentity::ExternalFile(external_file_id)).is_some()
         {
-            break external_file_id;
+            Some(external_file_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "external preview should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("external preview should install promptly");
 
     app.dispatch_action(NotoraAction::ExternalFileCloseRequested(external_file_id));
 
@@ -4221,13 +4077,16 @@ fn successful_untitled_save_requested_by_close_closes_after_path_promotion() {
         .expect("the test polls the save worker without a window event loop");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.action_runtime.state().external_files.session(external_file_id).is_some() {
-        app.drain_runtime_save_completions();
-        assert_eq!(app.document_tab_for(identity), Some(tab_id));
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "save-before-close should complete promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+    poll_until(deadline, || {
+        if app.action_runtime.state().external_files.session(external_file_id).is_some() {
+            app.drain_runtime_save_completions();
+            assert_eq!(app.document_tab_for(identity), Some(tab_id));
+            app.drain_product_events();
+            return None;
+        }
+        Some(())
+    })
+    .expect("save-before-close should complete promptly");
     assert_eq!(app.document_tab_for(identity), None);
     assert_eq!(
         std::fs::read_to_string(saved_path).expect("saved file should remain on disk"),
@@ -4244,17 +4103,17 @@ fn clearing_external_files_closes_clean_records_and_keeps_dirty_records() {
     let mut app = app();
     app.receive_system_open_paths(vec![path]);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let clean_external_file_id = loop {
-        app.drain_product_events();
+    let clean_external_file_id = wait_until(&mut app, deadline, |app| {
         if let Some(DocumentIdentity::ExternalFile(external_file_id)) =
             app.action_runtime.state().library.selected_card
             && app.document_tab_for(DocumentIdentity::ExternalFile(external_file_id)).is_some()
         {
-            break external_file_id;
+            Some(external_file_id)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "external preview should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("external preview should install promptly");
     let (dirty_identity, dirty_tab_id) = install_registered_untitled_external(&mut app);
     let DocumentIdentity::ExternalFile(dirty_external_file_id) = dirty_identity else {
         panic!("untitled external fixture must have an external identity");
@@ -4322,16 +4181,16 @@ fn conflict_retry_captures_the_replacement_revision_off_the_caller_thread() {
     let mut app = app();
     app.receive_system_open_paths(vec![path]);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let identity = loop {
-        app.drain_product_events();
+    let identity = wait_until(&mut app, deadline, |app| {
         if let Some(identity) = app.action_runtime.state().library.selected_card
             && app.document_tab_for(identity).is_some()
         {
-            break identity;
+            Some(identity)
+        } else {
+            None
         }
-        assert!(Instant::now() < deadline, "external preview should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    })
+    .expect("external preview should install promptly");
     let tab_id = app.document_tab_for(identity).expect("external file should have a tab");
     let initial_summary = app
         .document_runtime
@@ -4358,19 +4217,14 @@ fn conflict_retry_captures_the_replacement_revision_off_the_caller_thread() {
         initial_disk_revision,
         "revision capture must not run on the conflict action caller"
     );
-    loop {
-        app.drain_product_events();
-        if app
-            .document_runtime
+    wait_until(&mut app, deadline, |app| {
+        (app.document_runtime
             .editor_runtime
             .document_summary(tab_id)
-            .is_some_and(|summary| summary.disk_revision != initial_disk_revision)
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "replacement revision should arrive promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+            .is_some_and(|summary| summary.disk_revision != initial_disk_revision))
+        .then_some(())
+    })
+    .expect("replacement revision should arrive promptly");
 }
 
 #[test]
@@ -4619,11 +4473,8 @@ fn open_document_sender_routes_system_paths_through_product_inbox() {
         .expect("product inbox should accept system open paths");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while app.editor_runtime_tab_count() == 0 {
-        app.drain_product_events();
-        assert!(Instant::now() < deadline, "external preview should install promptly");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_while(&mut app, deadline, |app| app.editor_runtime_tab_count() == 0)
+        .expect("external preview should install promptly");
 
     let canonical_path =
         std::fs::canonicalize(&path).expect("external fixture path should canonicalize");
@@ -4663,26 +4514,20 @@ fn system_open_before_session_restore_completion_keeps_the_external_document_foc
     app.receive_system_open_paths(vec![external_path.clone()]);
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        app.drain_product_events();
+    wait_until(&mut app, deadline, |app| {
         let restored = !app.session_restore_runtime.is_active();
         let focused_external = matches!(
             app.action_runtime.state().library.selected_card,
             Some(DocumentIdentity::ExternalFile(_))
         );
-        if restored
+        (restored
             && app.editor_runtime_tab_count() == 1
             && focused_external
-            && app.action_runtime.state().library.navigation_scope == NavigationScope::ExternalFiles
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "system open target should remain focused after session restore completes"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+            && app.action_runtime.state().library.navigation_scope
+                == NavigationScope::ExternalFiles)
+            .then_some(())
+    })
+    .expect("system open target should remain focused after session restore completes");
 
     let canonical_path =
         std::fs::canonicalize(&external_path).expect("external fixture path should canonicalize");
@@ -4699,6 +4544,7 @@ fn system_open_before_session_restore_completion_keeps_the_external_document_foc
 
 #[test]
 fn sync_followup_redraw_to_pacer_requeues_pending_redraw_without_dropping_tick() {
+    use appkit_shell::DesktopFrames;
     let mut app = app();
     let _ = app.take_redraw_request();
     let start = Instant::now();
@@ -4735,16 +4581,8 @@ fn markdown_tab_applies_vertical_scrollbar_drag_action() {
     let mut app = NotoraRuntime::with_paths(paths).expect("test runtime should initialize");
     app.receive_system_open_paths(vec![path]);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let tab_id = loop {
-        app.drain_product_events();
-        if let Some(identity) = app.state().library.selected_card
-            && let Some(tab_id) = app.document_tab_for(identity)
-        {
-            break tab_id;
-        }
-        assert!(Instant::now() < deadline, "external markdown fixture should open promptly");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let tab_id = wait_until(&mut app, deadline, |app| selected_document_tab(app))
+        .expect("external markdown fixture should open promptly");
 
     app.set_window_size(1200, 800);
     app.render().expect("headless markdown frame should record painted bounds");

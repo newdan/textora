@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_harness::source_at_caret;
 use textora_core::unicode::grapheme_start_indices;
 use ui::plugin::EditPolicy;
 
@@ -2172,102 +2173,43 @@ fn quote_enter_at_inline_breaks_and_paragraph_ends_preserves_quote_semantics() {
     );
 }
 
-#[test]
-fn paragraph_enter_before_a_single_space_preserves_a_reversible_separator() {
-    let source = "left right";
-    let current_byte = "left".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("paragraph Enter should split at the word boundary");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "left \n\nright");
-    assert_eq!(augmentation.cursor_byte_after, "left \n\n".len());
+fn assert_enter_result(before: &str, expected: &str) -> EditAugmentation {
+    let (source, cursor) = source_at_caret(before);
+    let augmentation = augment_edit(&source, cursor, AugmentKind::Enter)
+        .unwrap_or_else(|| panic!("Enter should augment {before:?}"));
+    assert_eq!(apply_augmentation_at(&source, cursor, &augmentation), expected);
+    augmentation
 }
 
-#[test]
-fn paragraph_enter_after_a_single_space_preserves_a_reversible_separator() {
-    let source = "left right";
-    let current_byte = "left ".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("paragraph Enter should split at the word boundary");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "left \n\nright");
+macro_rules! enter_cases {
+    ($($name:ident: $before:literal => $after:literal $(, $cursor:expr)?;)+) => {
+        $(
+            #[test]
+            fn $name() {
+                let _augmentation = assert_enter_result($before, $after);
+                $(assert_eq!(_augmentation.cursor_byte_after, $cursor);)?
+            }
+        )+
+    };
 }
 
-#[test]
-fn heading_enter_before_a_single_space_preserves_a_reversible_separator() {
-    let source = "# left right";
-    let current_byte = "# left".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("heading interior Enter should split at the word boundary");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "# left \nright");
-}
-
-#[test]
-fn paragraph_enter_inside_bold_closes_and_reopens_the_inline_element() {
-    let source = "**left right**";
-    let current_byte = "**left".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("Enter inside bold text should preserve both styled fragments");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "**left** \n\n**right**");
-    assert_eq!(augmentation.cursor_byte_after, "**left** \n\n**".len());
-}
-
-#[test]
-fn paragraph_enter_inside_nested_inline_elements_preserves_marker_order() {
-    let source = "**left *nested text* right**";
-    let current_byte = "**left *nested".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("Enter inside nested inline styles should close and reopen every frame");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "**left *nested*** \n\n***text* right**");
-}
-
-#[test]
-fn paragraph_enter_inside_link_duplicates_the_link_wrapper() {
-    let source = "[left right](https://example.com)";
-    let current_byte = "[left".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("Enter inside link text should preserve a valid link on both sides");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "[left](https://example.com) \n\n[right](https://example.com)");
-}
-
-#[test]
-fn paragraph_enter_inside_inline_code_duplicates_the_code_delimiters() {
-    let source = "before `code text` after";
-    let current_byte = "before `code".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("Enter inside inline code should keep two valid code spans");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "before `code` \n\n`text` after");
-}
-
-#[test]
-fn paragraph_enter_in_the_middle_of_a_word_keeps_letters_together() {
-    let source = "left right";
-    let current_byte = "le".len();
-
-    let augmentation = augment_edit(source, current_byte, AugmentKind::Enter)
-        .expect("mid-word Enter should keep the split letters");
-    let edited_source = apply_augmentation_at(source, current_byte, &augmentation);
-
-    assert_eq!(edited_source, "le\n\nft right");
+enter_cases! {
+    paragraph_enter_before_a_single_space_preserves_a_reversible_separator:
+        "left| right" => "left \n\nright", "left \n\n".len();
+    paragraph_enter_after_a_single_space_preserves_a_reversible_separator:
+        "left |right" => "left \n\nright";
+    heading_enter_before_a_single_space_preserves_a_reversible_separator:
+        "# left| right" => "# left \nright";
+    paragraph_enter_inside_bold_closes_and_reopens_the_inline_element:
+        "**left| right**" => "**left** \n\n**right**", "**left** \n\n**".len();
+    paragraph_enter_inside_nested_inline_elements_preserves_marker_order:
+        "**left *nested| text* right**" => "**left *nested*** \n\n***text* right**";
+    paragraph_enter_inside_link_duplicates_the_link_wrapper:
+        r"\[left| right\](https://example.com)" => "[left](https://example.com) \n\n[right](https://example.com)";
+    paragraph_enter_inside_inline_code_duplicates_the_code_delimiters:
+        "before `code| text` after" => "before `code` \n\n`text` after";
+    paragraph_enter_in_the_middle_of_a_word_keeps_letters_together:
+        "le|ft right" => "le\n\nft right";
 }
 
 #[test]

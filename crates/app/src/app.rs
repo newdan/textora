@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use appkit_shell::editor_runtime::{EditorFocus, EditorInputContext, EditorRuntime};
 use appkit_shell::{EventPump, ProductHost, ProductWakeHandle};
@@ -19,21 +19,9 @@ pub(crate) use platform_state::{PlatformState, PreparedFontSystem};
 
 /// 计算光标当前是否可见，以及下一次切换的时间点。
 pub(crate) fn compute_cursor_phase(cursor_blink_instant: Instant) -> (bool, Instant) {
-    let elapsed_ms = cursor_blink_instant.elapsed().as_millis() as u64;
-    let period_ms: u64 = 500;
-    let phase_in_period = elapsed_ms % (period_ms * 2);
-
-    let currently_visible = phase_in_period < period_ms;
-    let next_transition_ms = if currently_visible {
-        period_ms - phase_in_period
-    } else {
-        period_ms * 2 - phase_in_period
-    };
-
-    // +5ms 容差，避免 WaitUntil 精度不足导致 phase 未变就被唤醒
-    let next_deadline = Instant::now() + Duration::from_millis(next_transition_ms + 5);
-
-    (currently_visible, next_deadline)
+    let phase =
+        appkit_shell::editor_runtime::cursor_blink_phase(cursor_blink_instant, Instant::now());
+    (phase.visible, phase.next_transition_at)
 }
 
 /// Textora product and editor composition root.

@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use appkit_shell::ShellEvent;
 use appkit_shell::editor_runtime::{EditorCursorBlinkPhase, EditorRuntime};
 use appkit_shell::frame_pacer::WindowFramePacer;
@@ -57,7 +55,6 @@ pub(super) struct WindowRuntime {
     event_loop_proxy: Option<EventLoopProxy<ShellEvent>>,
     pub(super) frame_pacer: WindowFramePacer,
     pub(super) occluded: bool,
-    presenting: bool,
     #[cfg(target_os = "macos")]
     latency_critical_activity: Option<appkit_shell::macos::LatencyCriticalActivity>,
 }
@@ -74,7 +71,6 @@ impl WindowRuntime {
             event_loop_proxy: None,
             frame_pacer: WindowFramePacer::default(),
             occluded: false,
-            presenting: false,
             #[cfg(target_os = "macos")]
             latency_critical_activity: None,
         }
@@ -197,15 +193,11 @@ impl WindowRuntime {
     }
 
     pub(super) fn begin_present(&mut self) -> bool {
-        if self.presenting || self.occluded {
-            return false;
-        }
-        self.presenting = true;
-        true
+        self.frame_pacer.begin_present(self.occluded)
     }
 
     pub(super) fn finish_present(&mut self) {
-        self.presenting = false;
+        self.frame_pacer.finish_present();
     }
 
     pub(super) fn set_occluded(&mut self, occluded: bool) {
@@ -215,10 +207,6 @@ impl WindowRuntime {
         } else {
             self.schedule_redraw();
         }
-    }
-
-    pub(super) fn pacing_deadline(&self) -> Option<Instant> {
-        self.frame_pacer.deadline()
     }
 
     pub(super) fn set_cursor(&self, editor_runtime: &EditorRuntime, cursor_icon: CursorIcon) {
@@ -238,12 +226,14 @@ impl WindowRuntime {
 mod tests {
     use super::*;
     use appkit_shell::frame_pacer::FrameRequest;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn begin_present_blocks_reentrant_and_occluded_presents() {
         let mut runtime = WindowRuntime::new();
+        assert!(runtime.redraw_is_requested());
         assert!(runtime.begin_present());
+        assert!(runtime.redraw_is_requested());
         assert!(!runtime.begin_present());
         runtime.finish_present();
         assert!(runtime.begin_present());

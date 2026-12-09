@@ -1,17 +1,17 @@
 use std::any::Any;
 
+use crate::core::interactive::{ControlPointer, apply_alpha, blend_color, control_alpha, toggle};
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, Event, EventCtx, KeyCode, LayoutCtx, MouseButton,
-    PaintCtx, Rect, Widget, WidgetAction,
+    AccessibilityNode, AccessibilityRole, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget,
+    WidgetAction,
 };
 
 const SWITCH_WIDTH_LOGICAL: f32 = 36.0;
 const SWITCH_HEIGHT_LOGICAL: f32 = 20.0;
 const SWITCH_BORDER_WIDTH_LOGICAL: f32 = 1.0;
 const SWITCH_THUMB_INSET_LOGICAL: f32 = 2.0;
-const DISABLED_ALPHA_FACTOR: f32 = 0.5;
 const UNCHECKED_HOVER_BLEND: f32 = 0.08;
 const CHECKED_HOVER_BLEND: f32 = 0.12;
 const BORDER_HOVER_BLEND: f32 = 0.22;
@@ -23,8 +23,7 @@ pub struct Switch {
     checked: bool,
     enabled: bool,
     focused: bool,
-    hovered: bool,
-    pressed: bool,
+    pointer: ControlPointer,
     accessibility_label: Option<String>,
 }
 
@@ -36,8 +35,7 @@ impl Switch {
             checked,
             enabled: true,
             focused: false,
-            hovered: false,
-            pressed: false,
+            pointer: ControlPointer::default(),
             accessibility_label: None,
         }
     }
@@ -58,18 +56,12 @@ impl Switch {
         self.enabled = enabled;
         if !enabled {
             self.focused = false;
-            self.hovered = false;
-            self.pressed = false;
+            self.pointer = ControlPointer::default();
         }
     }
 
     pub fn set_accessibility_label(&mut self, label: Option<String>) {
         self.accessibility_label = label;
-    }
-
-    fn toggle_action(&mut self) -> WidgetAction {
-        self.checked = !self.checked;
-        WidgetAction::Control(ControlAction::Toggled { id: self.id, checked: self.checked })
     }
 
     fn track_rect_with_dpi(&self, dpi: f32) -> Rect {
@@ -103,12 +95,12 @@ impl Switch {
         } else {
             (application.control_surface, application.text_primary, UNCHECKED_HOVER_BLEND)
         };
-        let color = if self.hovered {
+        let color = if self.pointer.hovered.is_some() {
             blend_color(base_color, hover_target, hover_blend)
         } else {
             base_color
         };
-        apply_alpha(color, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
     }
 
     fn border_color(&self, ctx: &PaintCtx) -> [f32; 4] {
@@ -120,43 +112,25 @@ impl Switch {
         } else {
             application.control_border
         };
-        let color = if self.hovered && !self.focused {
+        let color = if self.pointer.hovered.is_some() && !self.focused {
             blend_color(base_color, application.text_primary, BORDER_HOVER_BLEND)
         } else {
             base_color
         };
-        apply_alpha(color, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
     }
 
     fn thumb_color(&self, ctx: &PaintCtx) -> [f32; 4] {
         let application = ctx.theme.application_theme();
         let color = if self.checked {
             application.selected_control.foreground
-        } else if self.hovered {
+        } else if self.pointer.hovered.is_some() {
             blend_color(application.text_secondary, application.text_primary, THUMB_HOVER_BLEND)
         } else {
             application.text_secondary
         };
-        apply_alpha(color, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
     }
-
-    fn alpha_factor(&self) -> f32 {
-        if self.enabled { 1.0 } else { DISABLED_ALPHA_FACTOR }
-    }
-}
-
-fn blend_color(base: [f32; 4], target: [f32; 4], factor: f32) -> [f32; 4] {
-    [
-        base[0] + (target[0] - base[0]) * factor,
-        base[1] + (target[1] - base[1]) * factor,
-        base[2] + (target[2] - base[2]) * factor,
-        base[3] + (target[3] - base[3]) * factor,
-    ]
-}
-
-fn apply_alpha(mut color: [f32; 4], alpha: f32) -> [f32; 4] {
-    color[3] *= alpha;
-    color
 }
 
 impl Widget for Switch {
@@ -234,7 +208,7 @@ impl Widget for Switch {
                 Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
             }
             AccessibilityAction::Activate | AccessibilityAction::Toggle => {
-                Some(self.toggle_action())
+                Some(toggle(self.id, &mut self.checked))
             }
             _ => None,
         }
@@ -245,66 +219,11 @@ impl Widget for Switch {
             return None;
         }
 
-        match ev {
-            Event::MouseMove { px, py } => {
-                let inside = self.hit(*px, *py);
-                if inside {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                if inside != self.hovered {
-                    self.hovered = inside;
-                    return Some(WidgetAction::Consumed);
-                }
-                None
-            }
-            Event::PointerLeave => {
-                std::mem::take(&mut self.hovered).then_some(WidgetAction::Consumed)
-            }
-            Event::MouseDown { px, py, button: MouseButton::Left } => {
-                let inside = self.hit(*px, *py);
-                self.hovered = inside;
-                if !inside {
-                    self.pressed = false;
-                    return None;
-                }
-                self.pressed = true;
-                ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                if !self.focused {
-                    return Some(WidgetAction::Control(ControlAction::FocusRequested {
-                        id: self.id,
-                    }));
-                }
-                Some(WidgetAction::Consumed)
-            }
-            Event::MouseUp { px, py, button: MouseButton::Left } => {
-                let inside = self.hit(*px, *py);
-                self.hovered = inside;
-                if inside {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                let was_pressed = self.pressed;
-                self.pressed = false;
-                if !was_pressed || !inside {
-                    return None;
-                }
-                Some(self.toggle_action())
-            }
-            Event::InteractionCancel => {
-                let interaction_changed =
-                    std::mem::take(&mut self.hovered) | std::mem::take(&mut self.pressed);
-                interaction_changed.then_some(WidgetAction::Consumed)
-            }
-            Event::KeyDown(KeyCode::Char(' '), modifiers)
-                if self.focused && *modifiers == crate::core::Modifiers::NONE =>
-            {
-                Some(self.toggle_action())
-            }
-            _ => None,
-        }
+        self.pointer.on_toggle_event(ev, ctx, self.rect, self.id, self.focused, &mut self.checked)
     }
 
     fn is_capturing(&self) -> bool {
-        self.pressed
+        self.pointer.pressed.is_some()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -531,7 +450,7 @@ mod tests {
             let theme = crate::theme::Theme::from_definition(&definition);
             for hovered in [false, true] {
                 let mut switch = Switch::new(WidgetId(25), true);
-                switch.hovered = hovered;
+                switch.pointer.hovered = hovered.then_some(());
                 let mut draw_list = DrawList::new();
                 let paint_ctx = PaintCtx::new(&mut draw_list, &theme, 1.0);
                 let thumb_luminance = luminance(switch.thumb_color(&paint_ctx));
@@ -559,7 +478,7 @@ mod tests {
             let theme = crate::theme::Theme::from_definition(&definition);
             let idle = Switch::new(WidgetId(93), true);
             let mut hovered = Switch::new(WidgetId(94), true);
-            hovered.hovered = true;
+            hovered.pointer.hovered = Some(());
             let mut draw_list = DrawList::new();
             let context = PaintCtx::new(&mut draw_list, &theme, 1.0);
 
@@ -650,7 +569,7 @@ mod tests {
         assert_eq!(mouse_down(&mut switch, 18.0, 10.0), Some(WidgetAction::Consumed));
         assert!(switch.is_capturing());
         assert_eq!(switch.on_event(&Event::PointerLeave, &mut ctx), Some(WidgetAction::Consumed));
-        assert!(!switch.hovered);
+        assert!(switch.pointer.hovered.is_none());
         assert!(switch.is_capturing());
 
         assert_eq!(

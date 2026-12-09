@@ -1,3 +1,4 @@
+use crate::core::stack::{Align, Size, Stack};
 use std::any::Any;
 use std::borrow::Cow;
 
@@ -9,13 +10,15 @@ use crate::core::{
 use crate::theme::SettingsTheme;
 use crate::typography::TextSpacingMode;
 use crate::widgets::button::{Button, ButtonStyle};
-use crate::widgets::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView};
+use crate::widgets::form::{FormRow, FormSection, FormView};
 use crate::widgets::inline_group::{InlineChild, InlineGroup};
 use crate::widgets::label::{Label, LabelStyle};
 use crate::widgets::modal_frame::SettingsPanelColumns;
-use crate::widgets::switch::Switch;
-use crate::widgets::text_box::TextBox;
 
+use super::schema::{
+    SettingsCategorySpec, SettingsFieldSpec, SettingsFormLayout, SettingsSectionSpec,
+    theme_mode_field,
+};
 use super::types::{
     SettingsCategory, SettingsPersistenceView, SettingsViewAction, SettingsViewInput,
     ValidationError, parse_font_family, parse_font_size, parse_line_height_ratio, parse_tab_width,
@@ -23,27 +26,9 @@ use super::types::{
 use crate::settings::ThemeMode;
 use crate::view_mode::ViewMode;
 
-const SETTINGS_SIDEBAR_TOP_INSET_LOGICAL: f32 = 12.0;
-const SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL: f32 = 10.0;
-const SETTINGS_CATEGORY_BUTTON_HEIGHT_LOGICAL: f32 = 34.0;
-const SETTINGS_CATEGORY_BUTTON_GAP_LOGICAL: f32 = 4.0;
-const SETTINGS_BUTTON_WIDTH_LOGICAL: f32 = crate::button::ButtonMetrics::text_width(4);
-const SETTINGS_TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
 const SETTINGS_CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
-const SETTINGS_ROW_HEIGHT_LOGICAL: f32 = 64.0;
-const SETTINGS_STACKED_ROW_HEIGHT_LOGICAL: f32 = 120.0;
-const SETTINGS_ROW_STACK_GAP_LOGICAL: f32 = 8.0;
-const SETTINGS_THEME_SEGMENT_COUNT: f32 = 3.0;
-const SETTINGS_ROW_RESPONSIVE_THRESHOLD_LOGICAL: f32 = SETTINGS_ROW_LABEL_WIDTH_LOGICAL
-    + SETTINGS_ROW_COLUMN_GAP_LOGICAL
-    + SETTINGS_BUTTON_WIDTH_LOGICAL * SETTINGS_THEME_SEGMENT_COUNT;
-const SETTINGS_ROW_LABEL_WIDTH_LOGICAL: f32 = 176.0;
-const SETTINGS_ROW_COLUMN_GAP_LOGICAL: f32 = 12.0;
-const SETTINGS_ROW_VERTICAL_INSET_LOGICAL: f32 = 10.0;
-const SETTINGS_ROW_HORIZONTAL_INSET_LOGICAL: f32 = 16.0;
-const SETTINGS_SECTION_TITLE_GAP_LOGICAL: f32 = 6.0;
-const SETTINGS_SECTION_DESCRIPTION_GAP_LOGICAL: f32 = 14.0;
-const SETTINGS_SECTION_CORNER_RADIUS_LOGICAL: f32 = 10.0;
+const SETTINGS_FORM_LAYOUT: SettingsFormLayout = SettingsFormLayout::new(176.0);
+const SETTINGS_ROW_HEIGHT_LOGICAL: f32 = SettingsFormLayout::ROW_HEIGHT_LOGICAL;
 
 const APPEARANCE_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6170_7065);
 const EDITOR_CATEGORY_ID: WidgetId = WidgetId(0x7365_7474_6564_6974);
@@ -216,9 +201,8 @@ impl SettingsView {
         ]
         .into_iter()
         .map(|(category, title, id)| {
-            let mut button = Button::new(id, category_button_style(self.settings_theme));
-            button.set_text(Some(title.to_owned()));
-            button.set_selected(category == self.active_category);
+            let button = SettingsCategorySpec::new(id, title)
+                .button(category == self.active_category, self.settings_theme.application);
             (category, button)
         })
         .collect()
@@ -273,209 +257,128 @@ impl SettingsView {
     }
 
     fn build_appearance_sections(&self) -> Vec<FormSection> {
-        let rows = vec![self.theme_mode_row()];
-        vec![FormSection::new(
-            section_title_label("外观"),
-            Some(section_description_label("选择外观，即时生效。")),
-            rows,
-            settings_section_style(),
+        vec![SettingsSectionSpec::new("外观", "选择外观，即时生效。").build(
+            vec![self.theme_mode_row()],
+            SettingsSectionSpec::standard_style(SETTINGS_ROW_HEIGHT_LOGICAL),
         )]
     }
 
     fn theme_mode_row(&self) -> FormRow {
-        let buttons = [
-            (THEME_SYSTEM_ID, "跟随系统", self.input.theme_mode == ThemeMode::System),
-            (THEME_DARK_ID, "深色", self.input.theme_mode == ThemeMode::Dark),
-            (THEME_LIGHT_ID, "浅色", self.input.theme_mode == ThemeMode::Light),
-        ]
-        .into_iter()
-        .map(|(id, title, selected)| {
-            let mut button = Button::new(id, segmented_button_style(self.settings_theme));
-            button.set_text(Some(title.to_owned()));
-            button.set_selected(selected);
-            InlineChild::fixed(Box::new(button), SETTINGS_BUTTON_WIDTH_LOGICAL)
-                .with_cross_size(SETTINGS_CONTROL_HEIGHT_LOGICAL)
-        })
-        .collect();
-        let group = InlineGroup::new(buttons)
-            .with_gap(0.0)
-            .with_main_alignment(crate::widgets::inline_group::MainAlignment::End)
-            .with_alignment(crate::widgets::inline_group::CrossAlignment::Center);
-        FormRow::new(row_label("主题"), None, Box::new(group), settings_row_style())
-    }
-
-    fn font_family_row(&self) -> FormRow {
-        let mut text_box = settings_text_box(FONT_FAMILY_ID);
-        text_box.set_text(&self.input.font_family);
-        text_box.set_placeholder("字体名称");
-        FormRow::new(
-            row_label("字体"),
-            Some(description_label("输入字体名称。")),
-            Box::new(text_box),
-            settings_row_style(),
+        theme_mode_field(
+            [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID],
+            self.input.theme_mode,
+            SETTINGS_FORM_LAYOUT.row_style(),
+            self.settings_theme.application,
         )
-        .with_column_control_width_logical(SETTINGS_TEXT_BOX_WIDTH_LOGICAL)
-    }
-
-    fn font_size_row(&self) -> FormRow {
-        let mut text_box = settings_text_box(FONT_SIZE_ID);
-        text_box.set_text(&format_float(self.input.font_size));
-        text_box.set_placeholder("6–72");
-        FormRow::new(
-            row_label("字号"),
-            Some(description_label("允许范围：6–72。")),
-            Box::new(text_box),
-            settings_row_style(),
-        )
-        .with_column_control_width_logical(SETTINGS_TEXT_BOX_WIDTH_LOGICAL)
-    }
-
-    fn line_height_ratio_row(&self) -> FormRow {
-        let mut text_box = settings_text_box(LINE_HEIGHT_RATIO_ID);
-        text_box.set_text(&format_float(self.input.line_height_ratio));
-        text_box.set_placeholder("1–3");
-        FormRow::new(
-            row_label("行高比例"),
-            Some(description_label("允许范围：1–3。")),
-            Box::new(text_box),
-            settings_row_style(),
-        )
-        .with_column_control_width_logical(SETTINGS_TEXT_BOX_WIDTH_LOGICAL)
     }
 
     fn build_editor_sections(&self) -> Vec<FormSection> {
+        let font_size = format_float(self.input.font_size);
+        let line_height_ratio = format_float(self.input.line_height_ratio);
+        let tab_width = self.input.tab_width.to_string();
         let mut rows = vec![
-            self.font_family_row(),
-            self.font_size_row(),
-            self.line_height_ratio_row(),
+            self.field(SettingsFieldSpec::text(
+                FONT_FAMILY_ID,
+                "字体",
+                "输入字体名称。",
+                &self.input.font_family,
+                "字体名称",
+            )),
+            self.field(SettingsFieldSpec::text(
+                FONT_SIZE_ID,
+                "字号",
+                "允许范围：6–72。",
+                &font_size,
+                "6–72",
+            )),
+            self.field(SettingsFieldSpec::text(
+                LINE_HEIGHT_RATIO_ID,
+                "行高比例",
+                "允许范围：1–3。",
+                &line_height_ratio,
+                "1–3",
+            )),
             self.word_wrap_row(),
         ];
         if self.markdown_controls_visible {
-            rows.push(self.markdown_first_line_indent_row());
-        }
-        rows.extend([self.text_spacing_mode_row(), self.line_numbers_row(), self.tab_width_row()]);
-        vec![FormSection::new(
-            section_title_label("编辑器"),
-            Some(section_description_label("文本输入按 Enter 应用。")),
-            rows,
-            settings_section_style(),
-        )]
-    }
-
-    fn word_wrap_row(&self) -> FormRow {
-        FormRow::new(
-            row_label("自动换行"),
-            Some(description_label("根据编辑区域宽度折行。")),
-            Box::new(Switch::new(WORD_WRAP_ID, self.input.word_wrap)),
-            settings_row_style(),
-        )
-    }
-
-    fn markdown_first_line_indent_row(&self) -> FormRow {
-        FormRow::new(
-            row_label("Markdown 首行缩进"),
-            Some(description_label("缩进两字符，仅影响排版。")),
-            Box::new(Switch::new(
+            rows.push(self.field(SettingsFieldSpec::toggle(
                 MARKDOWN_FIRST_LINE_INDENT_ID,
+                "Markdown 首行缩进",
+                "缩进两字符，仅影响排版。",
                 self.input.markdown_first_line_indent,
+            )));
+        }
+        let spacing = match self.input.text_spacing_mode {
+            TextSpacingMode::Natural => TEXT_SPACING_NATURAL_ID,
+            TextSpacingMode::Verbatim => TEXT_SPACING_VERBATIM_ID,
+        };
+        rows.extend([
+            self.field(SettingsFieldSpec::segmented(
+                "中西文间距",
+                Some("选择正文间距方式。"),
+                &[(TEXT_SPACING_NATURAL_ID, "自然"), (TEXT_SPACING_VERBATIM_ID, "原样")],
+                spacing,
             )),
-            settings_row_style(),
-        )
-    }
-
-    fn text_spacing_mode_row(&self) -> FormRow {
-        let buttons = [
-            (
-                TEXT_SPACING_NATURAL_ID,
-                "自然",
-                self.input.text_spacing_mode == TextSpacingMode::Natural,
-            ),
-            (
-                TEXT_SPACING_VERBATIM_ID,
-                "原样",
-                self.input.text_spacing_mode == TextSpacingMode::Verbatim,
-            ),
+            self.field(SettingsFieldSpec::toggle(
+                LINE_NUMBERS_ID,
+                "显示行号",
+                "在左侧显示行号。",
+                self.input.show_line_numbers,
+            )),
+            self.field(SettingsFieldSpec::text(
+                TAB_WIDTH_ID,
+                "制表符宽度",
+                "允许范围：1–16 个空格。",
+                &tab_width,
+                "1–16",
+            )),
+        ]);
+        vec![
+            SettingsSectionSpec::new("编辑器", "文本输入按 Enter 应用。")
+                .build(rows, SettingsSectionSpec::standard_style(SETTINGS_ROW_HEIGHT_LOGICAL)),
         ]
-        .into_iter()
-        .map(|(id, title, selected)| {
-            let mut button = Button::new(id, segmented_button_style(self.settings_theme));
-            button.set_text(Some(title.to_owned()));
-            button.set_selected(selected);
-            InlineChild::fixed(Box::new(button), SETTINGS_BUTTON_WIDTH_LOGICAL)
-                .with_cross_size(SETTINGS_CONTROL_HEIGHT_LOGICAL)
-        })
-        .collect();
-        let group = InlineGroup::new(buttons)
-            .with_gap(0.0)
-            .with_main_alignment(crate::widgets::inline_group::MainAlignment::End)
-            .with_alignment(crate::widgets::inline_group::CrossAlignment::Center);
-        FormRow::new(
-            row_label("中西文间距"),
-            Some(description_label("选择正文间距方式。")),
-            Box::new(group),
-            settings_row_style(),
-        )
-    }
-
-    fn line_numbers_row(&self) -> FormRow {
-        FormRow::new(
-            row_label("显示行号"),
-            Some(description_label("在左侧显示行号。")),
-            Box::new(Switch::new(LINE_NUMBERS_ID, self.input.show_line_numbers)),
-            settings_row_style(),
-        )
-    }
-
-    fn tab_width_row(&self) -> FormRow {
-        let mut text_box = settings_text_box(TAB_WIDTH_ID);
-        text_box.set_text(&self.input.tab_width.to_string());
-        text_box.set_placeholder("1–16");
-        FormRow::new(
-            row_label("制表符宽度"),
-            Some(description_label("允许范围：1–16 个空格。")),
-            Box::new(text_box),
-            settings_row_style(),
-        )
-        .with_column_control_width_logical(SETTINGS_TEXT_BOX_WIDTH_LOGICAL)
     }
 
     fn build_interface_sections(&self) -> Vec<FormSection> {
-        vec![FormSection::new(
-            section_title_label("界面"),
-            Some(section_description_label("调整布局与状态显示，即时生效。")),
-            vec![self.view_mode_row(), self.status_bar_row()],
-            settings_section_style(),
-        )]
+        let rows = vec![
+            self.view_mode_row(),
+            self.field(SettingsFieldSpec::toggle(
+                STATUS_BAR_ID,
+                "显示状态栏",
+                "在底部显示文档状态。",
+                self.input.show_status_bar,
+            )),
+        ];
+        vec![
+            SettingsSectionSpec::new("界面", "调整布局与状态显示，即时生效。")
+                .build(rows, SettingsSectionSpec::standard_style(SETTINGS_ROW_HEIGHT_LOGICAL)),
+        ]
+    }
+
+    fn word_wrap_row(&self) -> FormRow {
+        self.field(SettingsFieldSpec::toggle(
+            WORD_WRAP_ID,
+            "自动换行",
+            "根据编辑区域宽度折行。",
+            self.input.word_wrap,
+        ))
     }
 
     fn view_mode_row(&self) -> FormRow {
-        let buttons = [
-            (VIEW_SIDEBAR_ID, "侧边栏", self.input.view_mode == ViewMode::Sidebar),
-            (VIEW_TABS_ID, "标签页", self.input.view_mode == ViewMode::Tabs),
-        ]
-        .into_iter()
-        .map(|(id, title, selected)| {
-            let mut button = Button::new(id, segmented_button_style(self.settings_theme));
-            button.set_text(Some(title.to_owned()));
-            button.set_selected(selected);
-            InlineChild::fixed(Box::new(button), SETTINGS_BUTTON_WIDTH_LOGICAL)
-                .with_cross_size(SETTINGS_CONTROL_HEIGHT_LOGICAL)
-        })
-        .collect();
-        let group = InlineGroup::new(buttons)
-            .with_gap(0.0)
-            .with_main_alignment(crate::widgets::inline_group::MainAlignment::End)
-            .with_alignment(crate::widgets::inline_group::CrossAlignment::Center);
-        FormRow::new(row_label("视图模式"), None, Box::new(group), settings_row_style())
+        let mode = match self.input.view_mode {
+            ViewMode::Sidebar => VIEW_SIDEBAR_ID,
+            ViewMode::Tabs => VIEW_TABS_ID,
+        };
+        self.field(SettingsFieldSpec::segmented(
+            "视图模式",
+            None,
+            &[(VIEW_SIDEBAR_ID, "侧边栏"), (VIEW_TABS_ID, "标签页")],
+            mode,
+        ))
     }
 
-    fn status_bar_row(&self) -> FormRow {
-        FormRow::new(
-            row_label("显示状态栏"),
-            Some(description_label("在底部显示文档状态。")),
-            Box::new(Switch::new(STATUS_BAR_ID, self.input.show_status_bar)),
-            settings_row_style(),
-        )
+    fn field(&self, spec: SettingsFieldSpec<'_>) -> FormRow {
+        spec.build(SETTINGS_FORM_LAYOUT.row_style(), self.settings_theme.application)
     }
 
     fn category_index_at(&self, px: f32, py: f32) -> Option<usize> {
@@ -826,19 +729,15 @@ impl Widget for SettingsView {
             SettingsPanelColumns::new(self.rect.w, ctx.dpi);
         self.category_rects.clear();
         if self.category_navigation_visible {
-            let mut category_y = SETTINGS_SIDEBAR_TOP_INSET_LOGICAL * ctx.dpi;
-            for (_, button) in &mut self.category_buttons {
+            self.category_rects = SettingsCategorySpec::rects(
+                self.category_buttons.len(),
+                sidebar_width,
+                0.0,
+                ctx.dpi,
+            );
+            for ((_, button), rect) in self.category_buttons.iter_mut().zip(&self.category_rects) {
                 button.set_style(category_button_style(settings_theme));
-                let category_rect = Rect::new(
-                    SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL * ctx.dpi,
-                    category_y,
-                    (sidebar_width - 2.0 * SETTINGS_CATEGORY_HORIZONTAL_INSET_LOGICAL * ctx.dpi)
-                        .max(0.0),
-                    SETTINGS_CATEGORY_BUTTON_HEIGHT_LOGICAL * ctx.dpi,
-                );
-                self.category_rects.push(category_rect);
-                button.set_rect(Rect::new(0.0, 0.0, category_rect.w, category_rect.h), ctx);
-                category_y += category_rect.h + SETTINGS_CATEGORY_BUTTON_GAP_LOGICAL * ctx.dpi;
+                button.set_rect(Rect::new(0.0, 0.0, rect.w, rect.h), ctx);
             }
         }
 
@@ -849,38 +748,23 @@ impl Widget for SettingsView {
             .unwrap_or(0.0);
         let banner_gap =
             if banner_height > 0.0 { SETTINGS_BANNER_GAP_LOGICAL * ctx.dpi } else { 0.0 };
-        self.form_rect = if self.category_navigation_visible {
-            Rect::new(
-                sidebar_width + form_gap + form_inset,
-                form_inset,
-                (self.rect.w - sidebar_width - form_gap - form_inset * 2.0).max(0.0),
-                (self.rect.h - banner_height - banner_gap - form_inset * 2.0).max(0.0),
-            )
-        } else {
-            Rect::new(
-                form_inset,
-                form_inset,
-                (self.rect.w - form_inset * 2.0).max(0.0),
-                (self.rect.h - banner_height - banner_gap - form_inset * 2.0).max(0.0),
-            )
-        };
-        self.persistence_banner_rect = Rect::new(
-            self.form_rect.x,
-            self.form_rect.y + self.form_rect.h + banner_gap,
-            self.form_rect.w,
-            banner_height,
+        let navigation_width =
+            if self.category_navigation_visible { sidebar_width + form_gap } else { 0.0 };
+        let column = Rect::new(
+            navigation_width + form_inset,
+            form_inset,
+            (self.rect.w - navigation_width - form_inset * 2.0).max(0.0),
+            self.rect.h - form_inset * 2.0,
+        );
+        [self.form_rect, self.persistence_banner_rect] = Stack::Vertical.layout(
+            column,
+            banner_gap,
+            [(Size::Flex(1.0), Align::Stretch), (Size::Fixed(banner_height), Align::Stretch)],
         );
         if self.form_needs_layout {
             self.rebuild_form(ctx);
         }
-        let content_width_logical =
-            self.form_rect.w / ctx.dpi - SETTINGS_ROW_HORIZONTAL_INSET_LOGICAL * 2.0;
-        let row_height_logical =
-            if content_width_logical < SETTINGS_ROW_RESPONSIVE_THRESHOLD_LOGICAL {
-                SETTINGS_STACKED_ROW_HEIGHT_LOGICAL
-            } else {
-                SETTINGS_ROW_HEIGHT_LOGICAL
-            };
+        let row_height_logical = SETTINGS_FORM_LAYOUT.row_height(self.form_rect.w / ctx.dpi);
         self.form.set_row_height_logical(row_height_logical);
         self.form.set_rect(Rect::new(0.0, 0.0, self.form_rect.w, self.form_rect.h), ctx);
         if let Some(banner) = self.persistence_banner.as_mut() {
@@ -1047,6 +931,7 @@ fn action_button_style(settings: SettingsTheme) -> ButtonStyle {
     ButtonStyle::action(settings.application)
 }
 
+#[cfg(test)]
 fn segmented_button_style(settings: SettingsTheme) -> ButtonStyle {
     ButtonStyle::segmented(settings.application)
 }
@@ -1059,53 +944,8 @@ fn fallback_settings_theme() -> SettingsTheme {
     crate::theme::test_theme().settings_theme()
 }
 
-fn settings_text_box(id: WidgetId) -> TextBox {
-    let mut text_box = TextBox::with_id(id);
-    text_box
-        .set_fixed_size_logical(SETTINGS_TEXT_BOX_WIDTH_LOGICAL, SETTINGS_CONTROL_HEIGHT_LOGICAL);
-    text_box
-}
-
-fn settings_row_style() -> FormRowStyle {
-    FormRowStyle {
-        min_height_logical: SETTINGS_ROW_HEIGHT_LOGICAL,
-        label_width_logical: SETTINGS_ROW_LABEL_WIDTH_LOGICAL,
-        column_gap_logical: SETTINGS_ROW_COLUMN_GAP_LOGICAL,
-        responsive_threshold_logical: SETTINGS_ROW_RESPONSIVE_THRESHOLD_LOGICAL,
-        stack_gap_logical: SETTINGS_ROW_STACK_GAP_LOGICAL,
-        padding_logical: [
-            SETTINGS_ROW_VERTICAL_INSET_LOGICAL,
-            SETTINGS_ROW_HORIZONTAL_INSET_LOGICAL,
-            SETTINGS_ROW_VERTICAL_INSET_LOGICAL,
-            SETTINGS_ROW_HORIZONTAL_INSET_LOGICAL,
-        ],
-    }
-}
-
-fn settings_section_style() -> FormSectionStyle {
-    FormSectionStyle {
-        title_gap_logical: SETTINGS_SECTION_TITLE_GAP_LOGICAL,
-        description_gap_logical: SETTINGS_SECTION_DESCRIPTION_GAP_LOGICAL,
-        row_height_logical: SETTINGS_ROW_HEIGHT_LOGICAL,
-        corner_radius_logical: SETTINGS_SECTION_CORNER_RADIUS_LOGICAL,
-        ..FormSectionStyle::default()
-    }
-}
-
-fn section_title_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_section_title())
-}
-
-fn row_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_row_title())
-}
-
 fn description_label(text: &str) -> Label {
     Label::new(text, LabelStyle::form_description())
-}
-
-fn section_description_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_section_description())
 }
 
 fn format_float(value: f32) -> String {

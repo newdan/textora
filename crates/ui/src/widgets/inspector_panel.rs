@@ -1,3 +1,4 @@
+use crate::core::stack::{Align, Size, Stack};
 use std::any::Any;
 
 use winit::window::CursorIcon;
@@ -681,12 +682,16 @@ impl InspectorPanelWidget {
         let column_gap = COLUMN_GAP_LOGICAL * dpi;
         let card_width = ((content_width - column_gap) / 2.0).max(0.0);
         let card_height = card_width / CARD_ASPECT_RATIO;
+        let columns = Stack::Horizontal.layout(
+            Rect::new(PANEL_PADDING_LOGICAL * dpi, grid_y, content_width, card_height),
+            column_gap,
+            [(Size::Fixed(card_width), Align::Stretch); CARD_COLUMN_COUNT],
+        );
         for index in 0..self.descriptor.presets.items.len() {
-            let column = index % CARD_COLUMN_COUNT;
             let row = index / CARD_COLUMN_COUNT;
-            let x = PANEL_PADDING_LOGICAL * dpi + column as f32 * (card_width + column_gap);
-            let y = grid_y + row as f32 * (card_height + ROW_GAP_LOGICAL * dpi);
-            self.card_rects.push(Rect::new(x, y, card_width, card_height));
+            let mut rect = columns[index % CARD_COLUMN_COUNT];
+            rect.y += row as f32 * (card_height + ROW_GAP_LOGICAL * dpi);
+            self.card_rects.push(rect);
         }
         let content_bottom = self.card_rects.last().map(|rect| rect.bottom()).unwrap_or(grid_y);
         self.scroll_limit =

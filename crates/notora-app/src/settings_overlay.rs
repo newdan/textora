@@ -7,15 +7,11 @@ use ui::ThemeMode;
 use ui::button::{Button, ButtonStyle};
 use ui::core::widget::ControlAction;
 use ui::core::{Dock, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction, WidgetId};
+use ui::modal_frame::SETTINGS_PANEL_LAYOUT;
 
 use crate::notora_settings_view::NotoraSettingsView;
 use crate::settings::ProductSettings;
 
-const PANEL_PREFERRED_WIDTH_LOGICAL: f32 = 720.0;
-const PANEL_PREFERRED_HEIGHT_LOGICAL: f32 = 560.0;
-const PANEL_MINIMUM_MARGIN_LOGICAL: f32 = 24.0;
-const PANEL_MAXIMUM_WIDTH_RATIO: f32 = 0.92;
-const PANEL_MAXIMUM_HEIGHT_RATIO: f32 = 0.90;
 pub(super) const PANEL_CORNER_RADIUS_LOGICAL: f32 = 12.0;
 pub(super) const PANEL_HEADER_HEIGHT_LOGICAL: f32 = 48.0;
 const CLOSE_BUTTON_ID: WidgetId = WidgetId(0x6e6f_746f_636c_6f73);
@@ -168,7 +164,7 @@ impl SettingsOverlay {
     }
 
     pub fn set_rect(&mut self, overlay_rect: Rect, context: &mut LayoutCtx<'_>) {
-        self.panel_rect = resolve_panel_rect(overlay_rect, context.dpi);
+        self.panel_rect = SETTINGS_PANEL_LAYOUT.resolve(overlay_rect, context.dpi);
         self.view.set_rect(Rect::new(0.0, 0.0, self.panel_rect.w, self.panel_rect.h), context);
         self.close_button.set_style(close_button_style(context.theme));
         self.close_button
@@ -260,24 +256,6 @@ fn resolve_close_button_rect(panel: Rect, dpi: f32) -> Rect {
     Rect::new(panel.right() - inset_x - size, panel.y + inset_y, size, size)
 }
 
-fn resolve_panel_rect(overlay_rect: Rect, dpi: f32) -> Rect {
-    let minimum_margin = PANEL_MINIMUM_MARGIN_LOGICAL * dpi;
-    let available_width = (overlay_rect.w - minimum_margin * 2.0).max(0.0);
-    let available_height = (overlay_rect.h - minimum_margin * 2.0).max(0.0);
-    let panel_width = (PANEL_PREFERRED_WIDTH_LOGICAL * dpi)
-        .min(overlay_rect.w * PANEL_MAXIMUM_WIDTH_RATIO)
-        .min(available_width);
-    let panel_height = (PANEL_PREFERRED_HEIGHT_LOGICAL * dpi)
-        .min(overlay_rect.h * PANEL_MAXIMUM_HEIGHT_RATIO)
-        .min(available_height);
-    Rect::new(
-        overlay_rect.x + (overlay_rect.w - panel_width) * 0.5,
-        overlay_rect.y + (overlay_rect.h - panel_height) * 0.5,
-        panel_width,
-        panel_height,
-    )
-}
-
 fn is_backdrop_click(event: &Event, panel_rect: Rect) -> bool {
     let Event::MouseDown { px, py, button: ui::MouseButton::Left } = event else {
         return false;
@@ -325,10 +303,10 @@ mod tests {
     #[test]
     fn panel_uses_notora_preferred_size_and_respects_window_margins() {
         assert_eq!(
-            resolve_panel_rect(Rect::new(0.0, 0.0, 1_200.0, 800.0), 1.0),
+            SETTINGS_PANEL_LAYOUT.resolve(Rect::new(0.0, 0.0, 1_200.0, 800.0), 1.0),
             Rect::new(240.0, 120.0, 720.0, 560.0),
         );
-        let compact = resolve_panel_rect(Rect::new(0.0, 0.0, 500.0, 400.0), 1.0);
+        let compact = SETTINGS_PANEL_LAYOUT.resolve(Rect::new(0.0, 0.0, 500.0, 400.0), 1.0);
         assert!(compact.w <= 452.0);
         assert!(compact.h <= 352.0);
     }

@@ -719,17 +719,27 @@ impl EditorRuntime {
         &mut self,
         render: impl FnOnce(&mut Self, &mut RenderResources) -> Output,
     ) -> Output {
-        Self::with_render_resources_for(self, |editor| editor, render)
+        render_session::with_render_resources(self, |editor| editor, render)
     }
 
-    /// Also grants access to product state when its render code needs the whole owner.
-    /// `editor` must select the same editor field throughout the operation.
-    pub fn with_render_resources_for<Owner, Output>(
+    /// Start one editor frame and restore the owner's GPU and text resources on exit.
+    /// The selector must keep returning the same editor throughout the operation.
+    pub fn with_frame_for<Owner, Output>(
         owner: &mut Owner,
         editor: fn(&mut Owner) -> &mut Self,
-        render: impl FnOnce(&mut Owner, &mut RenderResources) -> Output,
-    ) -> Output {
-        render_session::with_render_resources(owner, editor, render)
+        paint: impl FnOnce(
+            &mut Owner,
+            &mut RenderResources,
+            &mut EditorFrame,
+        ) -> Result<Output, RenderError>,
+    ) -> Result<Output, RenderError> {
+        let mut frame = editor(owner).begin_frame()?;
+        render_session::with_render_resources(owner, editor, |owner, resources| {
+            if let Some(text) = resources.text.as_mut() {
+                text.begin_frame();
+            }
+            paint(owner, resources, &mut frame)
+        })
     }
 
     pub fn clear_frame_cluster_pool(&mut self) {
@@ -1589,7 +1599,8 @@ impl EditorRuntime {
     }
 }
 
-fn cursor_blink_phase(
+/// Returns caret visibility and the next wake time for a shared blink cycle.
+pub fn cursor_blink_phase(
     started_at: std::time::Instant,
     now: std::time::Instant,
 ) -> EditorCursorBlinkPhase {

@@ -4,6 +4,7 @@ use crate::builder::MarkdownDoc;
 use crate::layout::LazyLayout;
 use crate::parser::parse_markdown;
 use crate::projection::SourceByte;
+use crate::test_harness::{layout_fixture, render_snapshot};
 use crate::test_utils::default_style;
 
 #[cfg(feature = "rich-markdown")]
@@ -1181,16 +1182,10 @@ fn collect_laid_out_text(block: &LaidOutBlock, out: &mut String) {
 
 #[test]
 fn layout_paragraph_has_rect() {
-    let (src, doc) = make_doc("hello world");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
-    assert!(!laid_out.blocks.is_empty());
-    assert!(laid_out.blocks[0].rect.w > 0.0);
-    assert!(laid_out.blocks[0].rect.h > 0.0);
+    let snapshot = render_snapshot("hello world", 400.0);
+    assert!(!snapshot.block_bounds.is_empty());
+    assert!(snapshot.block_bounds[0].w > 0.0);
+    assert!(snapshot.block_bounds[0].h > 0.0);
 }
 
 #[test]
@@ -1482,21 +1477,9 @@ fn metadata_projection_uses_each_physical_line_event_range() {
 
 #[test]
 fn layout_heading_larger_than_paragraph() {
-    let (h1_src, h1) = make_doc("# Big Title");
-    let (p_src, p) = make_doc("small text");
-    let h1_layout = layout_doc(
-        &h1.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(h1_src),
-    );
-    let p_layout = layout_doc(
-        &p.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(p_src),
-    );
-    assert!(h1_layout.blocks[0].rect.h > p_layout.blocks[0].rect.h);
+    let heading = render_snapshot("# Big Title", 400.0);
+    let paragraph = render_snapshot("small text", 400.0);
+    assert!(heading.block_bounds[0].h > paragraph.block_bounds[0].h);
 }
 
 #[test]
@@ -1525,45 +1508,22 @@ fn h1_ascii_text_wraps_at_correct_width() {
 
 #[test]
 fn layout_vertical_positions_increase() {
-    let (src, doc) = make_doc("# A\n\n## B\n\nhello");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
-    assert!(laid_out.blocks.len() >= 3);
-    for i in 1..laid_out.blocks.len() {
-        assert!(
-            laid_out.blocks[i].rect.y >= laid_out.blocks[i - 1].rect.y,
-            "block {} should be below block {}",
-            i,
-            i - 1
-        );
+    let snapshot = render_snapshot("# A\n\n## B\n\nhello", 400.0);
+    assert!(snapshot.block_bounds.len() >= 3);
+    for (index, blocks) in snapshot.block_bounds.windows(2).enumerate() {
+        assert!(blocks[1].y >= blocks[0].y, "block {} should be below block {index}", index + 1);
     }
 }
 
 #[test]
 fn layout_total_height() {
-    let (src, doc) = make_doc("# Title\n\nparagraph text here\n\n## Another heading");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
-    assert!(laid_out.total_height > 0.0);
+    let snapshot = render_snapshot("# Title\n\nparagraph text here\n\n## Another heading", 400.0);
+    assert!(snapshot.total_height > 0.0);
 }
 
 #[test]
 fn style_segments_empty_for_plain_text() {
-    let (src, doc) = make_doc("hello world");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture("hello world", 400.0);
     let block = &laid_out.blocks[0];
     if let LaidOutBlockKind::Text { lines } = &block.kind {
         // Plain paragraph has no styled spans
@@ -1592,13 +1552,8 @@ fn style_segments_computed_for_inline_code() {
 
 #[test]
 fn layout_cjk_text_no_panic() {
-    let (src, doc) = make_doc("SidebarInteraction 在组件重建时保留可见性、动画计时与滚动位置。");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        200.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out =
+        layout_fixture("SidebarInteraction 在组件重建时保留可见性、动画计时与滚动位置。", 200.0);
     assert!(!laid_out.blocks.is_empty());
     assert!(laid_out.total_height > 0.0);
 }
@@ -1606,13 +1561,7 @@ fn layout_cjk_text_no_panic() {
 #[test]
 fn layout_long_cjk_line_wraps() {
     let long = "这是一段很长的中文文本用来测试自动换行功能是否正常工作不会产生恐慌";
-    let (src, doc) = make_doc(long);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        150.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(long, 150.0);
     // Should wrap into multiple lines
     let text_block =
         laid_out.blocks.iter().find(|b| matches!(&b.kind, LaidOutBlockKind::Text { .. }));
@@ -1744,13 +1693,7 @@ fn blockquote_nested_in_list_preserves_color_fade() {
 
 #[test]
 fn nested_list_has_increasing_depth() {
-    let (src, doc) = make_doc("- top\n  - nested\n    - deep");
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture("- top\n  - nested\n    - deep", 400.0);
     // Find all ListItem blocks and check their depth
     fn find_depths(blocks: &[LaidOutBlock], depths: &mut Vec<usize>) {
         for b in blocks {
@@ -1771,13 +1714,7 @@ fn nested_list_has_increasing_depth() {
 #[test]
 fn layout_table_has_rows() {
     let md = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let table = laid_out.blocks.iter().find_map(|b| {
         if let LaidOutBlockKind::Table { rows, .. } = &b.kind { Some(rows.len()) } else { None }
     });
@@ -1787,13 +1724,7 @@ fn layout_table_has_rows() {
 #[test]
 fn layout_table_row_heights_match_row_count() {
     let md = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let table = laid_out.blocks.iter().find_map(|b| {
         if let LaidOutBlockKind::Table { rows, row_heights, .. } = &b.kind {
             Some((rows.len(), row_heights.len()))
@@ -1807,13 +1738,7 @@ fn layout_table_row_heights_match_row_count() {
 #[test]
 fn layout_table_header_height_nonzero() {
     let md = "| Name | Value |\n| --- | --- |\n| x | 1 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let header_h = laid_out.blocks.iter().find_map(|b| {
         if let LaidOutBlockKind::Table { header_height, .. } = &b.kind {
             Some(*header_height)
@@ -1854,13 +1779,7 @@ fn layout_table_row_height_reflects_long_content() {
 #[test]
 fn layout_table_column_widths_sum_to_available() {
     let md = "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let total_w: f32 = laid_out
         .blocks
         .iter()
@@ -1885,13 +1804,7 @@ fn layout_table_column_widths_sum_to_available() {
 fn layout_table_wide_column_gets_more_space() {
     // Column 0: short, Column 1: very long
     let md = "| id | description |\n| --- | --- |\n| 1 | this is a very long description that needs more horizontal room |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths: Vec<f32> = laid_out
         .blocks
         .iter()
@@ -1999,13 +1912,7 @@ fn table_column_demand_ignores_residual_shaper_font_state() {
 #[test]
 fn layout_table_ascii_art_not_broken_arbitrarily() {
     let md = "| File tree |\n| --- |\n| ├── mod.rs        # Widget trait |\n| └── state.rs      # State management |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let max_demand: f32 = laid_out
         .blocks
         .iter()
@@ -2028,13 +1935,7 @@ fn layout_table_ascii_art_not_broken_arbitrarily() {
 fn layout_table_header_only_no_body() {
     let md = "| A | B |
 | --- | --- |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let table = laid_out.blocks.iter().find_map(|b| {
         if let LaidOutBlockKind::Table { rows, header_height, .. } = &b.kind {
             Some((rows.len(), *header_height))
@@ -2052,13 +1953,7 @@ fn layout_table_cjk_content() {
     let md = "| 名前 | 説明 |
 | --- | --- |
 | 太郎 | これは長い日本語の説明文です。テーブル内で正しく折り返されるべきです。 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let table = laid_out.blocks.iter().find_map(|b| {
         if let LaidOutBlockKind::Table { rows, row_heights, column_widths, .. } = &b.kind {
             Some((rows.len(), row_heights.len(), column_widths.len()))
@@ -2077,13 +1972,7 @@ fn layout_table_many_columns() {
     let md = "| A | B | C | D | E |
 | --- | --- | --- | --- | --- |
 | 1 | 2 | 3 | 4 | 5 |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths = laid_out
         .blocks
         .iter()
@@ -2112,13 +2001,7 @@ fn layout_table_cell_inner_w_minimum() {
     let md = "| a | b |
 | --- | --- |
 | x | y |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        30.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 30.0);
     let has_table =
         laid_out.blocks.iter().any(|b| matches!(b.kind, LaidOutBlockKind::Table { .. }));
     assert!(has_table, "should produce a table even with narrow viewport");
@@ -2129,13 +2012,7 @@ fn layout_table_header_cell_demand_affects_width() {
     let md = "| Very Long Header Title |
 | --- |
 | hi |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let width = laid_out
         .blocks
         .iter()
@@ -2157,13 +2034,7 @@ fn layout_table_header_cell_demand_affects_width() {
 #[test]
 fn layout_table_two_columns_unequal_content() {
     let md = "| Name | Description \n| --- | --- \n| Alice | This is a fairly long description that should ideally get more horizontal space so it does not wrap excessively |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths = laid_out
         .blocks
         .iter()
@@ -2200,13 +2071,7 @@ fn layout_table_two_columns_equal_content() {
 | --- | ---
 | foo | bar
 | baz | qux |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths = laid_out
         .blocks
         .iter()
@@ -2235,13 +2100,7 @@ fn layout_table_two_columns_extreme_ratio() {
     let md = "| Tag | Notes
 | --- | ---
 | x | This is an extremely long piece of text that should dominate the available horizontal space in the table layout |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths = laid_out
         .blocks
         .iter()
@@ -2268,13 +2127,7 @@ fn layout_table_three_columns_gives_long_text_remaining_space() {
     let md = "| A | B | C
 | --- | --- | ---
 | short | short | This is a very long description that benefits from using the space left by short columns |";
-    let (src, doc) = make_doc(md);
-    let laid_out = layout_doc(
-        &doc.blocks,
-        &default_style(),
-        400.0,
-        &textora_core::document::StringDocView::new(src),
-    );
+    let laid_out = layout_fixture(md, 400.0);
     let widths = laid_out
         .blocks
         .iter()

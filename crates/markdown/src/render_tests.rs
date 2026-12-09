@@ -145,27 +145,7 @@ Day -29          Day -7           Day -1    Today    Day +1
 ```"#;
 
 fn build_and_render(md: &str) -> DrawList {
-    let parsed = parse_markdown(md);
-    let style = default_style();
-    let doc = MarkdownDoc::build(&parsed, &style);
-    let doc_view = textora_core::document::StringDocView::new(md);
-    let layout =
-        layout_doc_with_shaper_for_rendering(&doc.blocks, &style, 400.0, None, None, &doc_view);
-    let mut dl = DrawList::new();
-    let mut shaper = shaping::Shaper::new().expect("need shaper for render tests");
-    render_doc_with_offset_and_ascii_diagrams(
-        &layout.doc,
-        &style,
-        &mut dl,
-        0.0,
-        600.0,
-        0.0,
-        0.0,
-        Some(&mut shaper),
-        &[],
-        Some(&layout.ascii_diagrams),
-    );
-    dl
+    render_laid_out(&build_laid_out(md), 600.0)
 }
 
 fn build_and_render_editing(md: &str, cursor_byte: usize) -> (DrawList, MarkdownStyle) {

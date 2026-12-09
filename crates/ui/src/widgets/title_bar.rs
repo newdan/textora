@@ -3,6 +3,7 @@
 //! 显示：文件名（正常大小）+ 完整路径（更小、更淡的颜色）。
 //! 高度与侧栏顶栏一致。
 
+use crate::core::stack::{Align, Stack};
 use crate::core::widget::WidgetAction;
 use crate::core::{Event, EventCtx, LayoutCtx, MouseButton, PaintCtx, Rect, Widget};
 use crate::core::{TextMeasure, text_util::truncate_title_precise};
@@ -160,6 +161,47 @@ impl TitleBarWidget {
         self.inspector_rect
     }
 
+    fn layout_controls(&mut self, input: &TitleBarInput, background_x: f32, dpi: f32) {
+        let action_y = ACTION_VERTICAL_INSET_LOGICAL * dpi;
+        let action_size = (self.rect.h - 2.0 * action_y).max(0.0);
+        let action_gap = ACTION_GAP_LOGICAL * dpi;
+        let right =
+            (self.rect.w - ACTION_HORIZONTAL_INSET_LOGICAL * dpi).clamp(0.0, self.rect.w.max(0.0));
+        let mut window_controls =
+            Stack::Horizontal.reverse_cursor(Rect::new(0.0, 0.0, right, self.rect.h), 0.0);
+        self.window_button_rects = [Rect::ZERO; 3];
+        if matches!(input.window_chrome, WindowChrome::Custom { .. }) {
+            for button in self.window_button_rects.iter_mut().rev() {
+                *button = hide_overflowing_button(
+                    window_controls.push(WINDOW_BUTTON_WIDTH_LOGICAL * dpi, Align::Stretch),
+                    background_x,
+                );
+                button.h = self.rect.h;
+            }
+            window_controls.skip(action_gap);
+        }
+
+        self.hamburger_rect = if input.show_hamburger {
+            Rect::new(background_x, action_y, action_size, action_size)
+        } else {
+            Rect::ZERO
+        };
+
+        let mut actions = Stack::Horizontal.reverse_cursor(
+            Rect::new(0.0, action_y, window_controls.position(), action_size),
+            action_gap,
+        );
+        let mut place_action = |visible: bool| {
+            if !visible {
+                return Rect::ZERO;
+            }
+            hide_overflowing_button(actions.push(action_size, Align::Stretch), background_x)
+        };
+        self.toggle_rect = place_action(input.can_toggle);
+        self.inspector_rect = place_action(input.inspector.is_some());
+        self.toc_rect = place_action(input.can_toggle && input.toc_enabled);
+    }
+
     fn layout_text(&mut self, input: &TitleBarInput, dpi: f32, measure: &mut dyn TextMeasure) {
         self.displayed_name.clear();
         self.displayed_path.clear();
@@ -236,19 +278,11 @@ fn truncate_or_hide(
     }
 }
 
-fn next_action_rect(
-    next_right: &mut f32,
-    minimum_x: f32,
-    button_size: f32,
-    button_y: f32,
-    action_gap: f32,
-) -> Rect {
-    let button_x = *next_right - button_size;
-    *next_right = button_x - action_gap;
-    if button_size <= 0.0 || button_x < minimum_x {
+fn hide_overflowing_button(rect: Rect, minimum_x: f32) -> Rect {
+    if rect.w <= 0.0 || rect.x < minimum_x {
         return Rect::ZERO;
     }
-    Rect::new(button_x, button_y, button_size, button_size)
+    rect
 }
 
 impl Widget for TitleBarWidget {
@@ -257,67 +291,7 @@ impl Widget for TitleBarWidget {
         if let Some(input) = self.input.clone() {
             let dpi = ctx.dpi;
             let background_x = background_start(&input, rect.w);
-            let btn_size = (rect.h - 2.0 * ACTION_VERTICAL_INSET_LOGICAL * dpi).max(0.0);
-            let btn_y = ACTION_VERTICAL_INSET_LOGICAL * dpi;
-            let action_gap = ACTION_GAP_LOGICAL * dpi;
-            let mut next_action_right =
-                (rect.w - ACTION_HORIZONTAL_INSET_LOGICAL * dpi).clamp(0.0, rect.w.max(0.0));
-            self.window_button_rects = [Rect::ZERO; 3];
-            if matches!(input.window_chrome, WindowChrome::Custom { .. }) {
-                let button_width = WINDOW_BUTTON_WIDTH_LOGICAL * dpi;
-                for button_rect in self.window_button_rects.iter_mut().rev() {
-                    *button_rect = next_action_rect(
-                        &mut next_action_right,
-                        background_x,
-                        button_width,
-                        0.0,
-                        0.0,
-                    );
-                    button_rect.h = rect.h;
-                }
-                next_action_right -= action_gap;
-            }
-            self.hamburger_rect = if input.show_hamburger {
-                Rect::new(background_x, btn_y, btn_size, btn_size)
-            } else {
-                Rect::ZERO
-            };
-
-            if input.can_toggle {
-                self.toggle_rect = next_action_rect(
-                    &mut next_action_right,
-                    background_x,
-                    btn_size,
-                    btn_y,
-                    action_gap,
-                );
-            } else {
-                self.toggle_rect = Rect::ZERO;
-            }
-
-            if input.inspector.is_some() {
-                self.inspector_rect = next_action_rect(
-                    &mut next_action_right,
-                    background_x,
-                    btn_size,
-                    btn_y,
-                    action_gap,
-                );
-            } else {
-                self.inspector_rect = Rect::ZERO;
-            }
-
-            if input.can_toggle && input.toc_enabled {
-                self.toc_rect = next_action_rect(
-                    &mut next_action_right,
-                    background_x,
-                    btn_size,
-                    btn_y,
-                    action_gap,
-                );
-            } else {
-                self.toc_rect = Rect::ZERO;
-            }
+            self.layout_controls(&input, background_x, dpi);
 
             let text_x =
                 self.hamburger_rect.right().max(background_x) + TEXT_HORIZONTAL_INSET_LOGICAL * dpi;
@@ -699,23 +673,19 @@ impl Widget for TitleBarWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::measure::{NoopMeasure, TextMeasure};
     use crate::core::paint::{DrawCmd, DrawList};
     use crate::core::widget::{KeyCode, Modifiers, MouseButton};
     use crate::theme::Theme;
 
-    struct EstimatedMeasure;
+    use crate::test_support::{
+        CharWidthMeasure, WidgetDriver, default_theme, layout_context, layout_widget, paint_widget,
+        paint_with_shaper,
+    };
 
-    impl TextMeasure for EstimatedMeasure {
-        fn measure(&mut self, text: &str, font_size: f32) -> f32 {
-            text.chars()
-                .map(|character| crate::core::text_util::char_width(character, font_size))
-                .sum()
-        }
-    }
+    const TITLE_BAR_BOUNDS: Rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 36.0 };
 
     fn test_theme() -> Theme {
-        let mut t = crate::theme::test_theme();
+        let mut t = default_theme();
         t.editor.background = [0.1, 0.1, 0.1, 1.0];
         t.palette.text_muted = [0.8, 0.8, 0.8, 1.0];
         t.palette.border_subtle = [0.3, 0.3, 0.3, 1.0];
@@ -739,14 +709,31 @@ mod tests {
         }
     }
 
+    fn plain_file_input(path: &str, sidebar_width: f32) -> TitleBarInput {
+        TitleBarInput {
+            file_path: Some(PathBuf::from(path)),
+            sidebar_left: sidebar_width,
+            titlebar_x: sidebar_width,
+            can_toggle: false,
+            toggle_label: None,
+            ..test_title_bar_input()
+        }
+    }
+
+    fn markdown_input(toggle_label: &str, toggled: bool) -> TitleBarInput {
+        TitleBarInput {
+            file_path: Some(PathBuf::from("/test.md")),
+            toggle_label: Some(toggle_label.into()),
+            toggled,
+            ..test_title_bar_input()
+        }
+    }
+
     fn laid_out_title_bar(input: TitleBarInput) -> TitleBarWidget {
         let mut widget = TitleBarWidget::new();
         widget.set_input(input);
         let theme = test_theme();
-        let mut measure = NoopMeasure;
-        let mut layout_ctx =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
-        widget.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut layout_ctx);
+        layout_widget(&mut widget, TITLE_BAR_BOUNDS, &theme, 1.0);
         widget
     }
 
@@ -759,24 +746,11 @@ mod tests {
     ) -> TitleBarWidget {
         let mut widget = TitleBarWidget::new();
         widget.set_input(input);
-        let mut measure = EstimatedMeasure;
-        let mut layout_ctx = LayoutCtx { ui_measure: None, measure: &mut measure, theme, dpi };
-        widget.set_rect(Rect::new(0.0, 0.0, width, height), &mut layout_ctx);
+        widget.set_rect(
+            Rect::new(0.0, 0.0, width, height),
+            &mut layout_context(theme, &mut CharWidthMeasure, dpi),
+        );
         widget
-    }
-
-    fn paint_title_bar(widget: &TitleBarWidget, theme: &Theme, dpi: f32) -> DrawList {
-        let mut draw_list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().expect("测试环境必须能创建文字塑形器");
-        let mut paint_ctx = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut draw_list,
-            theme,
-            dpi,
-            shaper: Some(&mut shaper),
-        };
-        widget.paint(&mut paint_ctx);
-        draw_list
     }
 
     #[test]
@@ -798,7 +772,7 @@ mod tests {
             &theme,
         );
 
-        let draw_list = paint_title_bar(&widget, &theme, 1.0);
+        let draw_list = paint_with_shaper(&widget, &theme, 1.0);
         let clip_rect = draw_list
             .cmds
             .iter()
@@ -840,7 +814,7 @@ mod tests {
             &theme,
         );
 
-        let draw_list = paint_title_bar(&widget, &theme, 1.0);
+        let draw_list = paint_with_shaper(&widget, &theme, 1.0);
         let text_commands: Vec<_> = draw_list
             .cmds
             .iter()
@@ -897,13 +871,8 @@ mod tests {
 
                 let toggle = widget.toggle_rect;
                 let mut event_ctx = EventCtx::new(theme, dpi);
-                widget.on_event(
-                    &Event::MouseMove {
-                        px: toggle.x + toggle.w * 0.5,
-                        py: toggle.y + toggle.h * 0.5,
-                    },
-                    &mut event_ctx,
-                );
+                WidgetDriver::new(&mut widget, &mut event_ctx)
+                    .hover((toggle.x + toggle.w * 0.5, toggle.y + toggle.h * 0.5));
                 let mut draw_list = DrawList::new();
                 let mut context = PaintCtx::new(&mut draw_list, theme, dpi);
                 context.global_alpha = 0.5;
@@ -987,16 +956,7 @@ mod tests {
             1.0,
             &theme,
         );
-        let mut draw_list = DrawList::new();
-        let mut paint_ctx = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut draw_list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: None,
-        };
-
-        widget.paint(&mut paint_ctx);
+        let draw_list = paint_widget(&widget, &theme, 1.0);
 
         let icon_color = draw_list
             .cmds
@@ -1025,71 +985,28 @@ mod tests {
         let mut event_ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            widget.on_event(
-                &Event::MouseDown {
-                    px: rect.x + rect.w * 0.5,
-                    py: rect.y + rect.h * 0.5,
-                    button: MouseButton::Left,
-                },
-                &mut event_ctx,
-            ),
+            WidgetDriver::new(&mut widget, &mut event_ctx)
+                .mouse_down((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)),
             Some(WidgetAction::TitleBar(TitleBarAction::ToggleInspectorPanel))
         );
     }
 
     #[test]
     fn paint_without_input_emits_nothing() {
-        let w = TitleBarWidget::new();
-        let t = test_theme();
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        let mut w = w;
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
-        w.paint(&mut pc);
-        assert!(dl.cmds.is_empty());
+        let mut widget = TitleBarWidget::new();
+        let theme = test_theme();
+        layout_widget(&mut widget, TITLE_BAR_BOUNDS, &theme, 1.0);
+        assert!(paint_with_shaper(&widget, &theme, 1.0).cmds.is_empty());
     }
 
     #[test]
     fn paint_with_file_path_emits_background_text_divider() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/home/user/project/src/main.rs")),
-            unsaved_title: None,
-            sidebar_left: 220.0,
-            titlebar_x: 220.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/home/user/project/src/main.rs", 220.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let dl = paint_with_shaper(&w, &t, 1.0);
 
         // FillRect (bg) + clip + Text (filename) + Text (path) + unclip
         assert_eq!(dl.cmds.len(), 5);
@@ -1122,7 +1039,7 @@ mod tests {
             .expect("document title should show a tooltip");
         assert_eq!(tooltip.label, "未命名.md");
 
-        let draw_list = paint_title_bar(&widget, &theme, 1.0);
+        let draw_list = paint_with_shaper(&widget, &theme, 1.0);
         let painted_text: Vec<_> = draw_list
             .cmds
             .iter()
@@ -1138,9 +1055,7 @@ mod tests {
     fn hit_returns_true_within_rect() {
         let mut w = TitleBarWidget::new();
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         assert!(w.hit(600.0, 18.0));
         assert!(!w.hit(600.0, 40.0));
@@ -1149,35 +1064,11 @@ mod tests {
     #[test]
     fn paint_background_covers_full_width() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 220.0,
-            titlebar_x: 220.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 220.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let dl = paint_with_shaper(&w, &t, 1.0);
 
         // 背景应该覆盖整个宽度（从 0 到 rect.w）
         if let DrawCmd::FillRect { rect, .. } = &dl.cmds[0] {
@@ -1191,35 +1082,11 @@ mod tests {
     #[test]
     fn zero_size_rect_paints_nothing() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 0.0, 36.0), &mut lc);
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 0.0, 36.0), &t, 1.0);
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let dl = paint_with_shaper(&w, &t, 1.0);
         assert!(dl.cmds.is_empty());
     }
 
@@ -1241,56 +1108,26 @@ mod tests {
     #[test]
     fn on_event_mouse_move_inside_sets_default_cursor() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w.on_event(&Event::MouseMove { px: 600.0, py: 18.0 }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).hover((600.0, 18.0));
         assert!(result.is_some());
-        assert!(matches!(result.unwrap(), WidgetAction::Consumed));
+        assert!(matches!(result, Some(WidgetAction::Consumed)));
         assert_eq!(ctx.cursor_hint, Some(CursorIcon::Default));
     }
 
     #[test]
     fn on_event_mouse_move_outside_returns_none() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w.on_event(&Event::MouseMove { px: 600.0, py: 50.0 }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).hover((600.0, 50.0));
         assert!(result.is_none());
         assert!(ctx.cursor_hint.is_none());
     }
@@ -1298,117 +1135,52 @@ mod tests {
     #[test]
     fn on_event_mouse_down_consumes() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w.on_event(
-            &Event::MouseDown { px: 100.0, py: 18.0, button: MouseButton::Left },
-            &mut ctx,
-        );
+        let result = WidgetDriver::new(&mut w, &mut ctx).mouse_down((100.0, 18.0));
         assert!(result.is_some());
-        assert!(matches!(result.unwrap(), WidgetAction::TitleBar(TitleBarAction::DragWindow)));
+        assert!(matches!(result, Some(WidgetAction::TitleBar(TitleBarAction::DragWindow))));
         assert_eq!(ctx.cursor_hint, Some(CursorIcon::Default));
     }
 
     #[test]
     fn on_event_mouse_up_consumes() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w
-            .on_event(&Event::MouseUp { px: 100.0, py: 18.0, button: MouseButton::Left }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).mouse_up((100.0, 18.0));
         assert!(result.is_some());
-        assert!(matches!(result.unwrap(), WidgetAction::Consumed));
+        assert!(matches!(result, Some(WidgetAction::Consumed)));
     }
 
     #[test]
     fn on_event_wheel_consumes() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result =
-            w.on_event(&Event::Wheel { px: 600.0, py: 18.0, dx: 0.0, dy: -120.0 }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).scroll((600.0, 18.0), -120.0);
         assert!(result.is_some());
-        assert!(matches!(result.unwrap(), WidgetAction::Consumed));
+        assert!(matches!(result, Some(WidgetAction::Consumed)));
     }
 
     #[test]
     fn on_event_key_down_returns_none() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w.on_event(&Event::KeyDown(KeyCode::Char('a'), Modifiers::NONE), &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('a'), Modifiers::NONE);
         assert!(result.is_none());
     }
 
@@ -1418,20 +1190,7 @@ mod tests {
     fn set_input_stores_file_path() {
         let mut w = TitleBarWidget::new();
         assert!(w.input.is_none());
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/home/user/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 220.0,
-            titlebar_x: 220.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/home/user/test.rs", 220.0));
         assert!(w.input.is_some());
         assert_eq!(
             w.input.as_ref().unwrap().file_path.as_ref().unwrap().to_str().unwrap(),
@@ -1444,48 +1203,18 @@ mod tests {
     #[test]
     fn toggle_rect_zero_for_non_md() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
         assert_eq!(w.toggle_rect, Rect::ZERO, "non-md file should have no toggle");
     }
 
     #[test]
     fn toggle_rect_nonzero_for_md() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
         assert!(w.toggle_rect.w > 0.0, "md file should have toggle button");
         assert!(w.toggle_rect.x > 0.0, "toggle should be right-aligned");
     }
@@ -1493,24 +1222,9 @@ mod tests {
     #[test]
     fn toggle_rect_is_square() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
         assert!(w.toggle_rect.w > 0.0);
         assert!(
             (w.toggle_rect.w - w.toggle_rect.h).abs() < 0.01,
@@ -1523,30 +1237,14 @@ mod tests {
     #[test]
     fn toggle_click_emits_action() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
         let cx = w.toggle_rect.x + w.toggle_rect.w * 0.5;
         let cy = w.toggle_rect.y + w.toggle_rect.h * 0.5;
-        let result =
-            w.on_event(&Event::MouseDown { px: cx, py: cy, button: MouseButton::Left }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).mouse_down((cx, cy));
         assert!(result.is_some(), "click on toggle should emit action");
         assert_eq!(result.unwrap(), WidgetAction::TitleBar(TitleBarAction::ToggleView));
     }
@@ -1554,24 +1252,9 @@ mod tests {
     #[test]
     fn toggle_right_click_does_not_emit_action() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
         let cx = w.toggle_rect.x + w.toggle_rect.w * 0.5;
@@ -1585,30 +1268,12 @@ mod tests {
     #[test]
     fn toggle_click_outside_toggle_returns_consumed() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
-        let result = w.on_event(
-            &Event::MouseDown { px: 10.0, py: 18.0, button: MouseButton::Left },
-            &mut ctx,
-        );
+        let result = WidgetDriver::new(&mut w, &mut ctx).mouse_down((10.0, 18.0));
         assert!(result.is_some(), "click inside title bar should consume");
         assert_eq!(result.unwrap(), WidgetAction::TitleBar(TitleBarAction::DragWindow));
     }
@@ -1616,29 +1281,14 @@ mod tests {
     #[test]
     fn toggle_hover_sets_pointer_cursor() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let mut ctx = EventCtx::new(&t, 1.0);
         let cx = w.toggle_rect.x + w.toggle_rect.w * 0.5;
         let cy = w.toggle_rect.y + w.toggle_rect.h * 0.5;
-        let result = w.on_event(&Event::MouseMove { px: cx, py: cy }, &mut ctx);
+        let result = WidgetDriver::new(&mut w, &mut ctx).hover((cx, cy));
         assert!(result.is_some(), "hover on toggle should consume event");
         assert_eq!(ctx.cursor_hint, Some(CursorIcon::Pointer));
     }
@@ -1646,35 +1296,11 @@ mod tests {
     #[test]
     fn paint_md_preview_emits_eye_icon() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: true,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", true));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let dl = paint_with_shaper(&w, &t, 1.0);
 
         assert!(dl.cmds.len() > 5, "preview should have eye icon, got {}", dl.cmds.len());
     }
@@ -1682,35 +1308,11 @@ mod tests {
     #[test]
     fn paint_md_edit_emits_eye_icon() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
-        let mut dl = DrawList::new();
-        let mut shaper = shaping::Shaper::new().unwrap();
-        let mut pc = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        w.paint(&mut pc);
+        let dl = paint_with_shaper(&w, &t, 1.0);
 
         assert!(dl.cmds.len() > 5, "edit mode should have eye icon, got {}", dl.cmds.len());
     }
@@ -1718,62 +1320,16 @@ mod tests {
     #[test]
     fn eye_icon_color_differs_between_preview_and_edit() {
         let mut w1 = TitleBarWidget::new();
-        w1.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: true,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w1.set_input(markdown_input("预览", true));
         let mut w2 = TitleBarWidget::new();
-        w2.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w2.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w1.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
-        w2.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w1, TITLE_BAR_BOUNDS, &t, 1.0);
+        layout_widget(&mut w2, TITLE_BAR_BOUNDS, &t, 1.0);
 
-        let mut dl1 = DrawList::new();
-        let mut shaper1 = shaping::Shaper::new().unwrap();
-        let mut pc1 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl1,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper1),
-        };
-        w1.paint(&mut pc1);
+        let dl1 = paint_with_shaper(&w1, &t, 1.0);
 
-        let mut dl2 = DrawList::new();
-        let mut shaper2 = shaping::Shaper::new().unwrap();
-        let mut pc2 = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut dl2,
-            theme: &t,
-            dpi: 1.0,
-            shaper: Some(&mut shaper2),
-        };
-        w2.paint(&mut pc2);
+        let dl2 = paint_with_shaper(&w2, &t, 1.0);
 
         assert_eq!(dl1.cmds.len(), dl2.cmds.len());
         let triangles1: Vec<_> =
@@ -1791,24 +1347,9 @@ mod tests {
     #[test]
     fn tooltip_returns_preview_label_for_edit_mode() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览 ⌘⇧M".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览 ⌘⇧M", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let cx = w.toggle_rect.x + w.toggle_rect.w * 0.5;
         let cy = w.toggle_rect.y + w.toggle_rect.h * 0.5;
@@ -1820,24 +1361,9 @@ mod tests {
     #[test]
     fn tooltip_returns_edit_label_for_preview_mode() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: true,
-            toggle_label: Some("编辑 ⌘⇧M".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("编辑 ⌘⇧M", true));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let cx = w.toggle_rect.x + w.toggle_rect.w * 0.5;
         let cy = w.toggle_rect.y + w.toggle_rect.h * 0.5;
@@ -1849,24 +1375,9 @@ mod tests {
     #[test]
     fn tooltip_returns_none_outside_toggle() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.md")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: true,
-            toggled: false,
-            toggle_label: Some("预览".into()),
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(markdown_input("预览", false));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let hint = w.tooltip_at(10.0, 18.0);
         assert!(hint.is_none());
@@ -1875,24 +1386,9 @@ mod tests {
     #[test]
     fn tooltip_returns_none_for_non_md() {
         let mut w = TitleBarWidget::new();
-        w.set_input(TitleBarInput {
-            file_path: Some(PathBuf::from("/test.rs")),
-            unsaved_title: None,
-            sidebar_left: 0.0,
-            titlebar_x: 0.0,
-            can_toggle: false,
-            toggled: false,
-            toggle_label: None,
-            toc_visible: false,
-            toc_enabled: false,
-            inspector: None,
-            window_chrome: WindowChrome::Native,
-            show_hamburger: false,
-        });
+        w.set_input(plain_file_input("/test.rs", 0.0));
         let t = test_theme();
-        let mut m = NoopMeasure;
-        let mut lc = LayoutCtx { ui_measure: None, measure: &mut m, theme: &t, dpi: 1.0 };
-        w.set_rect(Rect::new(0.0, 0.0, 1200.0, 36.0), &mut lc);
+        layout_widget(&mut w, TITLE_BAR_BOUNDS, &t, 1.0);
 
         let hint = w.tooltip_at(1180.0, 18.0);
         assert!(hint.is_none());
@@ -1927,28 +1423,51 @@ mod tests {
             TitleBarAction::CloseWindow,
         ];
         for (rect, action) in widget.window_button_rects.into_iter().zip(expected) {
-            let result = widget.on_event(
-                &Event::MouseDown {
-                    px: rect.x + rect.w * 0.5,
-                    py: rect.y + rect.h * 0.5,
-                    button: MouseButton::Left,
-                },
-                &mut context,
-            );
+            let result = WidgetDriver::new(&mut widget, &mut context)
+                .mouse_down((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
             assert_eq!(result, Some(WidgetAction::TitleBar(action)));
         }
         let hamburger = widget.hamburger_rect;
         assert_eq!(
-            widget.on_event(
-                &Event::MouseDown {
-                    px: hamburger.x + hamburger.w * 0.5,
-                    py: hamburger.y + hamburger.h * 0.5,
-                    button: MouseButton::Left,
-                },
-                &mut context,
-            ),
+            WidgetDriver::new(&mut widget, &mut context)
+                .mouse_down((hamburger.x + hamburger.w * 0.5, hamburger.y + hamburger.h * 0.5)),
             Some(WidgetAction::TitleBar(TitleBarAction::ToggleSidebar))
         );
+    }
+
+    #[test]
+    fn trailing_layout_clips_custom_window_buttons_without_changing_their_width() {
+        let theme = test_theme();
+        for dpi in [1.0, 1.5, 2.0] {
+            let button_width = WINDOW_BUTTON_WIDTH_LOGICAL * dpi;
+            let width = 2.0 * button_width + ACTION_HORIZONTAL_INSET_LOGICAL * dpi;
+            let height = title_bar_height(dpi);
+            let widget = laid_out_title_bar_at(
+                TitleBarInput {
+                    window_chrome: WindowChrome::Custom { maximized: false },
+                    toc_enabled: true,
+                    inspector: Some(InspectorButtonInput { panel_visible: false }),
+                    ..test_title_bar_input()
+                },
+                width,
+                height,
+                dpi,
+                &theme,
+            );
+
+            assert_eq!(
+                widget.window_button_rects,
+                [
+                    Rect::new(0.0, 0.0, 0.0, height),
+                    Rect::new(0.0, 0.0, button_width, height),
+                    Rect::new(button_width, 0.0, button_width, height),
+                ]
+            );
+            assert_eq!(
+                [widget.toc_rect, widget.inspector_rect, widget.toggle_rect],
+                [Rect::ZERO; 3]
+            );
+        }
     }
 
     #[test]

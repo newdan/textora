@@ -1,6 +1,7 @@
 //! Button Widget — icon + optional text label.
 //! Icon and text are both optional; whichever is set gets drawn.
 
+use crate::core::interactive::{ControlPointer, PointerRelease, focus_on_press, paint_focus_ring};
 use crate::core::text_layout::UiTextLayout;
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
@@ -28,10 +29,9 @@ pub struct Button {
     text: Option<String>,
     accessibility_label: Option<String>,
     style: ButtonStyle,
-    hovered: bool,
+    pointer: ControlPointer,
     enabled: bool,
     focused: bool,
-    pressed: bool,
     selected: bool,
 }
 
@@ -45,10 +45,9 @@ impl Button {
             text: None,
             accessibility_label: None,
             style,
-            hovered: false,
+            pointer: ControlPointer::default(),
             enabled: true,
             focused: false,
-            pressed: false,
             selected: false,
         }
     }
@@ -71,9 +70,8 @@ impl Button {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.hovered = false;
+            self.pointer = ControlPointer::default();
             self.focused = false;
-            self.pressed = false;
         }
     }
     pub fn set_icon_size(&mut self, sz: f32) {
@@ -91,9 +89,9 @@ impl Button {
             ButtonVisualState::Disabled
         } else if self.selected {
             ButtonVisualState::Selected
-        } else if self.pressed {
+        } else if self.pointer.pressed.is_some() {
             ButtonVisualState::Pressed
-        } else if self.hovered {
+        } else if self.pointer.hovered.is_some() {
             ButtonVisualState::Hovered
         } else {
             ButtonVisualState::Normal
@@ -108,22 +106,13 @@ impl Widget for Button {
 
     fn paint(&self, ctx: &mut PaintCtx) {
         let dpi = ctx.dpi;
-        let metrics = ctx.theme.control_metrics();
-        let alpha = ctx.global_alpha;
         let corner_radius = self.style.corner_radius_logical * dpi;
         let fg = self.style.paint(ctx, self.rect, self.visual_state());
         let font_size = self.style.font_size_logical * dpi;
         let icon_size = self.icon_size_logical * dpi;
         let pad_x = self.style.pad_x_logical * dpi;
         if self.focused && self.enabled {
-            let mut focus_ring = ctx.theme.application_theme().focus_ring;
-            focus_ring[3] *= alpha;
-            ctx.list.stroke_rounded(
-                self.rect,
-                focus_ring,
-                corner_radius,
-                metrics.focus_ring_width_logical * dpi,
-            );
+            paint_focus_ring(ctx, self.rect, corner_radius);
         }
 
         let icon_gap = ButtonMetrics::ICON_GAP * dpi;
@@ -221,52 +210,27 @@ impl Widget for Button {
             return None;
         }
         match ev {
-            Event::MouseMove { px, py } => {
-                let inside = self.rect.contains(*px, *py);
-                if inside {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                if inside != self.hovered {
-                    self.hovered = inside;
-                    Some(WidgetAction::Consumed)
-                } else {
-                    None
-                }
-            }
-            Event::PointerLeave => {
-                std::mem::take(&mut self.hovered).then_some(WidgetAction::Consumed)
-            }
-            Event::MouseDown { px, py, button: MouseButton::Left } => {
-                if self.rect.contains(*px, *py) {
-                    self.pressed = true;
-                    if self.focused {
-                        Some(WidgetAction::Consumed)
-                    } else {
-                        Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
-                    }
-                } else {
-                    None
-                }
+            Event::MouseMove { px, py } => self
+                .pointer
+                .update_hover(self.rect.contains(*px, *py).then_some(()), ctx)
+                .then_some(WidgetAction::Consumed),
+            Event::PointerLeave => self.pointer.leave(),
+            Event::MouseDown { px, py, button: MouseButton::Left }
+                if self.rect.contains(*px, *py) =>
+            {
+                self.pointer.pressed = Some(());
+                Some(focus_on_press(self.id, self.focused))
             }
             Event::MouseUp { px, py, button: MouseButton::Left } => {
-                if !self.pressed {
-                    return None;
-                }
-
-                self.pressed = false;
-                let released_inside = self.rect.contains(*px, *py);
-                self.hovered = released_inside;
-                if released_inside && self.enabled {
-                    Some(WidgetAction::Control(ControlAction::Activated { id: self.id }))
-                } else {
-                    Some(WidgetAction::Consumed)
+                match self.pointer.release_at(self.rect.contains(*px, *py).then_some(())) {
+                    PointerRelease::Activated(()) => {
+                        Some(WidgetAction::Control(ControlAction::Activated { id: self.id }))
+                    }
+                    PointerRelease::Cancelled => Some(WidgetAction::Consumed),
+                    PointerRelease::Uncaptured => None,
                 }
             }
-            Event::InteractionCancel => {
-                let interaction_changed =
-                    std::mem::take(&mut self.hovered) | std::mem::take(&mut self.pressed);
-                interaction_changed.then_some(WidgetAction::Consumed)
-            }
+            Event::InteractionCancel => self.pointer.cancel(),
             Event::KeyDown(key, modifiers)
                 if self.enabled
                     && self.focused
@@ -283,7 +247,7 @@ impl Widget for Button {
     }
 
     fn is_capturing(&self) -> bool {
-        self.pressed
+        self.pointer.pressed.is_some()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -667,10 +631,10 @@ mod tests {
         let mut ec = EventCtx::new(&theme, 1.0);
         // Enter
         b.on_event(&Event::MouseMove { px: 50.0, py: 14.0 }, &mut ec);
-        assert!(b.hovered);
+        assert!(b.pointer.hovered.is_some());
         // Exit
         b.on_event(&Event::MouseMove { px: 200.0, py: 200.0 }, &mut ec);
-        assert!(!b.hovered);
+        assert!(b.pointer.hovered.is_none());
     }
 
     #[test]
@@ -774,7 +738,7 @@ mod tests {
             button.on_event(&Event::PointerLeave, &mut event_ctx),
             Some(WidgetAction::Consumed)
         );
-        assert!(!button.hovered);
+        assert!(button.pointer.hovered.is_none());
         assert!(button.is_capturing());
 
         assert_eq!(

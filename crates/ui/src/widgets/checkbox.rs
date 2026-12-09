@@ -1,10 +1,11 @@
 use std::any::Any;
 
+use crate::core::interactive::{ControlPointer, apply_alpha, blend_color, control_alpha, toggle};
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, Event, EventCtx, KeyCode, LayoutCtx, MouseButton,
-    PaintCtx, Rect, Widget, WidgetAction,
+    AccessibilityNode, AccessibilityRole, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget,
+    WidgetAction,
 };
 
 const CHECKBOX_BORDER_WIDTH_LOGICAL: f32 = 1.0;
@@ -13,7 +14,6 @@ const CHECK_MARK_START_RATIO: [f32; 2] = [0.14, 0.52];
 const CHECK_MARK_MIDDLE_RATIO: [f32; 2] = [0.38, 0.76];
 const CHECK_MARK_END_RATIO: [f32; 2] = [0.84, 0.22];
 const CHECK_MARK_THICKNESS_RATIO: f32 = 0.14;
-const DISABLED_ALPHA_FACTOR: f32 = 0.5;
 const SURFACE_HOVER_BLEND: f32 = 0.08;
 const BORDER_HOVER_BLEND: f32 = 0.22;
 
@@ -23,8 +23,7 @@ pub struct Checkbox {
     checked: bool,
     enabled: bool,
     focused: bool,
-    hovered: bool,
-    pressed: bool,
+    pointer: ControlPointer,
     accessibility_label: Option<String>,
 }
 
@@ -36,8 +35,7 @@ impl Checkbox {
             checked,
             enabled: true,
             focused: false,
-            hovered: false,
-            pressed: false,
+            pointer: ControlPointer::default(),
             accessibility_label: None,
         }
     }
@@ -58,8 +56,7 @@ impl Checkbox {
         self.enabled = enabled;
         if !enabled {
             self.focused = false;
-            self.hovered = false;
-            self.pressed = false;
+            self.pointer = ControlPointer::default();
         }
     }
 
@@ -67,38 +64,33 @@ impl Checkbox {
         self.accessibility_label = label;
     }
 
-    fn toggle_action(&mut self) -> WidgetAction {
-        self.checked = !self.checked;
-        WidgetAction::Control(ControlAction::Toggled { id: self.id, checked: self.checked })
-    }
-
     fn outline_color(&self, ctx: &PaintCtx) -> [f32; 4] {
         let application = ctx.theme.application_theme();
         let base_color =
             if self.focused { application.focus_ring } else { application.control_border };
-        let color = if self.hovered && !self.focused {
+        let color = if self.pointer.hovered.is_some() && !self.focused {
             blend_color(base_color, application.text_primary, BORDER_HOVER_BLEND)
         } else {
             base_color
         };
-        apply_alpha(color, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
     }
 
     fn surface_color(&self, ctx: &PaintCtx) -> [f32; 4] {
         let application = ctx.theme.application_theme();
         let base_color =
             if self.checked { application.accent } else { application.control_surface };
-        let color = if self.hovered {
+        let color = if self.pointer.hovered.is_some() {
             blend_color(base_color, application.text_primary, SURFACE_HOVER_BLEND)
         } else {
             base_color
         };
-        apply_alpha(color, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
     }
 
     fn check_icon_color(&self, ctx: &PaintCtx) -> [f32; 4] {
         let application = ctx.theme.application_theme();
-        apply_alpha(application.on_accent, ctx.global_alpha * self.alpha_factor())
+        apply_alpha(application.on_accent, control_alpha(ctx.global_alpha, self.enabled))
     }
 
     fn check_icon_rect(&self, dpi: f32) -> Rect {
@@ -109,10 +101,6 @@ impl Checkbox {
             (self.rect.w - inset * 2.0).max(0.0),
             (self.rect.h - inset * 2.0).max(0.0),
         )
-    }
-
-    fn alpha_factor(&self) -> f32 {
-        if self.enabled { 1.0 } else { DISABLED_ALPHA_FACTOR }
     }
 }
 
@@ -134,20 +122,6 @@ fn draw_check_mark(ctx: &mut PaintCtx, icon_rect: Rect, color: [f32; 4]) {
     ctx.list.fill_triangle(start_offset, middle_offset, middle, color);
     ctx.list.fill_triangle(middle, middle_offset, end, color);
     ctx.list.fill_triangle(middle_offset, end_offset, end, color);
-}
-
-fn blend_color(base: [f32; 4], target: [f32; 4], factor: f32) -> [f32; 4] {
-    [
-        base[0] + (target[0] - base[0]) * factor,
-        base[1] + (target[1] - base[1]) * factor,
-        base[2] + (target[2] - base[2]) * factor,
-        base[3] + (target[3] - base[3]) * factor,
-    ]
-}
-
-fn apply_alpha(mut color: [f32; 4], alpha: f32) -> [f32; 4] {
-    color[3] *= alpha;
-    color
 }
 
 impl Widget for Checkbox {
@@ -227,7 +201,7 @@ impl Widget for Checkbox {
                 Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
             }
             AccessibilityAction::Activate | AccessibilityAction::Toggle => {
-                Some(self.toggle_action())
+                Some(toggle(self.id, &mut self.checked))
             }
             _ => None,
         }
@@ -238,66 +212,11 @@ impl Widget for Checkbox {
             return None;
         }
 
-        match ev {
-            Event::MouseMove { px, py } => {
-                let inside = self.hit(*px, *py);
-                if inside {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                if inside != self.hovered {
-                    self.hovered = inside;
-                    return Some(WidgetAction::Consumed);
-                }
-                None
-            }
-            Event::PointerLeave => {
-                std::mem::take(&mut self.hovered).then_some(WidgetAction::Consumed)
-            }
-            Event::MouseDown { px, py, button: MouseButton::Left } => {
-                let inside = self.hit(*px, *py);
-                self.hovered = inside;
-                if !inside {
-                    self.pressed = false;
-                    return None;
-                }
-                self.pressed = true;
-                ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                if !self.focused {
-                    return Some(WidgetAction::Control(ControlAction::FocusRequested {
-                        id: self.id,
-                    }));
-                }
-                Some(WidgetAction::Consumed)
-            }
-            Event::MouseUp { px, py, button: MouseButton::Left } => {
-                let inside = self.hit(*px, *py);
-                self.hovered = inside;
-                if inside {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                }
-                let was_pressed = self.pressed;
-                self.pressed = false;
-                if !was_pressed || !inside {
-                    return None;
-                }
-                Some(self.toggle_action())
-            }
-            Event::InteractionCancel => {
-                let interaction_changed =
-                    std::mem::take(&mut self.hovered) | std::mem::take(&mut self.pressed);
-                interaction_changed.then_some(WidgetAction::Consumed)
-            }
-            Event::KeyDown(KeyCode::Char(' '), modifiers)
-                if self.focused && *modifiers == crate::core::Modifiers::NONE =>
-            {
-                Some(self.toggle_action())
-            }
-            _ => None,
-        }
+        self.pointer.on_toggle_event(ev, ctx, self.rect, self.id, self.focused, &mut self.checked)
     }
 
     fn is_capturing(&self) -> bool {
-        self.pressed
+        self.pointer.pressed.is_some()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -325,7 +244,7 @@ mod tests {
             let theme = crate::theme::Theme::from_definition(&definition);
             for hovered in [false, true] {
                 let mut checkbox = Checkbox::new(WidgetId(91), true);
-                checkbox.hovered = hovered;
+                checkbox.pointer.hovered = hovered.then_some(());
                 let mut draw_list = DrawList::new();
                 let context = PaintCtx::new(&mut draw_list, &theme, 1.0);
                 let mark_luminance = luminance(checkbox.check_icon_color(&context));
@@ -350,7 +269,7 @@ mod tests {
             let theme = crate::theme::Theme::from_definition(&definition);
             let idle = Checkbox::new(WidgetId(93), true);
             let mut hovered = Checkbox::new(WidgetId(94), true);
-            hovered.hovered = true;
+            hovered.pointer.hovered = Some(());
             let mut draw_list = DrawList::new();
             let context = PaintCtx::new(&mut draw_list, &theme, 1.0);
 
@@ -365,7 +284,8 @@ mod tests {
     use crate::core::measure::NoopMeasure;
     use crate::core::widget::{LayoutCtx, Modifiers};
     use crate::core::{
-        DrawCmd, DrawList, Event, EventCtx, KeyCode, PaintCtx, Rect, Widget, WidgetAction,
+        DrawCmd, DrawList, Event, EventCtx, KeyCode, MouseButton, PaintCtx, Rect, Widget,
+        WidgetAction,
     };
 
     fn focused_checkbox(id: WidgetId, checked: bool) -> Checkbox {
@@ -607,7 +527,7 @@ mod tests {
         assert_eq!(mouse_down(&mut checkbox, true), Some(WidgetAction::Consumed));
         assert!(checkbox.is_capturing());
         assert_eq!(checkbox.on_event(&Event::PointerLeave, &mut ctx), Some(WidgetAction::Consumed));
-        assert!(!checkbox.hovered);
+        assert!(checkbox.pointer.hovered.is_none());
         assert!(checkbox.is_capturing());
 
         assert_eq!(

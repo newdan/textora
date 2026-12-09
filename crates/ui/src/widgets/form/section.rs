@@ -1,3 +1,4 @@
+use crate::core::stack::{Align, Stack};
 use std::any::Any;
 use std::borrow::Cow;
 use std::time::Instant;
@@ -312,12 +313,11 @@ impl Widget for FormSection {
         let content_height = self.rows_height_px(ctx.dpi);
         self.content_rect = Rect::new(0.0, cursor_y, self.rect.w, content_height);
 
-        let mut row_y = self.content_rect.y;
+        let mut rows = Stack::Vertical.cursor(self.content_rect, row_gap);
         for row in &mut self.rows {
-            let row_rect = Rect::new(0.0, row_y, self.content_rect.w, row_height);
+            let row_rect = rows.push(row_height, Align::Stretch);
             row.set_rect(Rect::new(0.0, 0.0, row_rect.w, row_rect.h), ctx);
             self.row_rects.push(row_rect);
-            row_y += row_height + row_gap;
         }
     }
 

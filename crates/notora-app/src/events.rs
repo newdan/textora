@@ -1,20 +1,17 @@
 //! notora 产品事件与 editor runtime 输入门控。
 
-use appkit_shell::ShellEvent;
 use appkit_shell::canvas_viewport::{
     CanvasWheelDelta, CanvasWheelMode, canvas_pinch_viewport_action, canvas_wheel_viewport_action,
 };
 use appkit_shell::editor_runtime::input_latency::InputEventKind;
 use appkit_shell::editor_runtime::{EditorFocus, EditorInputContext};
-use appkit_shell::frame_pacer::{FrameRequest, input_frame_request};
-use appkit_shell::window_input::{scroll_delta_pixels, ui_modifiers, winit_key_to_keycode};
-use winit::application::ApplicationHandler;
-use winit::event::{
-    ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
-};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use appkit_shell::frame_pacer::FrameRequest;
+use appkit_shell::window_input::scroll_delta_pixels;
+use appkit_shell::{DesktopAppDelegate, ShellEvent};
+use std::time::Instant;
+use winit::event::{Ime, KeyEvent, MouseScrollDelta};
+use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
-use winit::window::WindowId;
 
 use crate::NotoraApp;
 use crate::action::NotoraAction;
@@ -29,14 +26,6 @@ fn canvas_wheel_action(
 ) -> Option<appkit_shell::canvas_viewport::CanvasViewportAction> {
     use ui::canvas::CanvasPoint;
 
-    let delta = match delta {
-        MouseScrollDelta::LineDelta(horizontal_delta, vertical_delta) => {
-            CanvasWheelDelta::Lines(CanvasPoint::new(horizontal_delta, vertical_delta))
-        }
-        MouseScrollDelta::PixelDelta(position) => {
-            CanvasWheelDelta::Pixels(CanvasPoint::new(position.x as f32, position.y as f32))
-        }
-    };
     let mode = if modifiers.super_key() || modifiers.control_key() {
         CanvasWheelMode::Zoom
     } else if modifiers.shift_key() {
@@ -45,7 +34,7 @@ fn canvas_wheel_action(
         CanvasWheelMode::Pan
     };
     canvas_wheel_viewport_action(
-        delta,
+        CanvasWheelDelta::from(delta),
         mode,
         CanvasPoint::new(pointer_position.0, pointer_position.1),
     )
@@ -70,44 +59,18 @@ pub fn editor_input_context(state: &NotoraState, window_focused: bool) -> Editor
     }
 }
 
-impl ApplicationHandler<ShellEvent> for NotoraApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.handle_resumed(event_loop);
-    }
+impl DesktopAppDelegate for NotoraApp {
+    type InputFrameState = ();
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ShellEvent) {
-        self.handle_user_event(event_loop, event);
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        self.handle_window_event(event_loop, window_id, event);
-    }
-
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        self.stop_frame_pacing();
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.handle_about_to_wait(event_loop);
-    }
-}
-
-impl NotoraRuntime {
-    fn handle_resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn on_resume(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.resume(event_loop) {
             eprintln!("notora window initialization failed: {error}");
             event_loop.exit();
         }
     }
 
-    fn handle_user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellEvent) {
+    fn on_user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellEvent) {
         match event {
-            ShellEvent::DisplayTick => self.present_on_display_tick(),
             ShellEvent::ProductWake => self.drain_product_events(),
             ShellEvent::SaveResultsReady => {
                 self.drain_runtime_save_completions();
@@ -116,165 +79,122 @@ impl NotoraRuntime {
             ShellEvent::StartBackgroundServices
             | ShellEvent::ReshapeResultsReady
             | ShellEvent::FileSafetyResultsReady => self.request_window_redraw(),
-            ShellEvent::Accessibility(_) => {}
+            ShellEvent::Accessibility(_) | ShellEvent::DisplayTick => {}
         }
     }
 
-    fn handle_window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let request = input_frame_request(&event, self.editor_pointer_is_captured());
-        self.route_window_event(event_loop, event);
-        if let Some(request) = request
-            && self.take_redraw_request()
-        {
-            self.request_paced_frame(request);
-        }
+    fn pointer_is_captured(&self) -> bool {
+        self.editor_pointer_is_captured()
     }
 
-    fn route_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
-        let input_started_at = self.input_latency_started_at();
-        if matches!(&event, WindowEvent::Focused(false) | WindowEvent::Ime(Ime::Disabled)) {
-            self.cancel_pending_preedit_measurement();
-        }
-        match event {
-            WindowEvent::CloseRequested => {
-                self.shutdown();
-                event_loop.exit();
-            }
-            WindowEvent::Resized(size) => self.resize_window(size.width, size.height),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.set_scale_factor(scale_factor)
-            }
-            WindowEvent::Focused(focused) => self.set_window_focused(focused),
-            WindowEvent::Occluded(occluded) => self.set_window_occluded(occluded),
-            WindowEvent::ThemeChanged(system_appearance) if self.follows_system_theme() => {
-                self.rebuild_theme_for_system_appearance(system_appearance);
-            }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.editor_runtime_mut().set_input_modifiers(modifiers.state());
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let (px, py) = (position.x as f32, position.y as f32);
-                self.set_pointer_position(px, py);
-                let pointer_event = ui::Event::MouseMove { px, py };
-                if !self.route_window_frame_event(&pointer_event, event_loop) {
-                    self.route_pointer_event(&pointer_event);
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.route_window_frame_event(&ui::Event::PointerLeave, event_loop);
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some(button) = map_mouse_button(button) else {
-                    return;
-                };
-                let (px, py) = self.pointer_position();
-                let product_event = match state {
-                    ElementState::Pressed => ui::Event::MouseDown { px, py, button },
-                    ElementState::Released => ui::Event::MouseUp { px, py, button },
-                };
-                if !self.route_window_frame_event(&product_event, event_loop) {
-                    self.route_pointer_event(&product_event);
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (px, py) = self.pointer_position();
-                let (dx, dy) = scroll_delta_pixels(&delta, self.shell_layout().dpi * 16.0);
-                if self.route_window_frame_event(&ui::Event::Wheel { dx, dy, px, py }, event_loop) {
-                    return;
-                }
-                let product_consumed =
-                    self.route_product_event(&ui::Event::Wheel { dx, dy, px, py });
-                if product_consumed {
-                    return;
-                }
-                let modifiers = self.editor_runtime_mut().input_modifiers();
-                if let Some(action) = canvas_wheel_action(delta, modifiers, (px, py))
-                    && self.apply_canvas_viewport_action_at(px, py, action)
-                {
-                    return;
-                }
-                self.scroll_editor(px, py, -dy);
-            }
-            WindowEvent::PinchGesture { delta, .. } => {
-                let (px, py) = self.pointer_position();
-                if let Some(action) = canvas_pinch_action(delta, (px, py)) {
-                    let _ = self.apply_canvas_viewport_action_at(px, py, action);
-                }
-            }
-            WindowEvent::DroppedFile(path) => {
-                self.receive_system_open_paths(vec![path]);
-            }
-            WindowEvent::Ime(event) => {
-                let kind = match &event {
-                    Ime::Preedit(..) => InputEventKind::ImePreedit,
-                    Ime::Commit(..) => InputEventKind::ImeCommit,
-                    Ime::Enabled | Ime::Disabled => {
-                        self.handle_ime_input(event);
-                        return;
-                    }
-                };
-                self.measure_editor_input(input_started_at, kind, |runtime| {
-                    runtime.handle_ime_input(event);
-                });
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let Some(key_code) =
-                    winit_key_to_keycode(&event.logical_key, event.text.as_deref())
-                else {
-                    return;
-                };
-                let modifiers = ui_modifiers(self.editor_runtime_mut().input_modifiers());
-                self.measure_editor_input(input_started_at, InputEventKind::Key, |runtime| {
-                    runtime.handle_key_input(key_code, modifiers, Some(event.physical_key));
-                });
-            }
-            WindowEvent::RedrawRequested => self.request_paced_frame(FrameRequest::Immediate),
-            _ => {}
-        }
+    fn input_frame_state(&self) -> Self::InputFrameState {}
+
+    fn input_needs_frame(&mut self, (): Self::InputFrameState) -> bool {
+        self.take_redraw_request()
     }
 
-    fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn editor(&mut self) -> &mut appkit_shell::editor_runtime::EditorRuntime {
+        self.editor_runtime_mut()
+    }
+    fn prepare_wait(&mut self) -> Option<FrameRequest> {
         self.process_due_scheduled_work();
-        if self.take_redraw_request() {
-            self.request_paced_frame(FrameRequest::Deferred);
-        }
-        self.present_on_display_tick();
-        event_loop.set_control_flow(
-            self.next_deadline().map(ControlFlow::WaitUntil).unwrap_or(ControlFlow::Wait),
-        );
+        self.take_redraw_request().then_some(FrameRequest::Deferred)
     }
-    fn request_paced_frame(&mut self, request: FrameRequest) {
-        if self.paced_frame_requested(request) {
-            self.present_paced_frame();
+    fn next_wake(&self) -> Option<Instant> {
+        self.next_deadline()
+    }
+    fn input_started_at(&self) -> Option<Instant> {
+        self.input_latency_started_at()
+    }
+    fn cancel_preedit_measurement(&mut self) {
+        self.cancel_pending_preedit_measurement();
+    }
+    fn close_requested(&mut self, el: &ActiveEventLoop) {
+        self.shutdown();
+        el.exit();
+    }
+    fn resized(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        self.resize_window(size.width, size.height);
+    }
+    fn scale_changed(&mut self, scale: f64) {
+        self.set_scale_factor(scale);
+    }
+    fn focus_changed(&mut self, focused: bool) {
+        self.set_window_focused(focused);
+    }
+    fn occluded(&mut self, occluded: bool) {
+        self.set_window_occluded(occluded);
+    }
+    fn system_theme_changed(&mut self, theme: winit::window::Theme) {
+        if self.follows_system_theme() {
+            self.rebuild_theme_for_system_appearance(theme);
         }
     }
-
-    fn present_on_display_tick(&mut self) {
-        if self.frame_due_on_tick() {
-            self.present_paced_frame();
+    fn dropped_file(&mut self, path: std::path::PathBuf) {
+        self.receive_system_open_paths(vec![path]);
+    }
+    fn pointer_position_px(&self) -> (f32, f32) {
+        self.pointer_position()
+    }
+    fn pointer(&mut self, el: &ActiveEventLoop, event: ui::Event) {
+        if let ui::Event::MouseMove { px, py } = event {
+            self.set_pointer_position(px, py);
+        }
+        if !self.route_window_frame_event(&event, el) && !matches!(event, ui::Event::PointerLeave) {
+            self.route_pointer_event(&event);
         }
     }
-
-    fn present_paced_frame(&mut self) {
-        if !self.begin_paced_present() {
+    fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
+        let (px, py) = self.pointer_position();
+        let (dx, dy) = scroll_delta_pixels(&delta, self.shell_layout().dpi * 16.0);
+        if self.route_window_frame_event(&ui::Event::Wheel { dx, dy, px, py }, event_loop) {
             return;
         }
-        let rendered = self.render();
-        self.finish_paced_present();
-        self.requeue_followup_redraw_after_present();
-        if let Err(error) = rendered {
-            eprintln!("notora frame rendering failed: {error}");
+        let product_consumed = self.route_product_event(&ui::Event::Wheel { dx, dy, px, py });
+        if product_consumed {
             return;
         }
-        if self.editor_runtime_mut().first_frame_presented() {
-            self.record_first_frame_visible();
-            self.restore_session_after_first_frame();
+        let modifiers = self.editor_runtime_mut().input_modifiers();
+        if let Some(action) = canvas_wheel_action(delta, modifiers, (px, py))
+            && self.apply_canvas_viewport_action_at(px, py, action)
+        {
+            return;
         }
+        self.scroll_editor(px, py, -dy);
+    }
+    fn pinch(&mut self, _el: &ActiveEventLoop, delta: f64) {
+        let (px, py) = self.pointer_position();
+        if let Some(action) = canvas_pinch_action(delta, (px, py)) {
+            let _ = self.apply_canvas_viewport_action_at(px, py, action);
+        }
+    }
+    fn ime(&mut self, _el: &ActiveEventLoop, event: Ime, input_started_at: Option<Instant>) {
+        let kind = match &event {
+            Ime::Preedit(..) => InputEventKind::ImePreedit,
+            Ime::Commit(..) => InputEventKind::ImeCommit,
+            Ime::Enabled | Ime::Disabled => {
+                self.handle_ime_input(event);
+                return;
+            }
+        };
+        self.measure_editor_input(input_started_at, kind, |runtime| {
+            runtime.handle_ime_input(event);
+        });
+    }
+    fn key_pressed(
+        &mut self,
+        _el: &ActiveEventLoop,
+        event: KeyEvent,
+        code: Option<ui::KeyCode>,
+        modifiers: Modifiers,
+        started: Option<Instant>,
+    ) {
+        let Some(key_code) = code else {
+            return;
+        };
+        self.measure_editor_input(started, InputEventKind::Key, |runtime| {
+            runtime.handle_key_input(key_code, modifiers, Some(event.physical_key));
+        });
     }
 }
 
@@ -421,15 +341,6 @@ fn is_search_shortcut(
     match physical_key {
         Some(winit::keyboard::PhysicalKey::Code(code)) => code == winit::keyboard::KeyCode::KeyF,
         _ => matches!(key_code, ui::KeyCode::Char('f' | 'F')),
-    }
-}
-
-fn map_mouse_button(button: WinitMouseButton) -> Option<ui::core::widget::MouseButton> {
-    match button {
-        WinitMouseButton::Left => Some(ui::core::widget::MouseButton::Left),
-        WinitMouseButton::Right => Some(ui::core::widget::MouseButton::Right),
-        WinitMouseButton::Middle => Some(ui::core::widget::MouseButton::Middle),
-        WinitMouseButton::Back | WinitMouseButton::Forward | WinitMouseButton::Other(_) => None,
     }
 }
 

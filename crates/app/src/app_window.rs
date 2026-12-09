@@ -7,38 +7,14 @@ use crate::app::{App, compute_cursor_phase};
 use crate::ui_shell::ShellInputs;
 use crate::workspace_persistence::restore_workspace;
 use appkit_shell::ProductHost;
+use appkit_shell::WindowChrome;
 use appkit_shell::accessibility_adapter::PlatformAccessibilityAdapter;
 use appkit_shell::gpu::GpuError;
 use winit::dpi::{LogicalSize, Size};
-#[cfg(target_os = "windows")]
-use winit::window::Icon;
-use winit::window::WindowAttributes;
 
 const MINIMUM_WINDOW_WIDTH_LOGICAL: u32 = 800;
 const MINIMUM_WINDOW_HEIGHT_LOGICAL: u32 = 600;
 const MINIMUM_VISIBLE_WINDOW_EDGE_PHYSICAL: i64 = 64;
-#[cfg(target_os = "windows")]
-const WINDOW_ICON_SIZE: u32 = 32;
-#[cfg(target_os = "windows")]
-const TASKBAR_ICON_SIZE: u32 = 256;
-
-#[cfg(target_os = "windows")]
-fn windows_window_icons() -> (Icon, Icon) {
-    use image::imageops::FilterType;
-
-    let artwork = image::load_from_memory_with_format(
-        include_bytes!("../../../assets/AppIcon.ico"),
-        image::ImageFormat::Ico,
-    )
-    .expect("the embedded Windows app icon must be a valid ICO image");
-    let icon_at_size = |size| {
-        let pixels = artwork.resize_exact(size, size, FilterType::Lanczos3).into_rgba8();
-        Icon::from_rgba(pixels.into_raw(), size, size)
-            .expect("the decoded Windows app icon must have valid RGBA dimensions")
-    };
-
-    (icon_at_size(WINDOW_ICON_SIZE), icon_at_size(TASKBAR_ICON_SIZE))
-}
 
 fn logical_window_dimension(physical_dimension: u32, scale_factor: f64) -> u32 {
     let normalized_scale_factor =
@@ -278,13 +254,8 @@ impl App {
             self.platform.ime_cursor_area.invalidate();
             return;
         };
-        let Some((x, y, width, height)) = self.ime_cursor_area_pixels() else {
-            self.platform.ime_cursor_area.invalidate();
-            return;
-        };
-        if let Some((position, size)) = self.platform.ime_cursor_area.update(x, y, width, height) {
-            window.set_ime_cursor_area(position, size);
-        }
+        let pixels = self.ime_cursor_area_pixels();
+        self.platform.ime_cursor_area.submit(window, pixels);
     }
 
     fn ime_cursor_area_pixels(&self) -> Option<(f32, f32, f32, f32)> {
@@ -438,31 +409,13 @@ impl App {
             settings_started_at.elapsed(),
             format_args!(""),
         );
-        let mut attrs = WindowAttributes::default()
-            .with_title(self.product.edition().name())
-            .with_visible(false)
-            .with_decorations(!cfg!(target_os = "windows"));
-        #[cfg(target_os = "macos")]
-        {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-
-            attrs = attrs
-                .with_titlebar_transparent(true)
-                .with_title_hidden(true)
-                .with_fullsize_content_view(true);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-
-            let (window_icon, taskbar_icon) = windows_window_icons();
-            // The undecorated shadow leaves a thin non-client border for DWM rounding.
-            attrs = attrs
-                .with_window_icon(Some(window_icon))
-                .with_taskbar_icon(Some(taskbar_icon))
-                .with_undecorated_shadow(true)
-                .with_corner_preference(CornerPreference::Round);
-        }
+        let mut attrs = WindowChrome::NativeRounded
+            .attributes(
+                self.product.edition().name(),
+                #[cfg(target_os = "windows")]
+                include_bytes!("../../../assets/AppIcon.ico"),
+            )
+            .with_visible(false);
         if let (Some(w), Some(h)) = (persisted.window_width, persisted.window_height) {
             let scale_factor =
                 event_loop.primary_monitor().map_or(1.0, |monitor| monitor.scale_factor());
@@ -704,16 +657,17 @@ mod build_shell_inputs_tests {
 
     #[test]
     fn windows_custom_titlebar_opts_into_native_rounding() {
-        let source = include_str!("app_window.rs");
-        let initialization = source
-            .split_once("pub(crate) fn init_window(")
-            .and_then(|(_, initialization)| initialization.split_once("#[cfg(test)]"))
-            .map(|(initialization, _)| initialization)
-            .expect("window initialization must precede the test module");
-
-        assert!(initialization.contains(".with_decorations(!cfg!(target_os = \"windows\"))"));
-        assert!(initialization.contains(".with_undecorated_shadow(true)"));
-        assert!(initialization.contains(".with_corner_preference(CornerPreference::Round)"));
+        let attrs = super::WindowChrome::NativeRounded.attributes(
+            "textora",
+            #[cfg(target_os = "windows")]
+            include_bytes!("../../../assets/AppIcon.ico"),
+        );
+        assert_eq!(attrs.decorations, !cfg!(target_os = "windows"));
+        #[cfg(target_os = "windows")]
+        assert!(attrs.window_icon.is_some());
+        let source =
+            include_str!("app_window.rs").split("#[cfg(test)]").next().expect("window setup");
+        assert!(source.contains("WindowChrome::NativeRounded"));
     }
 
     #[test]
@@ -743,12 +697,13 @@ mod build_shell_inputs_tests {
     #[test]
     fn macos_titlebar_and_window_position_are_configured_before_window_becomes_visible() {
         let source = include_str!("app_window.rs");
-        let fullsize_attr = ["with_fullsize_content_view(", "true)"].concat();
+        let full_size_content = "WindowChrome::NativeRounded";
         let outer_pos = ["window.", "set_outer_position("].concat();
         let visible_window = ["window.set_visible(", "true)"].concat();
 
-        let fullsize_position =
-            source.find(&fullsize_attr).expect("macOS fullsize content view must be configured");
+        let fullsize_position = source
+            .find(full_size_content)
+            .expect("macOS full-size content view must be configured");
         let outer_pos_position =
             source.find(&outer_pos).expect("persisted outer position must be restored");
         let visible_position = source.find(&visible_window).expect("window must become visible");
@@ -1083,103 +1038,32 @@ mod ui_shell_alignment_tests {
         shell.editor_rect()
     }
 
-    #[test]
-    fn alignment_tabs_mode_with_scrollbar() {
-        let r = run(ShellInputs {
-            tabs_visible: true,
-            tabs_thickness: 32.0,
-            search_visible: false,
-            search_thickness: 0.0,
-            status_thickness: 24.0,
-            sidebar_visible: false,
-            sidebar_thickness: 0.0,
-            scrollbar_thickness: 12.0,
-            metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
-            toc_visible: false,
-            toc_thickness: 0.0,
-            sidebar_settings: Default::default(),
-        });
-        // 标题栏 36 + 标签栏 32，下 24，右 12。
-        assert_eq!(r, Rect::new(0.0, 68.0, 1188.0, 708.0));
+    macro_rules! layouts {
+        ($($name:ident: $sizes:expr => $expected:expr,)*) => {$(
+            #[test]
+            fn $name() {
+                let [tabs, search, status, sidebar, scrollbar] = $sizes;
+                let inputs = ShellInputs {
+                    tabs_visible: tabs > 0.0, tabs_thickness: tabs,
+                    search_visible: search > 0.0, search_thickness: search,
+                    status_thickness: status,
+                    sidebar_visible: sidebar > 0.0, sidebar_thickness: sidebar,
+                    scrollbar_thickness: scrollbar,
+                    metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
+                    toc_visible: false, toc_thickness: 0.0, sidebar_settings: Default::default(),
+                };
+                assert_eq!(run(inputs), $expected);
+            }
+        )*};
     }
 
-    #[test]
-    fn alignment_sidebar_mode() {
-        let r = run(ShellInputs {
-            tabs_visible: false,
-            tabs_thickness: 0.0,
-            search_visible: false,
-            search_thickness: 0.0,
-            status_thickness: 24.0,
-            sidebar_visible: true,
-            sidebar_thickness: 220.0,
-            scrollbar_thickness: 12.0,
-            metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
-            toc_visible: false,
-            toc_thickness: 0.0,
-            sidebar_settings: Default::default(),
-        });
-        assert_eq!(r, Rect::new(220.0, 36.0, 968.0, 740.0));
-    }
-
-    #[test]
-    fn alignment_sidebar_mode_with_search() {
-        let r = run(ShellInputs {
-            tabs_visible: false,
-            tabs_thickness: 0.0,
-            search_visible: true,
-            search_thickness: 28.0,
-            status_thickness: 24.0,
-            sidebar_visible: true,
-            sidebar_thickness: 220.0,
-            scrollbar_thickness: 0.0,
-            metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
-            toc_visible: false,
-            toc_thickness: 0.0,
-            sidebar_settings: Default::default(),
-        });
-        // Sidebar 220, TitleBar 36, SearchBar 28 → top=64, Status 24
-        // editor = (220, 64, 980, 712)
-        assert_eq!(r, Rect::new(220.0, 64.0, 980.0, 712.0));
-    }
-
-    #[test]
-    fn alignment_search_bar_active() {
-        let r = run(ShellInputs {
-            tabs_visible: true,
-            tabs_thickness: 32.0,
-            search_visible: true,
-            search_thickness: 28.0,
-            status_thickness: 24.0,
-            sidebar_visible: false,
-            sidebar_thickness: 0.0,
-            scrollbar_thickness: 0.0,
-            metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
-            toc_visible: false,
-            toc_thickness: 0.0,
-            sidebar_settings: Default::default(),
-        });
-        // 标题栏 36 + 标签栏 32 + 搜索栏 28，下 24。
-        assert_eq!(r, Rect::new(0.0, 96.0, 1200.0, 680.0));
-    }
-
-    #[test]
-    fn alignment_tabs_mode_without_tab_strip_keeps_title_bar() {
-        let r = run(ShellInputs {
-            tabs_visible: false,
-            tabs_thickness: 0.0,
-            search_visible: false,
-            search_thickness: 0.0,
-            status_thickness: 0.0,
-            sidebar_visible: false,
-            sidebar_thickness: 0.0,
-            scrollbar_thickness: 0.0,
-            metrics: ui::settings::UiMetrics::from_settings(&ui::settings::Settings::new(), 1.0),
-            toc_visible: false,
-            toc_thickness: 0.0,
-            sidebar_settings: Default::default(),
-        });
-        assert_eq!(r, Rect::new(0.0, 36.0, 1200.0, 764.0));
+    layouts! {
+        // Tab strip, search bar, status bar, sidebar, scrollbar (px).
+        alignment_tabs_mode_with_scrollbar: [32.0, 0.0, 24.0, 0.0, 12.0] => Rect::new(0.0, 68.0, 1188.0, 708.0),
+        alignment_sidebar_mode: [0.0, 0.0, 24.0, 220.0, 12.0] => Rect::new(220.0, 36.0, 968.0, 740.0),
+        alignment_sidebar_mode_with_search: [0.0, 28.0, 24.0, 220.0, 0.0] => Rect::new(220.0, 64.0, 980.0, 712.0),
+        alignment_search_bar_active: [32.0, 28.0, 24.0, 0.0, 0.0] => Rect::new(0.0, 96.0, 1200.0, 680.0),
+        alignment_tabs_mode_without_tab_strip_keeps_title_bar: [0.0, 0.0, 0.0, 0.0, 0.0] => Rect::new(0.0, 36.0, 1200.0, 764.0),
     }
 }
 

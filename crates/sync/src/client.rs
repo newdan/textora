@@ -677,6 +677,18 @@ mod tests {
             Self { endpoint, thread }
         }
 
+        fn client(&self) -> SyncthingClient {
+            self.client_with_key("test-api-key")
+        }
+
+        fn client_with_key(&self, secret: &str) -> SyncthingClient {
+            SyncthingClient::new(
+                self.endpoint.clone(),
+                ApiKey::new(secret.to_owned()).expect("test key should parse"),
+            )
+            .expect("client should initialize")
+        }
+
         fn join(self) -> Vec<String> {
             self.thread.join().expect("mock server should stop cleanly")
         }
@@ -726,11 +738,7 @@ mod tests {
     #[test]
     fn regression_scan_folder_encodes_id_as_one_query_value() {
         let server = MockServer::start(vec![(200, String::new())]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should initialize");
+        let client = server.client();
         let folder_id = FolderId::new("work?notes&drafts#中文".to_owned())
             .expect("folder IDs permit URL reserved characters");
 
@@ -750,11 +758,7 @@ mod tests {
             (200, format!(r#"{{"myID":"{DEVICE_ID}"}}"#)),
         ]);
         let secret = "test-api-key";
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new(secret.to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client_with_key(secret);
 
         let instance = client.probe().expect("probe should succeed");
         assert_eq!(instance.version.to_string(), "2.1.1");
@@ -771,11 +775,7 @@ mod tests {
         let server =
             MockServer::start(vec![(401, r#"{"error":"secret must not leak"}"#.to_owned())]);
         let secret = "do-not-leak-this-key";
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new(secret.to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client_with_key(secret);
 
         let error = client.probe().expect_err("401 should fail");
         assert!(matches!(error, SyncError::Authentication));
@@ -786,11 +786,7 @@ mod tests {
     #[test]
     fn rejects_invalid_json_as_a_typed_response_error() {
         let server = MockServer::start(vec![(200, "{\"version\":".to_owned())]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
 
         let error = client.probe().expect_err("invalid JSON should fail");
         assert!(matches!(error, SyncError::InvalidResponse { operation: "system version", .. }));
@@ -800,11 +796,7 @@ mod tests {
     #[test]
     fn rejects_versions_outside_the_supported_minor_range() {
         let server = MockServer::start(vec![(200, r#"{"version":"v2.2.0"}"#.to_owned())]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
 
         let error = client.probe().expect_err("2.2.0 should be rejected");
         assert!(matches!(error, SyncError::IncompatibleVersion { .. }));
@@ -817,11 +809,7 @@ mod tests {
             200,
             r#"{"state":"syncing","needBytes":25,"needItems":2,"globalBytes":100,"inSyncBytes":75,"errors":1}"#.to_owned(),
         )]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let folder = crate::FolderId::new("notes".to_owned()).expect("folder should parse");
 
         let status = client.folder_status(&folder).expect("folder status should parse");
@@ -839,11 +827,7 @@ mod tests {
             200,
             r#"[{"id":5,"type":"FolderStateChanged","data":{}},{"id":6,"type":"NewFutureEvent","data":{}}]"#.to_owned(),
         )]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
 
         let events = client.events_since(EventCursor(4), 30).expect("event request should succeed");
         assert_eq!(
@@ -861,11 +845,7 @@ mod tests {
             (200, r#"[{"id":3,"type":"FolderStateChanged","data":{}}]"#.to_owned()),
             (200, r#"[{"id":4,"type":"FolderStateChanged","data":{}}]"#.to_owned()),
         ]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let (wake_sender, wake_receiver) = std::sync::mpsc::channel();
         let service = crate::SyncService::spawn(client, move || {
             let _ = wake_sender.send(());
@@ -922,11 +902,7 @@ mod tests {
             ),
         ]);
         let api_key = "test-api-key";
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new(api_key.to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client_with_key(api_key);
         let device_id = DeviceId::parse(DEVICE_ID.to_owned()).expect("device ID should parse");
         let folder_id = crate::FolderId::new("notes".to_owned()).expect("folder ID should parse");
 
@@ -968,11 +944,7 @@ mod tests {
             (404, r#"{"error":"not found"}"#.to_owned()),
             (200, r#"{"id":"other","label":"Notes","path":"/tmp/notes","devices":[]}"#.to_owned()),
         ]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let device_id = DeviceId::parse(DEVICE_ID.to_owned()).expect("device ID should parse");
         let folder_id = crate::FolderId::new("notes".to_owned()).expect("folder ID should parse");
 
@@ -1001,11 +973,7 @@ mod tests {
                 ),
             ),
         ]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let device_id = DeviceId::parse(DEVICE_ID.to_owned()).expect("device ID should parse");
         let expected = crate::DeviceConfig::new(
             device_id,
@@ -1041,11 +1009,7 @@ mod tests {
                 ),
             ),
         ]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let device_id = DeviceId::parse(DEVICE_ID.to_owned()).expect("device ID should parse");
         let expected = crate::FolderConfig::new(
             crate::FolderId::new("notes".to_owned()).expect("folder ID should parse"),
@@ -1124,11 +1088,7 @@ mod tests {
             (200, String::new()),
             (200, serde_json::json!({"ignore": managed_rules}).to_string()),
         ]);
-        let client = SyncthingClient::new(
-            server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = server.client();
         let folder = crate::FolderId::new("notes".to_owned()).expect("folder ID should parse");
 
         let actual =

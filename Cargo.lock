@@ -3768,7 +3768,6 @@ dependencies = [
  "criterion",
  "dirs",
  "hashlink 0.12.0",
- "image",
  "notify",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",

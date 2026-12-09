@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_test_session::AppTestSession;
 use crate::document_fixture::DocumentFixture;
 use appkit_core::edit_command::EditCommand;
 use appkit_shell::editor_runtime::{EditorFocus, EditorInputContext};
@@ -123,16 +124,19 @@ fn compute_visual_lines_whitespace_uses_char_width() {
 
 /// Helper: create an App with a DocumentFixture loaded with test content.
 fn app_with_content(lines: Vec<&str>) -> App {
-    let mut app = App::new(None);
-    let dv = DocumentFixture::new(lines.into_iter().map(|s| s.to_string()).collect(), 80, 10.0);
-    let line_count = dv.line_count();
-    let tab_id = app.push_entry_for_test(dv, Box::new(EditorPlugin::new()));
-    app.switch_workspace_for_test(0);
-    app.tab_session_mut(tab_id).unwrap().display_mut().display_map.set_entries(
-        (0..line_count)
-            .map(|i| appkit_shell::snap_tree::DisplayLineEntry::placeholder(i, 10, 0, 1))
-            .collect(),
-    );
+    let mut app = AppTestSession::headless();
+    let document = AppTestSession::document(lines.into_iter().map(|s| s.to_string()).collect());
+    let line_count = document.line_count();
+    let tab_id = AppTestSession::mount_first_tab(&mut app, document, EditorPlugin::new());
+    app.tab_session_mut(tab_id)
+        .expect("source fixture tab should be mounted")
+        .display_mut()
+        .display_map
+        .set_entries(
+            (0..line_count)
+                .map(|i| appkit_shell::snap_tree::DisplayLineEntry::placeholder(i, 10, 0, 1))
+                .collect(),
+        );
     app
 }
 
@@ -1276,8 +1280,7 @@ fn regression_wrap_shift_down_extends_by_visual_line() {
 /// 覆盖: F4 — cached_cursor_line 失效
 #[test]
 fn regression_delete_selection_cursor_line_cache() {
-    let mut dv =
-        DocumentFixture::new(vec!["line0".into(), "line1".into(), "line2".into()], 80, 10.0);
+    let mut dv = AppTestSession::document(vec!["line0".into(), "line1".into(), "line2".into()]);
 
     // 选中 line0 的全部内容
     dv.cursor_mut().selection_anchor = Some(0);
@@ -1301,7 +1304,7 @@ fn regression_delete_selection_cursor_line_cache() {
 /// 覆盖: 阶段 4 — assert_cursor_synced
 #[test]
 fn regression_edit_sequence_no_cursor_desync() {
-    let mut dv = DocumentFixture::new(vec!["hello world".into()], 80, 10.0);
+    let mut dv = AppTestSession::document(vec!["hello world".into()]);
 
     // 序列: 输入 → 移动 → 删除 → 选区 → 删除选区
     dv.insert_at_cursor(b"abc");
@@ -1352,7 +1355,7 @@ fn close_entry_active_rebuilds_wrap_index() {
     app.switch_workspace_for_test(1);
     app.init_display_map(1);
     // 添加 doc3（10行）
-    let dv3 = DocumentFixture::new((0..10).map(|i| format!("line{i}")).collect(), 80, 10.0);
+    let dv3 = AppTestSession::document((0..10).map(|i| format!("line{i}")).collect());
     app.push_entry_for_test(dv3, Box::new(EditorPlugin::new()));
     // active 仍是 1 (doc2)
 
@@ -1380,10 +1383,10 @@ fn close_entry_active_rebuilds_wrap_index() {
 fn close_entry_before_active_shifts_index() {
     let mut app = app_with_content(vec!["doc1"]);
     // doc2
-    let dv2 = DocumentFixture::new(["d2"].iter().map(|s| s.to_string()).collect(), 80, 10.0);
+    let dv2 = AppTestSession::document(["d2"].iter().map(|s| s.to_string()).collect());
     app.push_entry_for_test(dv2, Box::new(EditorPlugin::new()));
     // doc3（7行，将是 active）
-    let dv3 = DocumentFixture::new((0..7).map(|i| format!("l{i}")).collect(), 80, 10.0);
+    let dv3 = AppTestSession::document((0..7).map(|i| format!("l{i}")).collect());
     app.push_entry_for_test(dv3, Box::new(EditorPlugin::new()));
     app.switch_workspace_for_test(2);
     app.init_display_map(2);
@@ -1402,10 +1405,9 @@ fn close_entry_before_active_shifts_index() {
 #[test]
 fn close_entry_down_to_single_document() {
     let mut app = app_with_content(vec!["a"]);
-    let dv2 = DocumentFixture::new(["b1", "b2"].iter().map(|s| s.to_string()).collect(), 80, 10.0);
+    let dv2 = AppTestSession::document(["b1", "b2"].iter().map(|s| s.to_string()).collect());
     app.push_entry_for_test(dv2, Box::new(EditorPlugin::new()));
-    let dv3 =
-        DocumentFixture::new(["c1", "c2", "c3"].iter().map(|s| s.to_string()).collect(), 80, 10.0);
+    let dv3 = AppTestSession::document(["c1", "c2", "c3"].iter().map(|s| s.to_string()).collect());
     app.push_entry_for_test(dv3, Box::new(EditorPlugin::new()));
     app.switch_workspace_for_test(2);
     app.init_display_map(2);
@@ -1427,7 +1429,7 @@ fn close_entry_down_to_single_document() {
 #[test]
 fn tab_runtime_by_id_mut_updates_exact_tab() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
 
     let first_id = app.editor_tab_id_at(0).expect("first tab id");
@@ -1448,7 +1450,7 @@ fn tab_runtime_by_id_mut_updates_exact_tab() {
 #[test]
 fn tab_runtime_by_id_is_none_after_close() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
 
     let closed_id = app.editor_tab_id_at(0).expect("closed tab id");
@@ -1463,7 +1465,7 @@ fn tab_runtime_by_id_is_none_after_close() {
 #[test]
 fn apply_workspace_effect_removes_closed_runtime_from_store_by_exact_tab_id() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     let second_id = app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
     let first_id = app.editor_tab_id_at(0).expect("first tab id");
     close_editor_tab_for_test(&mut app, 0);
@@ -1475,7 +1477,7 @@ fn apply_workspace_effect_removes_closed_runtime_from_store_by_exact_tab_id() {
 #[test]
 fn tab_runtime_lookup_reads_the_runtime_store() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     let second_id = app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
 
     app.tab_runtime_mut(second_id).expect("store runtime").toc_visible = true;
@@ -1496,7 +1498,7 @@ fn assert_workspace_runtime_bijection(app: &App) {
 
 #[test]
 fn runtime_store_stays_bijective_across_create_switch_and_close() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
 
     let _ = app.new_untitled_doc();
     assert_workspace_runtime_bijection(&app);
@@ -1530,7 +1532,7 @@ fn runtime_store_stays_bijective_across_create_switch_and_close() {
 #[test]
 fn tab_session_borrows_document_and_store_runtime_for_exact_id() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     let second_id = app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
 
     app.tab_runtime_mut(second_id).expect("store runtime").toc_visible = true;
@@ -1545,7 +1547,7 @@ fn tab_session_borrows_document_and_store_runtime_for_exact_id() {
 #[test]
 fn tab_session_mut_updates_store_runtime() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     let second_id = app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
 
     app.tab_session_mut(second_id).expect("second mutable tab session").runtime.toc_visible = true;
@@ -1559,7 +1561,7 @@ fn tab_session_mut_updates_store_runtime() {
 #[test]
 fn active_tab_session_tracks_workspace_activation_by_tab_id() {
     let mut app = app_with_content(vec!["doc1"]);
-    let second = DocumentFixture::new(vec!["doc2".to_string()], 80, 10.0);
+    let second = AppTestSession::document(vec!["doc2".to_string()]);
     let second_id = app.push_entry_for_test(second, Box::new(EditorPlugin::new()));
     app.switch_workspace_for_test(1);
 
@@ -1677,7 +1679,7 @@ fn editor_left_margin_respects_instance_line_number_setting() {
 
 #[test]
 fn ui_metrics_scales_logical_settings_by_dpi() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.update_scale_factor(2.0);
 
     let metrics = app.ui_metrics();
@@ -1689,15 +1691,15 @@ fn ui_metrics_scales_logical_settings_by_dpi() {
 
 #[test]
 fn persisted_font_size_returns_logical_value() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.update_scale_factor(2.0);
     assert_eq!(app.persisted_font_size(), 15.0);
 }
 
 #[test]
 fn viewport_dimensions_use_instance_line_height_and_chrome() {
-    let mut app = App::new(None);
-    let dv = crate::document_fixture::DocumentFixture::new(vec!["".into()], 80, 10.0);
+    let mut app = AppTestSession::headless();
+    let dv = AppTestSession::document(vec!["".into()]);
     app.push_entry_for_test(dv, Box::new(EditorPlugin::new()));
     app.editor_runtime.edit_settings(|settings| settings.view_mode = ui::view_mode::ViewMode::Tabs);
     app.editor_runtime.edit_settings(|settings| settings.show_status_bar = false);
@@ -1715,7 +1717,7 @@ fn viewport_dimensions_use_instance_line_height_and_chrome() {
 
 #[test]
 fn scale_factor_changes_metrics_but_not_logical_settings() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     let before = (
         app.editor_runtime.settings().font_size,
         app.editor_runtime.settings().line_height,
@@ -1746,7 +1748,7 @@ fn scale_factor_changes_metrics_but_not_logical_settings() {
 
 #[test]
 fn dpi_zoom_and_sidebar_width_are_reversible() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     let logical_font = app.editor_runtime.settings().font_size;
     let logical_sidebar = app.ui_shell.sidebar_width_logical();
     let settings_version = app.editor_runtime.settings().version;
@@ -1777,7 +1779,7 @@ use crate::plugins::editor::EditorPlugin;
 
 #[test]
 fn apply_effect_runs_reshape_before_redraw_without_window() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.platform.clear_redraw();
     let generation = app.editor_runtime.reshape_generation();
 
@@ -1789,7 +1791,7 @@ fn apply_effect_runs_reshape_before_redraw_without_window() {
 
 #[test]
 fn apply_window_chrome_effect_is_safe_without_window() {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.platform.clear_redraw();
 
     app.apply_effect(AppEffect::SYNC_WINDOW_CHROME);
@@ -1801,7 +1803,7 @@ fn apply_window_chrome_effect_is_safe_without_window() {
 fn apply_persist_settings_continues_on_io_error() {
     // persist_settings should not panic even if settings file is unavailable;
     // the pipeline must continue and still trigger redraw if requested.
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.platform.clear_redraw();
 
     let effect = AppEffect::PERSIST_SETTINGS.merge(AppEffect::REDRAW);
@@ -2047,12 +2049,10 @@ fn selected_enter_still_queries_plugin_edit_policy() {
         edit_plan: ui::plugin::EditPlan::Consume,
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["| a | b |".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["| a | b |".to_string()]);
     doc.cursor_move_to_offset(3);
     doc.cursor_mut().selection_anchor = Some(2); // select `a`
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
 
@@ -2067,11 +2067,9 @@ fn selected_enter_still_queries_plugin_edit_policy() {
 #[test]
 #[cfg(feature = "markdown")]
 fn markdown_empty_list_enter_uses_structural_edit_policy() {
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["- ".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["- ".to_string()]);
     doc.cursor_move_to_offset(2);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_markdown(doc);
 
     let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
 
@@ -2085,18 +2083,13 @@ fn markdown_enter_then_backspace_removes_generated_item_before_horizontal_rule()
     let third_item_end =
         source.find("3.  阿斯卡打开").expect("fixture must contain the third ordered item")
             + "3.  阿斯卡打开".len();
-    let mut app = App::new(None);
-    let mut document =
-        DocumentFixture::new(source.split('\n').map(str::to_owned).collect(), 80, 10.0);
+    let mut document = AppTestSession::document(source.split('\n').map(str::to_owned).collect());
     document.cursor_move_to_offset(third_item_end);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(document);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let generated_item_source =
         "”\n\n1.  啊伺服电机\n2.  卡到付件al\n3.  阿斯卡打开\n4.  \n\n---\n\n“";
@@ -2125,14 +2118,11 @@ fn markdown_table_creation_from_enter_is_one_undoable_source_change() {
     let source = "普通段落\n\n| first | second |";
     let created = "普通段落\n\n| first | second |\n| --- | --- |\n|  |  |";
     let cell_caret = "普通段落\n\n| first | second |\n| --- | --- |\n| ".len();
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(source.lines().map(str::to_owned).collect(), 80, 10.0);
+    let mut doc = AppTestSession::document(source.lines().map(str::to_owned).collect());
     doc.cursor_move_to_offset(source.len());
     let generation_before = doc.generation();
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline).redraw);
 
@@ -2160,7 +2150,6 @@ fn markdown_table_creation_from_enter_is_one_undoable_source_change() {
 fn markdown_table_enter_keeps_moved_cursor_visible() {
     let source = "| a |\n|---|\n| b |";
     let expected_cursor = source.find('b').expect("table target content must exist");
-    let mut app = App::new(None);
     let mut doc = DocumentFixture::new(source.lines().map(str::to_owned).collect(), 1, 1.0);
     doc.cursor_move_to_offset(source.find('a').expect("source table cell must exist"));
     let generation_before = doc.generation();
@@ -2169,8 +2158,7 @@ fn markdown_table_enter_keeps_moved_cursor_visible() {
             .map(|line| appkit_shell::snap_tree::DisplayLineEntry::placeholder(line, 10, 0, 1))
             .collect(),
     );
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_markdown(doc);
 
     let effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
 
@@ -2320,10 +2308,8 @@ impl ui::plugin::SelectionView for RecordingPreviewPlugin {
 #[test]
 fn preview_mouse_hit_test_uses_plugin_render_bounds_origin() {
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingPreviewState::default()));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingPreviewPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingPreviewPlugin::new(state.clone()));
 
     app.prepare_editor_pointer_frame_for_test();
     let bounds = app.plugin_render_bounds();
@@ -2347,11 +2333,10 @@ fn preview_tiny_mouse_move_does_not_start_selection() {
             hit_test_position: Some((0, 0)),
             ..RecordingPreviewState::default()
         }));
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(scale_factor);
-        let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(RecordingPreviewPlugin::new(state.clone())));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec!["hello world".to_string()]);
+        AppTestSession::mount_first_tab(&mut app, doc, RecordingPreviewPlugin::new(state.clone()));
 
         app.prepare_editor_pointer_frame_for_test();
         let bounds = app.plugin_render_bounds();
@@ -2383,10 +2368,8 @@ fn preview_mouse_release_clears_empty_selection() {
         hit_test_position: Some((0, 0)),
         ..RecordingPreviewState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingPreviewPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingPreviewPlugin::new(state.clone()));
 
     app.prepare_editor_pointer_frame_for_test();
     let bounds = app.plugin_render_bounds();
@@ -2406,10 +2389,8 @@ fn preview_mouse_multiple_clicks_select_a_word_then_a_line() {
         hit_test_position: Some((0, 2)),
         ..RecordingPreviewState::default()
     }));
-    let mut app = App::new(None);
-    let document = DocumentFixture::new(vec!["hello world".to_owned()], 80, 10.0);
-    app.push_entry_for_test(document, Box::new(RecordingPreviewPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let document = AppTestSession::document(vec!["hello world".to_owned()]);
+    let mut app = AppTestSession::with_plugin(document, RecordingPreviewPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
 
     let bounds = app.plugin_render_bounds();
@@ -2432,12 +2413,10 @@ fn wysiwyg_missing_projection_keeps_cursor_and_selection_unchanged() {
         content_height: 500.0,
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["abcdef".to_string()]);
     doc.cursor_move_to_offset(3);
     doc.cursor_mut().selection_anchor = Some(1);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state)));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state));
     app.prepare_editor_pointer_frame_for_test();
 
     let bounds = app.plugin_render_bounds();
@@ -2459,11 +2438,10 @@ fn wysiwyg_tiny_mouse_move_after_click_does_not_create_selection() {
             hit_test_byte: Some(2),
             ..RecordingWysiwygState::default()
         }));
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(scale_factor);
-        let doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec!["abcdef".to_string()]);
+        AppTestSession::mount_first_tab(&mut app, doc, RecordingWysiwygPlugin::new(state.clone()));
         app.prepare_editor_pointer_frame_for_test();
 
         let bounds = app.plugin_render_bounds();
@@ -2507,11 +2485,10 @@ fn wysiwyg_backward_drag_keeps_plugin_selection_anchor() {
             hit_test_byte: Some(8),
             ..RecordingWysiwygState::default()
         }));
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(scale_factor);
-        let doc = DocumentFixture::new(vec!["abc：def".to_string()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec!["abc：def".to_string()]);
+        AppTestSession::mount_first_tab(&mut app, doc, RecordingWysiwygPlugin::new(state.clone()));
         app.prepare_editor_pointer_frame_for_test();
 
         let bounds = app.plugin_render_bounds();
@@ -2548,10 +2525,8 @@ fn wysiwyg_backward_drag_keeps_initial_anchor_across_moves() {
         hit_test_byte: Some(8),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["abc：def".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["abc：def".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
 
     let bounds = app.plugin_render_bounds();
@@ -2590,11 +2565,8 @@ fn wysiwyg_drag_move_does_not_synchronously_render_plugin() {
         hit_test_byte: Some(8),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc =
-        DocumentFixture::new(vec!["first line".to_string(), "> quoted line".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["first line".to_string(), "> quoted line".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
 
     let bounds = app.plugin_render_bounds();
@@ -2628,10 +2600,8 @@ fn wysiwyg_backward_drag_across_paragraph_keeps_plugin_selection_anchor() {
         hit_test_byte: Some(anchor_byte),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(source.lines().map(|line| line.to_string()).collect(), 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(source.lines().map(|line| line.to_string()).collect());
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
 
     let bounds = app.plugin_render_bounds();
@@ -2659,23 +2629,14 @@ fn wysiwyg_backward_drag_across_paragraph_keeps_plugin_selection_anchor() {
     );
 }
 
-#[cfg(feature = "markdown")]
-fn render_active_wysiwyg_plugin_for_test(app: &mut App) -> ui::core::paint::DrawList {
-    let bounds = app.plugin_render_bounds();
-    render_active_wysiwyg_plugin_in_bounds_for_test(app, bounds)
-}
-
 #[test]
 #[cfg(feature = "markdown")]
 fn wysiwyg_edit_then_navigation_does_not_require_an_intervening_paint() {
     use appkit_core::edit_command::EditCommand;
-    let mut app = App::new(None);
-    let mut document = DocumentFixture::new(vec!["abc".into()], 80, 10.0);
+    let mut document = AppTestSession::document(vec!["abc".into()]);
     document.cursor_move_to_offset(1);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(document);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertText("中".into())).redraw);
     assert!(app.dispatch_wysiwyg_navigation(&EditCommand::MoveRight).redraw);
@@ -2706,12 +2667,9 @@ fn wysiwyg_edit_then_navigation_does_not_require_an_intervening_paint() {
 #[test]
 #[cfg(feature = "markdown")]
 fn wysiwyg_search_geometry_uses_the_document_match_list() {
-    let mut app = App::new(None);
-    let document = DocumentFixture::new(vec!["one two one".into()], 80, 10.0);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let document = AppTestSession::document(vec!["one two one".into()]);
+    let mut app = AppTestSession::with_markdown(document);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     {
         let mut tab = app.active_tab_session_mut().expect("active Markdown editor");
         let generation = tab.document().tb().gap_buffer().generation();
@@ -2736,46 +2694,25 @@ fn wysiwyg_search_geometry_uses_the_document_match_list() {
 #[cfg(feature = "markdown")]
 fn wysiwyg_ime_navigation_preview_matches_commit() {
     use appkit_core::edit_command::EditCommand;
-    let mut app = App::new(None);
-    let mut document = DocumentFixture::new(vec!["old tail".into()], 80, 10.0);
+    let mut document = AppTestSession::document(vec!["old tail".into()]);
     document.cursor_move_to_offset(3);
     document.cursor_mut().selection_anchor = Some(0);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_markdown(document);
     set_editor_preedit_for_test(&mut app, "新", Some((3, 3)));
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     assert_eq!(app.active_tab_session().expect("composing editor").flat_lines()[0].text, "新 tail");
 
     let _ = app.dispatch_wysiwyg_navigation(&EditCommand::MoveRight);
     set_editor_preedit_for_test(&mut app, "新", Some((3, 3)));
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let preview = app.active_tab_session().expect("navigated editor").flat_lines()[0].text.clone();
     assert_eq!(preview, "old 新tail");
     let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertText("新".into()));
     set_editor_preedit_for_test(&mut app, "", None);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let tab = app.active_tab_session().expect("committed editor");
     assert_eq!(tab.document().full_text(), preview);
     assert_eq!(tab.flat_lines()[0].text, preview);
-}
-
-#[cfg(feature = "markdown")]
-fn render_active_wysiwyg_plugin_in_bounds_for_test(
-    app: &mut App,
-    bounds: ui::core::geom::Rect,
-) -> ui::core::paint::DrawList {
-    let theme = app.editor_runtime.theme().clone();
-    let dpi = app.ui_metrics().dpi;
-    let font_size = app.ui_metrics().font_size;
-    let mut shaper = app
-        .editor_runtime
-        .new_shaper(font_size, "")
-        .unwrap_or_else(|| shaping::Shaper::new().expect("test shaper should initialize"));
-    let mut tab = app.active_tab_session_mut().expect("active entry");
-    tab.render_plugin(bounds, &theme, &mut shaper, dpi)
 }
 
 #[cfg(feature = "markdown")]
@@ -2825,13 +2762,11 @@ fn mmap_cursor_window_rect_for_test(app: &App, byte_offset: usize) -> ui::core::
 
 #[cfg(feature = "markdown")]
 fn app_with_mmap_source(source: &str) -> App {
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(source.split('\n').map(str::to_owned).collect(), 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(textora_mindmap::mindmap_view::MindmapView::new()));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(source.split('\n').map(str::to_owned).collect());
+    let mut app =
+        AppTestSession::with_plugin(doc, textora_mindmap::mindmap_view::MindmapView::new());
     app.prepare_editor_pointer_frame_for_test();
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     app
 }
 
@@ -3060,7 +2995,7 @@ fn mmap_dragging_to_a_long_sibling_right_edge_stays_same_level_and_undoes() {
     let mut app = app_with_mmap_source(&source);
     let target_range = mmap_node_subtree_range_by_title(&source, LONG_SIBLING_TITLE);
     let expanded_render_bounds = ui::core::geom::Rect::new(0.0, 0.0, 1_600.0, 1_200.0);
-    let _ = render_active_wysiwyg_plugin_in_bounds_for_test(&mut app, expanded_render_bounds);
+    let _ = AppTestSession::render_wysiwyg_in_bounds(&mut app, expanded_render_bounds);
     let target_card =
         mmap_node_card_bounds_in_render_bounds(&app, target_range, expanded_render_bounds);
     assert!(
@@ -3070,7 +3005,7 @@ fn mmap_dragging_to_a_long_sibling_right_edge_stays_same_level_and_undoes() {
             && target_card.bottom < expanded_render_bounds.y + expanded_render_bounds.h,
         "fixture card must be fully visible in the expanded plugin render bounds"
     );
-    let _ = render_active_wysiwyg_plugin_for_test(&mut app);
+    let _ = AppTestSession::render_wysiwyg(&mut app);
 
     drag_mmap_node(&mut app, "B", DragTarget::After(LONG_SIBLING_TITLE));
 
@@ -3156,8 +3091,7 @@ fn mmap_drag_between_titles_does_not_create_a_document_selection() {
     let alpha_range = tree.root().children[0].title_byte_range.clone();
     let beta_range = tree.root().children[1].title_byte_range.clone();
     let mut app = app_with_mmap_source(source);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let alpha_point = mmap_text_caret_hit_point(&mut app, alpha_range.start);
     let beta_point = mmap_text_caret_hit_point(&mut app, beta_range.start);
 
@@ -3193,8 +3127,7 @@ fn mmap_drag_within_a_title_selects_its_source_range() {
     let tree = textora_mindmap::mmf::parser::parse(source).expect("fixture must parse");
     let alpha_range = tree.root().children[0].title_byte_range.clone();
     let mut app = app_with_mmap_source(source);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let alpha_start_point = mmap_text_caret_hit_point(&mut app, alpha_range.start);
     let alpha_end_point = mmap_text_caret_hit_point(&mut app, alpha_range.end);
 
@@ -3216,8 +3149,7 @@ fn mmap_title_double_click_selects_the_title_word() {
     let tree = textora_mindmap::mmf::parser::parse(source).expect("fixture must parse");
     let alpha_range = tree.root().children[0].title_byte_range.clone();
     let mut app = app_with_mmap_source(source);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let alpha_point = mmap_text_caret_hit_point(&mut app, alpha_range.start + 1);
 
     let _ = app.dispatch_editor_mouse_input(
@@ -3353,8 +3285,7 @@ fn mmap_invalid_source_exposes_no_edit_target() {
         tab.document_mut().delete_selection();
         tab.document_mut().insert_at_cursor(INVALID_SOURCE.as_bytes());
     }
-    app.sync_plugin_state();
-    let draw_list = render_active_wysiwyg_plugin_for_test(&mut app);
+    let draw_list = AppTestSession::sync_and_render_wysiwyg(&mut app);
     assert!(
         draw_list.cmds.iter().any(|cmd| {
             matches!(
@@ -3384,10 +3315,10 @@ fn mmap_canvas_tab_switch_restores_each_session_and_new_doc_item_refits() {
     let viewport_bounds = ui::core::geom::Rect::new(120.0, 80.0, 800.0, 600.0);
     let metrics = CanvasContentMetrics { content_bounds, focus_anchor: None };
     let config = CanvasViewportConfig::for_dpi(1.0);
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     for source in ["# First\n", "# Second\n"] {
         let mut document =
-            DocumentFixture::new(source.split('\n').map(str::to_owned).collect(), 80, 10.0);
+            AppTestSession::document(source.split('\n').map(str::to_owned).collect());
         document.file_path = Some(std::path::PathBuf::from(SHARED_PATH));
         app.push_entry_for_test(
             document,
@@ -3459,7 +3390,7 @@ fn mmap_canvas_tab_switch_restores_each_session_and_new_doc_item_refits() {
         "switching back must restore the first mmap tab view position"
     );
 
-    let mut reopened_document = DocumentFixture::new(vec!["# Reopened".to_owned()], 80, 10.0);
+    let mut reopened_document = AppTestSession::document(vec!["# Reopened".to_owned()]);
     reopened_document.file_path = Some(std::path::PathBuf::from(SHARED_PATH));
     let reopened_id = app.push_entry_for_test(
         reopened_document,
@@ -3624,7 +3555,7 @@ fn non_canvas_plugin_editor_and_preview_keep_scroll_and_global_font_zoom() {
     const FONT_ZOOM_DELTA: f32 = 3.0;
     const LINE_COUNT: usize = 128;
 
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     let line_height = app.ui_metrics().line_height;
     let make_scrolled_document = || {
         let mut document = DocumentFixture::new(
@@ -3727,21 +3658,17 @@ fn wysiwyg_promotion_blockquote_line_three_click_and_up_navigation_reach_its_sou
         source.find("\n> Style anchor").expect("fixture must contain line four") + 1;
     let line_four_content =
         source.find("Style anchor").expect("fixture must contain line four text");
-    let mut app = App::new(None);
     let document =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
+        AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
+    let mut app = AppTestSession::with_markdown(document);
     app.prepare_editor_pointer_frame_for_test();
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let mut tab = app.active_tab_session_mut().expect("active entry");
         tab.document_mut().cursor_move_to_offset(line_three_start);
     }
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let visual_lines = { app.active_tab_session().expect("active entry").flat_lines() };
     let line_three = visual_lines
         .iter()
@@ -3759,8 +3686,7 @@ fn wysiwyg_promotion_blockquote_line_three_click_and_up_navigation_reach_its_sou
         let mut tab = app.active_tab_session_mut().expect("active entry");
         tab.document_mut().cursor_move_to_offset(line_four_content);
     }
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let _ = app.dispatch_editor_mouse_input(winit::event::ElementState::Pressed, click_x, click_y);
     let _ = app.dispatch_editor_mouse_input(winit::event::ElementState::Released, click_x, click_y);
 
@@ -3775,8 +3701,7 @@ fn wysiwyg_promotion_blockquote_line_three_click_and_up_navigation_reach_its_sou
         let mut tab = app.active_tab_session_mut().expect("active entry");
         tab.document_mut().cursor_move_to_offset(line_four_content);
     }
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let effect = app.dispatch_wysiwyg_navigation(&EditCommand::MoveUp);
     assert!(effect.redraw, "Up from line four should redraw the WYSIWYG view");
 
@@ -3808,13 +3733,9 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 
 
 ";
-    let mut app = App::new(None);
-    let doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let doc = AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let mut tab = app.active_tab_session_mut().expect("active entry");
@@ -3851,14 +3772,10 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 
 ";
     let probe_byte = source.find("要接受成本").expect("fixture should contain final text");
-    let mut app = App::new(None);
-    let doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
+    let mut app = AppTestSession::with_markdown(doc);
     app.prepare_editor_pointer_frame_for_test();
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let blank_rect = wysiwyg_cursor_rect_for_byte_for_test(&mut app, source.len());
     let probe_rect = wysiwyg_cursor_rect_for_byte_for_test(&mut app, probe_byte);
@@ -3870,7 +3787,7 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 
     let _ = app.dispatch_editor_mouse_input(winit::event::ElementState::Pressed, blank_x, blank_y);
     let _ = app.dispatch_editor_cursor_moved(probe_x, probe_y, false);
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::render_wysiwyg(&mut app);
 
     let tab = app.active_tab_session().expect("active entry");
     assert!(
@@ -3915,21 +3832,16 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 
 ";
     let probe_byte = source.find("要接受成本").expect("fixture should contain final text");
-    let mut app = App::new(None);
-    let doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let doc = AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let probe_rect = wysiwyg_cursor_rect_for_byte_for_test(&mut app, probe_byte);
     {
         let mut tab = app.active_tab_session_mut().expect("active entry");
         tab.document_mut().select_all();
     }
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let bounds = app.plugin_render_bounds();
     let probe_y = bounds.y + probe_rect.1 + probe_rect.3 * 0.5;
@@ -3954,18 +3866,14 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
 #[cfg(feature = "markdown")]
 fn wysiwyg_paragraph_end_enter_then_typing_inserts_at_new_paragraph_start() {
     let source = "hello";
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec![source.to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec![source.to_string()]);
     doc.cursor_move_to_offset(source.len());
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let enter_effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
     assert!(enter_effect.redraw, "paragraph-end Enter should redraw WYSIWYG content");
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let mut tab = app.active_tab_session_mut().expect("active entry");
@@ -3984,13 +3892,10 @@ fn wysiwyg_paragraph_end_enter_then_typing_inserts_at_new_paragraph_start() {
 #[cfg(feature = "markdown")]
 fn wysiwyg_enter_after_horizontal_rule_places_cursor_in_paragraph_below() {
     let source = "---";
-    let mut app = App::new(None);
-    let mut document = DocumentFixture::new(vec![source.to_owned()], 80, 10.0);
+    let mut document = AppTestSession::document(vec![source.to_owned()]);
     document.cursor_move_to_offset(source.len());
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(document);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let rule_cursor_y = app
         .active_tab_session()
         .expect("active Markdown editor")
@@ -3999,8 +3904,7 @@ fn wysiwyg_enter_after_horizontal_rule_places_cursor_in_paragraph_below() {
         .1;
 
     assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline).redraw);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let tab = app.active_tab_session().expect("active Markdown editor");
     assert_eq!(tab.document().full_text(), "---\n\n");
@@ -4015,19 +3919,15 @@ fn wysiwyg_enter_after_horizontal_rule_places_cursor_in_paragraph_below() {
 fn wysiwyg_paragraph_end_before_existing_newline_typing_stays_in_new_paragraph() {
     let source = "hello\n";
     let paragraph_end = "hello".len();
-    let mut app = App::new(None);
     let mut doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
+        AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
     doc.cursor_move_to_offset(paragraph_end);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let enter_effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
     assert!(enter_effect.redraw, "paragraph-end Enter should redraw WYSIWYG content");
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let mut tab = app.active_tab_session_mut().expect("active entry");
@@ -4048,19 +3948,15 @@ fn wysiwyg_paragraph_end_before_existing_newline_typing_stays_in_new_paragraph()
 fn wysiwyg_paragraph_end_enter_then_typing_keeps_following_line_below() {
     let source = "hello\n\nnext";
     let paragraph_end = "hello".len();
-    let mut app = App::new(None);
     let mut doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
+        AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
     doc.cursor_move_to_offset(paragraph_end);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let enter_effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
     assert!(enter_effect.redraw, "paragraph-end Enter should redraw WYSIWYG content");
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let tab = app.active_tab_session().expect("active entry");
@@ -4086,19 +3982,15 @@ fn wysiwyg_paragraph_end_enter_then_typing_keeps_following_line_below() {
 fn wysiwyg_soft_break_enter_splits_into_two_paragraphs_without_extra_empty_line() {
     let source = "hello\nnext";
     let soft_break = "hello".len();
-    let mut app = App::new(None);
     let mut doc =
-        DocumentFixture::new(source.split('\n').map(|line| line.to_string()).collect(), 80, 10.0);
+        AppTestSession::document(source.split('\n').map(|line| line.to_string()).collect());
     doc.cursor_move_to_offset(soft_break);
-    app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let mut app = AppTestSession::with_markdown(doc);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let enter_effect = app.dispatch_transactional_edit_for_test(EditCommand::InsertNewline);
     assert!(enter_effect.redraw, "soft-break Enter should redraw WYSIWYG content");
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     {
         let tab = app.active_tab_session().expect("active entry");
@@ -4126,8 +4018,7 @@ fn wysiwyg_cursor_rect_for_byte_for_test(app: &mut App, byte: usize) -> (f32, f3
         let mut tab = app.active_tab_session_mut().expect("active entry");
         tab.document_mut().cursor_move_to_offset(byte);
     }
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(app);
+    AppTestSession::sync_and_render_wysiwyg(app);
     let tab = app.active_tab_session().expect("active entry");
     tab.query_cursor_screen_rect(byte).expect("expected WYSIWYG cursor rect")
 }
@@ -4141,10 +4032,8 @@ fn search_replacement_synchronizes_editor_document_and_plugin() {
         (SearchBarAction::ReplaceAll, "old old", "new\nline new\nline"),
     ] {
         let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState::default()));
-        let mut app = App::new(None);
-        let doc = DocumentFixture::new(vec![original.to_owned()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec![original.to_owned()]);
+        let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
         let revision =
             app.active_tab_session().expect("active entry").document().content_revision();
         app.sync_plugin_state();
@@ -4172,10 +4061,8 @@ fn search_replacement_synchronizes_editor_document_and_plugin() {
 
     #[cfg(feature = "markdown")]
     {
-        let mut app = App::new(None);
-        let doc = DocumentFixture::new(vec!["**old**".to_owned()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(textora_markdown::view::MarkdownView::new()));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec!["**old**".to_owned()]);
+        let mut app = AppTestSession::with_plugin(doc, textora_markdown::view::MarkdownView::new());
         assert!(!app.active_allows_editing());
 
         assert!(app.dispatch_search_action(SearchBarAction::QueryChanged("old".into())).redraw);
@@ -4194,10 +4081,8 @@ fn search_replacement_synchronizes_editor_document_and_plugin() {
 fn search_replace_all_handles_nonoverlapping_matches_across_the_buffer_gap() {
     use ui::search_bar::SearchBarAction;
 
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["aaaaaa".to_owned()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(crate::plugins::editor::EditorPlugin::new()));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["aaaaaa".to_owned()]);
+    let mut app = AppTestSession::with_plugin(doc, crate::plugins::editor::EditorPlugin::new());
     let mut tab = app.active_tab_session_mut().expect("active entry");
     tab.document_mut().cursor_move_to_offset(3);
     tab.document_mut().insert_at_cursor(b"a");
@@ -4219,10 +4104,8 @@ fn search_replacement_keeps_graphemes_and_caret_valid() {
         (SearchBarAction::Replace, "🇦x🇧", "x", "🇦🇧", "🇦🇧".len()),
         (SearchBarAction::ReplaceAll, "e\u{301} e\u{301}", "\u{301}", "e e", 1),
     ] {
-        let mut app = App::new(None);
-        let doc = DocumentFixture::new(vec![original.to_owned()], 80, 10.0);
-        app.push_entry_for_test(doc, Box::new(crate::plugins::editor::EditorPlugin::new()));
-        app.switch_workspace_for_test(0);
+        let doc = AppTestSession::document(vec![original.to_owned()]);
+        let mut app = AppTestSession::with_plugin(doc, crate::plugins::editor::EditorPlugin::new());
 
         assert!(app.dispatch_search_action(SearchBarAction::QueryChanged(query.into())).redraw);
         assert!(app.dispatch_search_action(action).redraw);
@@ -4243,11 +4126,9 @@ fn search_replacement_keeps_graphemes_and_caret_valid() {
 #[test]
 fn sync_plugin_state_pushes_source_and_cursor() {
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState::default()));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["hello **world**".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["hello **world**".to_string()]);
     doc.cursor_move_to_offset("hello **world**".len());
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     set_editor_preedit_for_test(&mut app, "ni", Some((2, 2)));
 
     app.sync_plugin_state();
@@ -4261,16 +4142,14 @@ fn sync_plugin_state_pushes_source_and_cursor() {
 
 #[test]
 fn sync_plugin_state_pulls_selection_range_into_document() {
-    let doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
+    let doc = AppTestSession::document(vec!["abcdef".to_string()]);
     let generation = doc.tb().gap_buffer().generation();
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState {
         generation,
         selection_range: Some((1, 4)),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state)));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state));
 
     app.sync_plugin_state();
 
@@ -4285,10 +4164,8 @@ fn sync_plugin_state_does_not_pull_selection_when_plugin_needs_source_update() {
         selection_range: Some((1, 4)),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state)));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["abcdef".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state));
 
     app.sync_plugin_state();
 
@@ -4304,10 +4181,8 @@ fn sync_plugin_state_clears_stale_plugin_selection_after_source_update() {
         sel_cursor_byte: Some(4),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["abcdef".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     app.sync_plugin_state();
 
@@ -4319,12 +4194,10 @@ fn sync_plugin_state_clears_stale_plugin_selection_after_source_update() {
 #[test]
 fn wysiwyg_selection_delete_clears_plugin_highlight() {
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState::default()));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["abcdef".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["abcdef".to_string()]);
     doc.cursor_move_to_offset(4);
     doc.cursor_mut().selection_anchor = Some(1);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.sync_plugin_state();
     assert_eq!(state.borrow().sel_anchor_byte, Some(1));
     assert_eq!(state.borrow().sel_cursor_byte, Some(4));
@@ -4349,12 +4222,10 @@ fn wysiwyg_selection_delete_clears_plugin_highlight() {
 #[test]
 fn ime_commit_syncs_wysiwyg_source_and_snapped_cursor() {
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState::default()));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["hello **world**".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["hello **world**".to_string()]);
     // Set cursor at byte 5 (after "hello")
     doc.cursor_move_to_offset(5);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     // Simulate IME commit inserting "中" at cursor
     {
@@ -4378,10 +4249,8 @@ fn ime_commit_syncs_wysiwyg_source_and_snapped_cursor() {
 #[test]
 fn ime_commit_clears_preedit_and_preferred_x() {
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState::default()));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     // Set preedit/composition state as if IME was active
     set_editor_preedit_for_test(&mut app, "ni", Some((1, 2)));
@@ -4415,12 +4284,10 @@ fn wysiwyg_navigation_sends_snapped_cursor_byte_to_plugin() {
         visual_move_result: Some(3), // mid-cluster inside ZWJ emoji
         ..Default::default()
     }));
-    let mut app = App::new(None);
     let emoji = "👨\u{200D}👩\u{200D}👧";
     let content = format!("x{emoji}y");
-    let doc = DocumentFixture::new(vec![content.clone()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content.clone()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     // Simulate the WYSIWYG navigation sync path directly:
     // Phase 1: query plugin for target byte
@@ -4466,10 +4333,8 @@ fn wysiwyg_vertical_navigation_preserves_starting_target_x_across_short_line() {
         ],
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec![content.to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content.to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let first_effect = app.dispatch_wysiwyg_navigation(&EditCommand::MoveDown);
 
@@ -4508,10 +4373,8 @@ fn wysiwyg_move_down_scrolls_to_reveal_cursor_below_viewport() {
         visual_move_result: Some(second_line_byte),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec![content.to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content.to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     // Cursor lands with its top exactly at the viewport bottom edge: fully off-screen.
     let viewport_h = app.plugin_viewport_h();
@@ -4541,11 +4404,9 @@ fn wysiwyg_move_up_scrolls_to_reveal_cursor_above_viewport() {
         visual_move_result: Some(first_line_byte),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec![content.to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec![content.to_string()]);
     doc.cursor_move_to_offset(content.find("second").expect("fixture should contain second line"));
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     // Cursor lands partially above the viewport top edge.
     let viewport_h = app.plugin_viewport_h();
@@ -4567,15 +4428,9 @@ fn wysiwyg_move_up_scrolls_to_reveal_cursor_above_viewport() {
 fn wysiwyg_document_boundary_navigation_reveals_the_actual_markdown_caret() {
     let source = "中文段落 English é 👩🏽‍💻\n\n---\n\n```rust\nlet value = 1;\n```\n\n".repeat(80);
     for extend_selection in [false, true] {
-        let mut app = App::new(None);
-        let document = DocumentFixture::new(vec![source.clone()], 80, 10.0);
-        app.push_entry_for_test(
-            document,
-            Box::new(textora_markdown::view::MarkdownEditorView::new()),
-        );
-        app.switch_workspace_for_test(0);
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        let document = AppTestSession::document(vec![source.clone()]);
+        let mut app = AppTestSession::with_markdown(document);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         let commands = if extend_selection {
             [EditCommand::ExtendToDocEnd, EditCommand::ExtendToDocStart]
         } else {
@@ -4583,7 +4438,7 @@ fn wysiwyg_document_boundary_navigation_reveals_the_actual_markdown_caret() {
         };
         for command in commands {
             assert!(app.dispatch_wysiwyg_navigation(&command).redraw);
-            render_active_wysiwyg_plugin_for_test(&mut app);
+            AppTestSession::render_wysiwyg(&mut app);
             let tab = app.active_tab_session().expect("Markdown boundary fixture remains active");
             let byte = tab.document().cursor_offset().to_usize();
             let (_, y, _, height) =
@@ -4604,12 +4459,9 @@ fn wysiwyg_document_boundary_navigation_reveals_the_actual_markdown_caret() {
 #[cfg(feature = "markdown")]
 fn wysiwyg_edit_at_an_offscreen_caret_reveals_the_actual_markdown_caret() {
     let source = "paragraph\n\n---\n\n```rust\nlet value = 1;\n```\n\n".repeat(80);
-    let mut app = App::new(None);
-    let document = DocumentFixture::new(vec![source.clone()], 80, 10.0);
-    app.push_entry_for_test(document, Box::new(textora_markdown::view::MarkdownEditorView::new()));
-    app.switch_workspace_for_test(0);
-    app.sync_plugin_state();
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    let document = AppTestSession::document(vec![source.clone()]);
+    let mut app = AppTestSession::with_markdown(document);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     app.active_tab_session_mut()
         .expect("Markdown edit fixture")
         .document_mut()
@@ -4618,7 +4470,7 @@ fn wysiwyg_edit_at_an_offscreen_caret_reveals_the_actual_markdown_caret() {
     assert!(
         app.dispatch_transactional_edit_for_test(EditCommand::InsertText("尾部".into())).redraw
     );
-    render_active_wysiwyg_plugin_for_test(&mut app);
+    AppTestSession::render_wysiwyg(&mut app);
     let tab = app.active_tab_session().expect("Markdown edit fixture remains active");
     assert_eq!(tab.document().full_text(), source + "尾部");
     let (_, y, _, height) =
@@ -4637,7 +4489,7 @@ fn wrapped_markdown_app_for_caret_test(
     window_width: f32,
     window_height: f32,
 ) -> App {
-    let mut app = App::new(None);
+    let mut app = AppTestSession::headless();
     app.update_scale_factor(dpi);
     let prepared = app
         .prepare_editor_file(
@@ -4679,7 +4531,7 @@ fn wrapped_markdown_app_for_caret_test(
 fn assert_wysiwyg_navigation_caret_row(app: &mut App, command: &EditCommand, expected_y: f32) {
     const GEOMETRY_TOLERANCE: f32 = 1.0;
     assert!(app.dispatch_wysiwyg_navigation(command).redraw);
-    render_active_wysiwyg_plugin_for_test(app);
+    AppTestSession::render_wysiwyg(app);
     let tab = app.active_tab_session().expect("soft-wrap navigation fixture");
     let (_, caret_y, _, _) = tab
         .query_cursor_screen_rect(tab.document().cursor_offset().to_usize())
@@ -4700,15 +4552,14 @@ fn wysiwyg_soft_wrap_line_end_preserves_the_visible_caret_row() {
         [EditCommand::MoveToLineEnd, EditCommand::ExtendToLineEnd].map(|command| (dpi, command))
     });
     for (dpi, command) in scenarios {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(dpi);
-        app.push_entry_for_test(
-            DocumentFixture::new(vec![source.clone()], 80, 10.0),
-            Box::new(textora_markdown::view::MarkdownEditorView::new()),
+        AppTestSession::mount_first_tab(
+            &mut app,
+            AppTestSession::document(vec![source.clone()]),
+            textora_markdown::view::MarkdownEditorView::new(),
         );
-        app.switch_workspace_for_test(0);
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         let tab = app.active_tab_session().expect("soft-wrap navigation fixture");
         let (_, first_y, _, _) = tab.query_cursor_screen_rect(0).expect("first visual row");
         let (byte, (_, row_y, _, _)) = source
@@ -4720,8 +4571,7 @@ fn wysiwyg_soft_wrap_line_end_preserves_the_visible_caret_row() {
             .expect("soft-wrap navigation fixture")
             .document_mut()
             .cursor_move_to_offset(byte);
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         assert_wysiwyg_navigation_caret_row(&mut app, &command, row_y);
         if command == EditCommand::ExtendToLineEnd {
             assert_eq!(
@@ -4754,7 +4604,7 @@ fn assert_wysiwyg_history_caret(
     anchor: Option<usize>,
 ) {
     const GEOMETRY_TOLERANCE: f32 = 1.0;
-    render_active_wysiwyg_plugin_for_test(app);
+    AppTestSession::render_wysiwyg(app);
     let tab = app.active_tab_session().expect("restored soft-wrap history fixture");
     assert_eq!(tab.document().full_text(), source);
     assert_eq!(tab.document().cursor_offset().to_usize(), byte);
@@ -4777,19 +4627,18 @@ fn wysiwyg_soft_wrap_edit_history_restores_visual_line_end_caret() {
         [EditCommand::MoveToLineEnd, EditCommand::ExtendToLineEnd].map(|command| (dpi, command))
     });
     for (dpi, command) in scenarios {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(dpi);
-        let mut document = DocumentFixture::new(vec![source.clone()], 80, 10.0);
+        let mut document = AppTestSession::document(vec![source.clone()]);
         document.cursor_move_to_offset("中文 ".len());
-        app.push_entry_for_test(
+        AppTestSession::mount_first_tab(
+            &mut app,
             document,
-            Box::new(textora_markdown::view::MarkdownEditorView::new()),
+            textora_markdown::view::MarkdownEditorView::new(),
         );
-        app.switch_workspace_for_test(0);
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         assert!(app.dispatch_wysiwyg_navigation(&command).redraw);
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::render_wysiwyg(&mut app);
         let tab = app.active_tab_session().expect("soft-wrap history fixture");
         let byte = tab.document().cursor_offset().to_usize();
         let anchor = tab.document().cursor().selection_anchor;
@@ -4799,7 +4648,7 @@ fn wysiwyg_soft_wrap_edit_history_restores_visual_line_end_caret() {
         assert!(
             app.dispatch_transactional_edit_for_test(EditCommand::InsertText("X".into())).redraw
         );
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::render_wysiwyg(&mut app);
         let after_byte = insertion_start + "X".len();
         let after = app
             .active_tab_session()
@@ -4822,18 +4671,17 @@ fn wysiwyg_mouse_click_preserves_the_requested_soft_wrap_side() {
     const GEOMETRY_TOLERANCE: f32 = 1.0;
     let source = "中文 alpha beta gamma ".repeat(WRAPPED_TEXT_REPETITIONS);
     for dpi in [1.0, 2.0] {
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         app.update_scale_factor(dpi);
-        app.push_entry_for_test(
-            DocumentFixture::new(vec![source.clone()], 80, 10.0),
-            Box::new(textora_markdown::view::MarkdownEditorView::new()),
+        AppTestSession::mount_first_tab(
+            &mut app,
+            AppTestSession::document(vec![source.clone()]),
+            textora_markdown::view::MarkdownEditorView::new(),
         );
-        app.switch_workspace_for_test(0);
         app.prepare_editor_pointer_frame_for_test();
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         assert!(app.dispatch_wysiwyg_navigation(&EditCommand::MoveToLineEnd).redraw);
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::render_wysiwyg(&mut app);
         let tab = app.active_tab_session().expect("soft-wrap pointer fixture");
         let byte = tab.document().cursor_offset().to_usize();
         let before = tab.query_cursor_screen_rect(byte).expect("line-end click geometry");
@@ -4844,7 +4692,7 @@ fn wysiwyg_mouse_click_preserves_the_requested_soft_wrap_side() {
             app.dispatch_editor_mouse_input(winit::event::ElementState::Pressed, click_x, click_y);
         let _ =
             app.dispatch_editor_mouse_input(winit::event::ElementState::Released, click_x, click_y);
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::render_wysiwyg(&mut app);
         let tab = app.active_tab_session().expect("clicked soft-wrap pointer fixture");
         assert_eq!(tab.document().cursor_offset().to_usize(), byte);
         let after = tab.query_cursor_screen_rect(byte).expect("clicked line-end geometry");
@@ -4881,8 +4729,7 @@ fn wysiwyg_long_wrapped_document_reveals_caret_after_precise_layout() {
         let path = directory.path().join("wrapped.md");
         std::fs::write(&path, &source).expect("write wrapped mode-switch fixture");
         let mut app = wrapped_markdown_app_for_caret_test(&path, dpi, WINDOW_WIDTH, WINDOW_HEIGHT);
-        app.sync_plugin_state();
-        render_active_wysiwyg_plugin_for_test(&mut app);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
         assert!(app.toggle_editor_view().redraw);
         app.active_tab_session_mut()
             .expect("wrapped source editor fixture")
@@ -4893,8 +4740,7 @@ fn wysiwyg_long_wrapped_document_reveals_caret_after_precise_layout() {
             if let Some(command) = command.as_ref() {
                 assert!(app.dispatch_wysiwyg_navigation(command).redraw);
             }
-            app.sync_plugin_state();
-            render_active_wysiwyg_plugin_for_test(&mut app);
+            AppTestSession::sync_and_render_wysiwyg(&mut app);
             let tab = app.active_tab_session().expect("wrapped Markdown fixture remains active");
             let byte = tab.document().cursor_offset().to_usize();
             let (_, y, _, height) =
@@ -4918,7 +4764,7 @@ fn wysiwyg_source_toggle_reveals_the_caret_moved_in_the_source_editor() {
         let directory = tempfile::tempdir().expect("mode-switch fixture directory");
         let path = directory.path().join("toggle.md");
         std::fs::write(&path, &source).expect("write mode-switch fixture");
-        let mut app = App::new(None);
+        let mut app = AppTestSession::headless();
         let prepared = app
             .prepare_editor_file(
                 &path,
@@ -4935,7 +4781,7 @@ fn wysiwyg_source_toggle_reveals_the_caret_moved_in_the_source_editor() {
         );
         app.sync_plugin_state();
         if paint_before_toggle {
-            render_active_wysiwyg_plugin_for_test(&mut app);
+            AppTestSession::render_wysiwyg(&mut app);
         }
         for byte in [source.len(), 0] {
             assert!(app.toggle_editor_view().redraw);
@@ -4946,8 +4792,7 @@ fn wysiwyg_source_toggle_reveals_the_caret_moved_in_the_source_editor() {
                 .cursor_move_to_offset(byte);
             assert!(app.toggle_editor_view().redraw);
             assert_eq!(app.active_plugin_name(), Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR));
-            app.sync_plugin_state();
-            render_active_wysiwyg_plugin_for_test(&mut app);
+            AppTestSession::sync_and_render_wysiwyg(&mut app);
             let tab = app.active_tab_session().expect("restored Markdown fixture");
             let (_, y, _, height) =
                 tab.query_cursor_screen_rect(byte).expect("restored caret geometry");
@@ -5025,10 +4870,8 @@ fn wysiwyg_move_down_does_not_scroll_when_cursor_already_visible() {
         cursor_rect: Some((CURSOR_X, VISIBLE_Y, CURSOR_WIDTH, CURSOR_HEIGHT)),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec![content.to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content.to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let effect = app.dispatch_wysiwyg_navigation(&EditCommand::MoveDown);
 
@@ -5051,10 +4894,8 @@ fn wysiwyg_extend_down_scrolls_to_reveal_cursor_below_viewport() {
         visual_move_result: Some(second_line_byte),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec![content.to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content.to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let viewport_h = app.plugin_viewport_h();
     state.borrow_mut().cursor_rect_by_byte =
@@ -5081,11 +4922,9 @@ fn wysiwyg_extend_right_preserves_anchor_and_notifies_plugin_selection() {
         visual_move_result: Some(5),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["hello world".to_string()]);
     doc.cursor_move_to_offset(2);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let effect = app.dispatch_wysiwyg_navigation(&EditCommand::ExtendRight);
 
@@ -5111,12 +4950,10 @@ fn wysiwyg_page_down_clears_plugin_selection_bytes() {
         sel_cursor_byte: Some(4),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let mut doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
+    let mut doc = AppTestSession::document(vec!["hello world".to_string()]);
     doc.cursor_mut().selection_anchor = Some(1);
     doc.cursor_move_to_offset(4);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let effect = app.dispatch_wysiwyg_navigation(&EditCommand::PageDown);
 
@@ -5135,10 +4972,8 @@ fn wysiwyg_single_click_uses_snapped_byte_for_selection_anchor() {
         hit_test_byte: Some(3),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec![content], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec![content]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
     let bounds = app.plugin_render_bounds();
     let (press_x, press_y) = (bounds.x + 10.0, bounds.y + 10.0);
@@ -5160,10 +4995,8 @@ fn wysiwyg_double_click_selects_word_at_hit_byte() {
         hit_test_byte: Some(7),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
     let bounds = app.plugin_render_bounds();
     let (press_x, press_y) = (bounds.x + 10.0, bounds.y + 10.0);
@@ -5187,10 +5020,8 @@ fn wysiwyg_single_click_moves_cursor_without_leaving_empty_selection() {
         hit_test_byte: Some(5),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
     app.prepare_editor_pointer_frame_for_test();
     let bounds = app.plugin_render_bounds();
     let (press_x, press_y) = (bounds.x + 10.0, bounds.y + 10.0);
@@ -5215,10 +5046,8 @@ fn wysiwyg_cursor_window_rect_adds_plugin_render_bounds() {
         cursor_rect: Some((10.0, 20.0, 2.0, 18.0)),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let bounds = app.plugin_render_bounds();
     let rect = app.plugin_cursor_window_rect(5);
@@ -5247,10 +5076,8 @@ fn ime_cursor_area_uses_nonzero_plugin_render_bounds_origin() {
         cursor_rect: Some((10.0, 20.0, 2.0, 18.0)),
         ..Default::default()
     }));
-    let mut app = App::new(None);
-    let doc = DocumentFixture::new(vec!["hello world".to_string()], 80, 10.0);
-    app.push_entry_for_test(doc, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let doc = AppTestSession::document(vec!["hello world".to_string()]);
+    let app = AppTestSession::with_plugin(doc, RecordingWysiwygPlugin::new(state.clone()));
 
     let rect = app.plugin_cursor_window_rect(5).expect("should return rect");
     let bounds = app.plugin_render_bounds();
@@ -5292,11 +5119,9 @@ fn wysiwyg_preedit_cursor_rect_resolves_with_cursor_window_rect() {
         cursor_rect: Some((10.0, 5.0, 2.0, 18.0)),
         ..RecordingWysiwygState::default()
     }));
-    let mut app = App::new(None);
-    let mut document = DocumentFixture::new(vec!["ni hao".to_string()], 80, 10.0);
+    let mut document = AppTestSession::document(vec!["ni hao".to_string()]);
     document.cursor_move_to_offset(3);
-    app.push_entry_for_test(document, Box::new(RecordingWysiwygPlugin::new(state.clone())));
-    app.switch_workspace_for_test(0);
+    let mut app = AppTestSession::with_plugin(document, RecordingWysiwygPlugin::new(state.clone()));
 
     // Set preedit text to simulate IME composition
     set_editor_preedit_for_test(&mut app, "ni", None);
@@ -5423,17 +5248,12 @@ fn markdown_paragraph_transactions_restore_source_and_cursor_through_history() {
         let fixture_directory = tempfile::tempdir().expect("paragraph history fixture directory");
         let fixture_path = fixture_directory.path().join("paragraph-history.md");
         std::fs::write(&fixture_path, case.source).expect("write exact paragraph fixture bytes");
-        let mut app = App::new(None);
         let mut document = DocumentFixture::from_file(&fixture_path, 80, 10.0)
             .expect("load paragraph fixture with its original newline encoding");
         document.cursor_move_to_offset(case.cursor_prefix.len());
         document.cursor_mut().selection_anchor =
             case.selection.as_ref().map(|selection| selection.start);
-        app.push_entry_for_test(
-            document,
-            Box::new(textora_markdown::view::MarkdownEditorView::new()),
-        );
-        app.switch_workspace_for_test(0);
+        let mut app = AppTestSession::with_markdown(document);
         app.sync_plugin_state();
         let _ = app.dispatch_transactional_edit_for_test(case.command);
         {

@@ -8,11 +8,13 @@ use ui::ThemeMode;
 use ui::button::{Button, ButtonCollection, ButtonStyle};
 use ui::core::widget::{ControlAction, TextPayload, WidgetId};
 use ui::core::{Dock, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction};
-use ui::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView, FormViewStyle};
-use ui::inline_group::{CrossAlignment, InlineChild, InlineGroup, MainAlignment};
-use ui::label::{Label, LabelStyle};
-use ui::switch::Switch;
-use ui::text_box::TextBox;
+use ui::form::{FormRow, FormSection, FormView, FormViewStyle};
+use ui::label::LabelStyle;
+use ui::modal_frame::SettingsPanelColumns;
+use ui::settings_schema::{
+    SettingsCategorySpec, SettingsFieldSpec, SettingsFormLayout, SettingsSectionSpec,
+    parse_font_family, parse_font_size, parse_line_height_ratio, parse_tab_width, theme_mode_field,
+};
 use ui::theme::SettingsTheme;
 
 use crate::settings_overlay::{
@@ -20,29 +22,18 @@ use crate::settings_overlay::{
     ProductSettingsUpdate, SettingsOverlayAction, SettingsOverlayInput,
 };
 
-const SIDEBAR_WIDTH_LOGICAL: f32 = 152.0;
-const COMPACT_SIDEBAR_WIDTH_LOGICAL: f32 = 104.0;
-const COMPACT_LAYOUT_THRESHOLD_LOGICAL: f32 = 520.0;
-const SIDEBAR_TOP_INSET_LOGICAL: f32 = 12.0;
-const CATEGORY_HORIZONTAL_INSET_LOGICAL: f32 = 10.0;
-const CATEGORY_HEIGHT_LOGICAL: f32 = 34.0;
-const CATEGORY_GAP_LOGICAL: f32 = 4.0;
-const FORM_INSET_LOGICAL: f32 = 20.0;
-const COMPACT_FORM_INSET_LOGICAL: f32 = 12.0;
-const FORM_GAP_LOGICAL: f32 = 12.0;
-const TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
 const CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
+const SETTINGS_FORM_LAYOUT: SettingsFormLayout = SettingsFormLayout::new(240.0);
+#[cfg(test)]
+const TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
+#[cfg(test)]
 const SEGMENT_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(4);
+#[cfg(test)]
 const ROW_HEIGHT_LOGICAL: f32 = 64.0;
-const STACKED_ROW_HEIGHT_LOGICAL: f32 = 120.0;
-const ROW_STACK_GAP_LOGICAL: f32 = 8.0;
-const ROW_LABEL_WIDTH_LOGICAL: f32 = 240.0;
+#[cfg(test)]
 const ROW_COLUMN_GAP_LOGICAL: f32 = 12.0;
-const ROW_VERTICAL_INSET_LOGICAL: f32 = 10.0;
+#[cfg(test)]
 const ROW_HORIZONTAL_INSET_LOGICAL: f32 = 16.0;
-const SECTION_TITLE_GAP_LOGICAL: f32 = 6.0;
-const SECTION_DESCRIPTION_GAP_LOGICAL: f32 = 14.0;
-const SECTION_CORNER_RADIUS_LOGICAL: f32 = 10.0;
 const SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 const MESSAGE_HEIGHT_LOGICAL: f32 = 40.0;
 const MESSAGE_GAP_LOGICAL: f32 = 10.0;
@@ -72,12 +63,6 @@ const AUTO_SAVE_DELAY_ID: WidgetId = WidgetId(0x6e6f_746f_6175_746f);
 const CATALOG_BACKUP_RETENTION_ID: WidgetId = WidgetId(0x6e6f_746f_6261_636b);
 const RETRY_PERSISTENCE_ID: WidgetId = WidgetId(0x6e6f_746f_7265_7472);
 
-const MINIMUM_FONT_SIZE: f32 = 6.0;
-const MAXIMUM_FONT_SIZE: f32 = 72.0;
-const MINIMUM_LINE_HEIGHT_RATIO: f32 = 1.0;
-const MAXIMUM_LINE_HEIGHT_RATIO: f32 = 3.0;
-const MINIMUM_TAB_WIDTH: usize = 1;
-const MAXIMUM_TAB_WIDTH: usize = 16;
 const MINIMUM_RUNTIME_TAB_LIMIT: usize = 1;
 const MAXIMUM_RUNTIME_TAB_LIMIT: usize = 128;
 const MINIMUM_AUTO_SAVE_DELAY_MILLIS: u64 = 100;
@@ -94,6 +79,13 @@ enum NotoraSettingsCategory {
     Workspace,
 }
 
+const CATEGORIES: [(NotoraSettingsCategory, SettingsCategorySpec); 4] = [
+    (NotoraSettingsCategory::Appearance, SettingsCategorySpec::new(APPEARANCE_CATEGORY_ID, "外观")),
+    (NotoraSettingsCategory::Editor, SettingsCategorySpec::new(EDITOR_CATEGORY_ID, "编辑器")),
+    (NotoraSettingsCategory::Interface, SettingsCategorySpec::new(INTERFACE_CATEGORY_ID, "界面")),
+    (NotoraSettingsCategory::Workspace, SettingsCategorySpec::new(WORKSPACE_CATEGORY_ID, "工作区")),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FieldValidation {
     id: WidgetId,
@@ -107,7 +99,6 @@ pub(super) struct NotoraSettingsView {
     input: SettingsOverlayInput,
     active_category: NotoraSettingsCategory,
     category_buttons: ButtonCollection,
-    category_rects: Vec<Rect>,
     retry_pointer_active: bool,
     form: FormView,
     form_rect: Rect,
@@ -131,7 +122,6 @@ impl NotoraSettingsView {
             input,
             active_category,
             category_buttons: ButtonCollection::new(Vec::new()),
-            category_rects: Vec::new(),
             retry_pointer_active: false,
             form: FormView::new(FormViewStyle::default()),
             form_rect: Rect::ZERO,
@@ -179,8 +169,15 @@ impl NotoraSettingsView {
             self.retry_button.set_style(action_button_style(next_theme));
             self.form_needs_layout = true;
         }
-        self.layout_categories(context);
-        self.layout_form_and_message(context);
+        let columns = SettingsPanelColumns::new(self.rect.w, context.dpi);
+        self.sidebar_width = columns.sidebar_width;
+        SettingsCategorySpec::layout_buttons(
+            &mut self.category_buttons,
+            self.sidebar_width,
+            PANEL_HEADER_HEIGHT_LOGICAL,
+            context,
+        );
+        self.layout_form_and_message(columns, context);
     }
 
     pub(super) fn paint(&self, context: &mut PaintCtx<'_>) {
@@ -288,31 +285,17 @@ impl NotoraSettingsView {
 
     fn build_category_buttons(&self) -> ButtonCollection {
         ButtonCollection::new(
-            [
-                (NotoraSettingsCategory::Appearance, "外观", APPEARANCE_CATEGORY_ID),
-                (NotoraSettingsCategory::Editor, "编辑器", EDITOR_CATEGORY_ID),
-                (NotoraSettingsCategory::Interface, "界面", INTERFACE_CATEGORY_ID),
-                (NotoraSettingsCategory::Workspace, "工作区", WORKSPACE_CATEGORY_ID),
-            ]
-            .into_iter()
-            .map(|(category, title, id)| {
-                let mut button = Button::new(id, category_button_style(self.settings_theme));
-                button.set_text(Some(title.to_owned()));
-                button.set_selected(category == self.active_category);
-                button
-            })
-            .collect(),
+            CATEGORIES
+                .iter()
+                .map(|(category, spec)| {
+                    spec.button(*category == self.active_category, self.settings_theme.application)
+                })
+                .collect(),
         )
     }
 
     fn category_for_id(id: WidgetId) -> Option<NotoraSettingsCategory> {
-        match id {
-            APPEARANCE_CATEGORY_ID => Some(NotoraSettingsCategory::Appearance),
-            EDITOR_CATEGORY_ID => Some(NotoraSettingsCategory::Editor),
-            INTERFACE_CATEGORY_ID => Some(NotoraSettingsCategory::Interface),
-            WORKSPACE_CATEGORY_ID => Some(NotoraSettingsCategory::Workspace),
-            _ => None,
-        }
+        CATEGORIES.iter().find_map(|&(category, spec)| (spec.id == id).then_some(category))
     }
 
     fn sync_category_selection(&mut self) {
@@ -323,36 +306,12 @@ impl NotoraSettingsView {
         }
     }
 
-    fn layout_categories(&mut self, context: &mut LayoutCtx<'_>) {
-        let compact = self.rect.w < COMPACT_LAYOUT_THRESHOLD_LOGICAL * context.dpi;
-        let sidebar_width_logical =
-            if compact { COMPACT_SIDEBAR_WIDTH_LOGICAL } else { SIDEBAR_WIDTH_LOGICAL };
-        self.sidebar_width = (sidebar_width_logical * context.dpi).min(self.rect.w);
-        let mut category_rects = Vec::with_capacity(self.category_buttons.buttons().len());
-        let mut category_y =
-            (PANEL_HEADER_HEIGHT_LOGICAL + SIDEBAR_TOP_INSET_LOGICAL) * context.dpi;
-        for button in self.category_buttons.buttons_mut() {
-            button.set_style(category_button_style(self.settings_theme));
-            let rect = Rect::new(
-                CATEGORY_HORIZONTAL_INSET_LOGICAL * context.dpi,
-                category_y,
-                (self.sidebar_width - CATEGORY_HORIZONTAL_INSET_LOGICAL * 2.0 * context.dpi)
-                    .max(0.0),
-                CATEGORY_HEIGHT_LOGICAL * context.dpi,
-            );
-            category_rects.push(rect);
-            category_y += rect.h + CATEGORY_GAP_LOGICAL * context.dpi;
-        }
-        self.category_buttons.set_rects(category_rects.clone(), context);
-        self.category_rects = category_rects;
-    }
-
-    fn layout_form_and_message(&mut self, context: &mut LayoutCtx<'_>) {
-        let compact = self.rect.w < COMPACT_LAYOUT_THRESHOLD_LOGICAL * context.dpi;
-        let form_inset_logical =
-            if compact { COMPACT_FORM_INSET_LOGICAL } else { FORM_INSET_LOGICAL };
-        let form_inset = form_inset_logical * context.dpi;
-        let form_gap = FORM_GAP_LOGICAL * context.dpi;
+    fn layout_form_and_message(
+        &mut self,
+        columns: SettingsPanelColumns,
+        context: &mut LayoutCtx<'_>,
+    ) {
+        let SettingsPanelColumns { form_inset, form_gap, .. } = columns;
         let header_height = PANEL_HEADER_HEIGHT_LOGICAL * context.dpi;
         let message_height =
             if self.message_text().is_some() { MESSAGE_HEIGHT_LOGICAL * context.dpi } else { 0.0 };
@@ -507,28 +466,13 @@ impl NotoraSettingsView {
     }
 
     fn theme_mode_row(&self) -> FormRow {
-        let mode = self.input.product_settings.appearance.theme_mode;
-        let buttons = [
-            (THEME_SYSTEM_ID, "跟随系统", mode == ThemeMode::System),
-            (THEME_DARK_ID, "深色", mode == ThemeMode::Dark),
-            (THEME_LIGHT_ID, "浅色", mode == ThemeMode::Light),
-        ]
-        .into_iter()
-        .map(|(id, title, selected)| {
-            let mut button = Button::new(id, segmented_button_style(self.settings_theme));
-            button.set_text(Some(title.to_owned()));
-            button.set_selected(selected);
-            InlineChild::fixed(Box::new(button), SEGMENT_WIDTH_LOGICAL)
-                .with_cross_size(CONTROL_HEIGHT_LOGICAL)
-        })
-        .collect();
-        let group = InlineGroup::new(buttons)
-            .with_gap(0.0)
-            .with_main_alignment(MainAlignment::End)
-            .with_alignment(CrossAlignment::Center);
-        FormRow::new(row_label("主题"), None, Box::new(group), self.settings_row_style())
+        theme_mode_field(
+            [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID],
+            self.input.product_settings.appearance.theme_mode,
+            SETTINGS_FORM_LAYOUT.row_style(),
+            self.settings_theme.application,
+        )
     }
-
     fn dispatch_form_event(
         &mut self,
         event: &Event,
@@ -652,14 +596,8 @@ impl NotoraSettingsView {
         }
     }
 
-    fn uses_stacked_rows(&self) -> bool {
-        let content_width = self.form_rect.w / self.dpi - ROW_HORIZONTAL_INSET_LOGICAL * 2.0;
-        content_width
-            < ROW_LABEL_WIDTH_LOGICAL + ROW_COLUMN_GAP_LOGICAL + SEGMENT_WIDTH_LOGICAL * 3.0
-    }
-
     fn row_height_logical(&self) -> f32 {
-        if self.uses_stacked_rows() { STACKED_ROW_HEIGHT_LOGICAL } else { ROW_HEIGHT_LOGICAL }
+        SETTINGS_FORM_LAYOUT.row_height(self.form_rect.w / self.dpi)
     }
 
     fn category_index_at(&self, px: f32, py: f32) -> Option<usize> {
@@ -746,12 +684,9 @@ impl NotoraSettingsView {
 
 impl NotoraSettingsView {
     fn settings_section(&self, title: &str, description: &str, rows: Vec<FormRow>) -> FormSection {
-        FormSection::new(
-            section_title_label(title),
-            Some(description_label(description)),
-            rows,
-            self.settings_section_style(),
-        )
+        SettingsSectionSpec::new(title, description)
+            .with_description_style(LabelStyle::form_description())
+            .build(rows, SettingsSectionSpec::standard_style(self.row_height_logical()))
     }
 
     fn text_row(
@@ -762,80 +697,15 @@ impl NotoraSettingsView {
         value: &str,
         placeholder: &str,
     ) -> FormRow {
-        let mut text_box = settings_text_box(id);
-        text_box.set_text(self.text_drafts.get(&id).map(String::as_str).unwrap_or(value));
-        text_box.set_placeholder(placeholder);
-        FormRow::new(
-            row_label(title),
-            Some(description_label(description)),
-            Box::new(text_box),
-            self.settings_row_style(),
-        )
-        .with_column_control_width_logical(TEXT_BOX_WIDTH_LOGICAL)
+        let display_value = self.text_drafts.get(&id).map(String::as_str).unwrap_or(value);
+        SettingsFieldSpec::text(id, title, description, display_value, placeholder)
+            .build(SETTINGS_FORM_LAYOUT.row_style(), self.settings_theme.application)
     }
 
     fn switch_row(&self, id: WidgetId, title: &str, description: &str, checked: bool) -> FormRow {
-        FormRow::new(
-            row_label(title),
-            Some(description_label(description)),
-            Box::new(Switch::new(id, checked)),
-            self.settings_row_style(),
-        )
+        SettingsFieldSpec::toggle(id, title, description, checked)
+            .build(SETTINGS_FORM_LAYOUT.row_style(), self.settings_theme.application)
     }
-
-    fn settings_row_style(&self) -> FormRowStyle {
-        FormRowStyle {
-            min_height_logical: ROW_HEIGHT_LOGICAL,
-            label_width_logical: ROW_LABEL_WIDTH_LOGICAL,
-            column_gap_logical: ROW_COLUMN_GAP_LOGICAL,
-            responsive_threshold_logical: ROW_LABEL_WIDTH_LOGICAL
-                + ROW_COLUMN_GAP_LOGICAL
-                + SEGMENT_WIDTH_LOGICAL * 3.0,
-            stack_gap_logical: ROW_STACK_GAP_LOGICAL,
-            padding_logical: [
-                ROW_VERTICAL_INSET_LOGICAL,
-                ROW_HORIZONTAL_INSET_LOGICAL,
-                ROW_VERTICAL_INSET_LOGICAL,
-                ROW_HORIZONTAL_INSET_LOGICAL,
-            ],
-        }
-    }
-
-    fn settings_section_style(&self) -> FormSectionStyle {
-        FormSectionStyle {
-            title_gap_logical: SECTION_TITLE_GAP_LOGICAL,
-            description_gap_logical: SECTION_DESCRIPTION_GAP_LOGICAL,
-            row_height_logical: self.row_height_logical(),
-            corner_radius_logical: SECTION_CORNER_RADIUS_LOGICAL,
-            ..FormSectionStyle::default()
-        }
-    }
-}
-
-fn settings_text_box(id: WidgetId) -> TextBox {
-    let mut text_box = TextBox::with_id(id);
-    text_box.set_fixed_size_logical(TEXT_BOX_WIDTH_LOGICAL, CONTROL_HEIGHT_LOGICAL);
-    text_box
-}
-
-fn section_title_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_section_title())
-}
-
-fn row_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_row_title())
-}
-
-fn description_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_description())
-}
-
-fn category_button_style(settings: SettingsTheme) -> ButtonStyle {
-    ButtonStyle::category(settings.application)
-}
-
-fn segmented_button_style(settings: SettingsTheme) -> ButtonStyle {
-    ButtonStyle::segmented(settings.application)
 }
 
 fn action_button_style(settings: SettingsTheme) -> ButtonStyle {
@@ -849,11 +719,6 @@ fn paint_widget_at(widget: &impl Widget, rect: Rect, context: &mut PaintCtx<'_>)
     context.list.offset = saved_offset;
 }
 
-fn parse_non_empty(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
 fn parse_number<T: std::str::FromStr + PartialOrd>(
     value: &str,
     minimum: T,
@@ -864,23 +729,13 @@ fn parse_number<T: std::str::FromStr + PartialOrd>(
 
 fn parse_text_update(id: WidgetId, value: &str) -> Option<ProductSettingsUpdate> {
     Some(match id {
-        FONT_FAMILY_ID => ProductSettingsUpdate::FontFamily(parse_non_empty(value)?),
-        UI_FONT_FAMILY_ID => ProductSettingsUpdate::UiFontFamily(parse_non_empty(value)?),
-        FONT_SIZE_ID => ProductSettingsUpdate::FontSize(parse_number(
-            value,
-            MINIMUM_FONT_SIZE,
-            MAXIMUM_FONT_SIZE,
-        )?),
-        LINE_HEIGHT_RATIO_ID => ProductSettingsUpdate::LineHeightRatio(parse_number(
-            value,
-            MINIMUM_LINE_HEIGHT_RATIO,
-            MAXIMUM_LINE_HEIGHT_RATIO,
-        )?),
-        TAB_WIDTH_ID => ProductSettingsUpdate::TabWidth(parse_number(
-            value,
-            MINIMUM_TAB_WIDTH,
-            MAXIMUM_TAB_WIDTH,
-        )?),
+        FONT_FAMILY_ID => ProductSettingsUpdate::FontFamily(parse_font_family(value).ok()?),
+        UI_FONT_FAMILY_ID => ProductSettingsUpdate::UiFontFamily(parse_font_family(value).ok()?),
+        FONT_SIZE_ID => ProductSettingsUpdate::FontSize(parse_font_size(value).ok()?),
+        LINE_HEIGHT_RATIO_ID => {
+            ProductSettingsUpdate::LineHeightRatio(parse_line_height_ratio(value).ok()?)
+        }
+        TAB_WIDTH_ID => ProductSettingsUpdate::TabWidth(parse_tab_width(value).ok()?),
         RUNTIME_TAB_LIMIT_ID => ProductSettingsUpdate::RuntimeTabLimit(parse_number(
             value,
             MINIMUM_RUNTIME_TAB_LIMIT,
@@ -1061,7 +916,7 @@ mod tests {
     fn category_switch_is_local_and_requests_a_redraw() {
         let theme = ui::theme::test_theme();
         let mut view = laid_out_view();
-        let category_rect = view.category_rects[3];
+        let category_rect = view.category_buttons.rects()[3];
         let click_x = category_rect.x + category_rect.w * 0.5;
         let click_y = category_rect.y + category_rect.h * 0.5;
         let mut context = EventCtx::new(&theme, 1.0);

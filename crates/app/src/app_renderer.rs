@@ -61,13 +61,17 @@ mod sidebar_chrome_tests {
     }
 }
 
-fn perf_logging_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var(PERF_LOG_ENV).is_ok_and(|value| {
+fn logging_enabled(variable: &str, cache: &'static OnceLock<bool>) -> bool {
+    *cache.get_or_init(|| {
+        std::env::var(variable).is_ok_and(|value| {
             !matches!(value.as_str(), "" | "0" | "false" | "FALSE" | "off" | "OFF")
         })
     })
+}
+
+fn perf_logging_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    logging_enabled(PERF_LOG_ENV, &ENABLED)
 }
 
 fn perf_log_threshold_us() -> u128 {
@@ -86,11 +90,7 @@ fn should_log_perf(elapsed_us: u128) -> bool {
 
 fn wysiwyg_cursor_logging_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var(WYSIWYG_CURSOR_LOG_ENV).is_ok_and(|value| {
-            !matches!(value.as_str(), "" | "0" | "false" | "FALSE" | "off" | "OFF")
-        })
-    })
+    logging_enabled(WYSIWYG_CURSOR_LOG_ENV, &ENABLED)
 }
 
 fn needs_redraw_after_render(
@@ -135,7 +135,7 @@ mod tests {
             .rsplit_once("    fn render_with_runtime_resources(")
             .expect("renderer should compose frames with runtime resources");
         let present_position = render
-            .find(".submit_surface_frame_with_timing(")
+            .find("frame.submit_surface(")
             .expect("renderer should present through the shared surface submission");
         let startup_position = render
             .find("AppEvent::StartBackgroundServices")
@@ -192,13 +192,7 @@ mod tests {
 
     #[test]
     fn canvas_prepare_resolves_viewport_before_render_canvas() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut app = App::new(None);
-        app.push_entry_for_test(
-            DocumentFixture::new(vec!["canvas".to_string()], 10, 10.0),
-            Box::new(CanvasSequencePlugin { events: Rc::clone(&events) }),
-        );
-        app.switch_workspace_for_test(0);
+        let (mut app, state) = canvas_fixture("canvas", None);
         let mut shaper = shaping::Shaper::new().expect("测试画布插件必须能够创建文本整形器");
 
         let snapshot = app
@@ -209,18 +203,12 @@ mod tests {
         let mut tab = app.active_tab_session_mut().expect("测试工作区必须保留活动画布标签");
         let _ = tab.render_canvas_plugin(&snapshot, &theme, &mut shaper, dpi);
 
-        assert_eq!(&*events.borrow(), &["prepare", "render_canvas"]);
+        assert_eq!(state.borrow().events, &["prepare", "render_canvas"]);
     }
 
     #[test]
     fn canvas_prepare_replaces_cached_legacy_scrollbar_bounds() {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let mut app = App::new(None);
-        app.push_entry_for_test(
-            DocumentFixture::new(vec!["canvas".to_string()], 10, 10.0),
-            Box::new(CanvasSequencePlugin { events }),
-        );
-        app.switch_workspace_for_test(0);
+        let (mut app, _) = canvas_fixture("canvas", None);
         app.editor_runtime
             .edit_settings(|settings| settings.view_mode = ui::view_mode::ViewMode::Tabs);
         let metrics = app.ui_metrics();
@@ -266,14 +254,8 @@ mod tests {
 
     #[test]
     fn canvas_prepare_uses_metrics_after_source_sync() {
-        let state = Rc::new(RefCell::new(SourceSynchronizedCanvasState::default()));
-        let mut app = App::new(None);
         let source = "synchronized canvas source";
-        app.push_entry_for_test(
-            DocumentFixture::new(vec![source.to_string()], 10, 10.0),
-            Box::new(SourceSynchronizedCanvasPlugin { state: Rc::clone(&state) }),
-        );
-        app.switch_workspace_for_test(0);
+        let (mut app, state) = canvas_fixture(source, Some(1.0));
         let mut shaper = shaping::Shaper::new().expect("测试画布插件必须能够创建文本整形器");
 
         let snapshot = app
@@ -287,13 +269,7 @@ mod tests {
 
     #[test]
     fn prepared_canvas_layouts_synced_overlay_and_registers_its_editor_bounds() {
-        let state = Rc::new(RefCell::new(SourceSynchronizedCanvasState::new(200.0)));
-        let mut app = App::new(None);
-        app.push_entry_for_test(
-            DocumentFixture::new(vec!["canvas source".to_string()], 10, 10.0),
-            Box::new(SourceSynchronizedCanvasPlugin { state: Rc::clone(&state) }),
-        );
-        app.switch_workspace_for_test(0);
+        let (mut app, state) = canvas_fixture("canvas source", Some(200.0));
         let mut shaper = shaping::Shaper::new().expect("测试画布插件必须能够创建文本整形器");
 
         let mut frame = app.editor_runtime.begin_frame().expect("无窗口的测试可以开始帧");
@@ -365,95 +341,30 @@ mod tests {
         assert!(vertices.iter().any(|vertex| (vertex.position[0] - right).abs() < f32::EPSILON));
     }
 
-    struct CanvasSequencePlugin {
-        events: Rc<RefCell<Vec<&'static str>>>,
+    fn canvas_fixture(source: &str, width_scale: Option<f32>) -> (App, Rc<RefCell<CanvasProbe>>) {
+        let state = Rc::new(RefCell::new(CanvasProbe { width_scale, ..Default::default() }));
+        let mut app = App::new(None);
+        app.push_entry_for_test(
+            DocumentFixture::new(vec![source.to_owned()], 10, 10.0),
+            Box::new(CanvasPlugin { state: Rc::clone(&state) }),
+        );
+        app.switch_workspace_for_test(0);
+        (app, state)
     }
 
-    impl ViewPlugin for CanvasSequencePlugin {
-        fn name(&self) -> &str {
-            "canvas_frame_sequence_test"
-        }
-
-        fn mode(&self) -> ui::plugin::PluginMode {
-            ui::plugin::PluginMode::Canvas
-        }
-
-        fn render(
-            &mut self,
-            _doc: &dyn textora_core::document::DocView,
-            _bounds: ui::core::geom::Rect,
-            _theme: &ui::theme::Theme,
-            _shaper: &mut shaping::Shaper,
-            _dpi_scale: f32,
-        ) -> ui::core::paint::DrawList {
-            self.events.borrow_mut().push("render");
-            ui::core::paint::DrawList::new()
-        }
-    }
-
-    impl ui::plugin::ViewPluginCapabilities for CanvasSequencePlugin {
-        fn canvas_mut(&mut self) -> Option<&mut dyn ui::plugin::CanvasView> {
-            Some(self)
-        }
-    }
-
-    impl ui::plugin::CanvasView for CanvasSequencePlugin {
-        fn prepare_canvas(
-            &mut self,
-            _doc: &dyn textora_core::document::DocView,
-            _theme: &ui::theme::Theme,
-            _shaper: &mut shaping::Shaper,
-            _dpi_scale: f32,
-        ) -> Option<CanvasContentMetrics> {
-            self.events.borrow_mut().push("prepare");
-            Some(CanvasContentMetrics {
-                content_bounds: ui::core::geom::Rect::new(0.0, 0.0, 1_600.0, 1_200.0),
-                focus_anchor: Some(CanvasPoint::new(0.0, 0.0)),
-            })
-        }
-
-        fn render_canvas(
-            &mut self,
-            _doc: &dyn textora_core::document::DocView,
-            _viewport: &ui::canvas::CanvasViewportSnapshot,
-            _theme: &ui::theme::Theme,
-            _shaper: &mut shaping::Shaper,
-            _dpi_scale: f32,
-        ) -> ui::core::paint::DrawList {
-            self.events.borrow_mut().push("render_canvas");
-            ui::core::paint::DrawList::new()
-        }
-    }
-
-    struct SourceSynchronizedCanvasState {
+    #[derive(Default)]
+    struct CanvasProbe {
         events: Vec<&'static str>,
         source: String,
         generation: Option<u32>,
-        content_width_scale: f32,
+        width_scale: Option<f32>,
     }
 
-    impl SourceSynchronizedCanvasState {
-        fn new(content_width_scale: f32) -> Self {
-            Self {
-                events: Vec::new(),
-                source: String::new(),
-                generation: None,
-                content_width_scale,
-            }
-        }
+    struct CanvasPlugin {
+        state: Rc<RefCell<CanvasProbe>>,
     }
 
-    impl Default for SourceSynchronizedCanvasState {
-        fn default() -> Self {
-            Self::new(1.0)
-        }
-    }
-
-    struct SourceSynchronizedCanvasPlugin {
-        state: Rc<RefCell<SourceSynchronizedCanvasState>>,
-    }
-
-    impl ViewPlugin for SourceSynchronizedCanvasPlugin {
+    impl ViewPlugin for CanvasPlugin {
         fn name(&self) -> &str {
             "source_synchronized_canvas_test"
         }
@@ -470,6 +381,7 @@ mod tests {
             _shaper: &mut shaping::Shaper,
             _dpi_scale: f32,
         ) -> ui::core::paint::DrawList {
+            self.state.borrow_mut().events.push("render");
             ui::core::paint::DrawList::new()
         }
 
@@ -479,6 +391,9 @@ mod tests {
             reason: ui::plugin::SyncReason,
             load_source: &mut dyn FnMut() -> String,
         ) -> ui::plugin::SyncOutcome {
+            if self.state.borrow().width_scale.is_none() {
+                return ui::plugin::SyncOutcome::Unchanged;
+            }
             if reason == ui::plugin::SyncReason::Normal
                 && self.state.borrow().generation == Some(generation)
             {
@@ -492,13 +407,13 @@ mod tests {
         }
     }
 
-    impl ui::plugin::ViewPluginCapabilities for SourceSynchronizedCanvasPlugin {
+    impl ui::plugin::ViewPluginCapabilities for CanvasPlugin {
         fn canvas_mut(&mut self) -> Option<&mut dyn ui::plugin::CanvasView> {
             Some(self)
         }
     }
 
-    impl ui::plugin::CanvasView for SourceSynchronizedCanvasPlugin {
+    impl ui::plugin::CanvasView for CanvasPlugin {
         fn prepare_canvas(
             &mut self,
             _doc: &dyn textora_core::document::DocView,
@@ -508,14 +423,13 @@ mod tests {
         ) -> Option<CanvasContentMetrics> {
             let mut state = self.state.borrow_mut();
             state.events.push("prepare");
+            let (width, height, focus_anchor) = match state.width_scale {
+                Some(scale) => (state.source.len() as f32 * scale, 100.0, None),
+                None => (1600.0, 1200.0, Some(CanvasPoint::new(0.0, 0.0))),
+            };
             Some(CanvasContentMetrics {
-                content_bounds: ui::core::geom::Rect::new(
-                    0.0,
-                    0.0,
-                    state.source.len() as f32 * state.content_width_scale,
-                    100.0,
-                ),
-                focus_anchor: None,
+                content_bounds: ui::Rect::new(0.0, 0.0, width, height),
+                focus_anchor,
             })
         }
 
@@ -586,12 +500,12 @@ impl App {
         // This frame satisfies requests made before painting. The frame tail
         // handles fresh requests raised during preparation or painting.
         self.editor_runtime.take_redraw_request();
-        let mut frame = self.editor_runtime.begin_frame().ok()?;
-        let outcome = EditorRuntime::with_render_resources_for(
+        let outcome = EditorRuntime::with_frame_for(
             self,
             |app| &mut app.editor_runtime,
-            |app, resources| app.render_with_runtime_resources(resources, &mut frame),
-        );
+            |app, resources, frame| Ok(app.render_with_runtime_resources(resources, frame)),
+        )
+        .ok()?;
         match outcome {
             FrameRenderOutcome::Rendered(submission) => Some(submission),
             FrameRenderOutcome::Aborted => None,
@@ -619,9 +533,6 @@ impl App {
                     .log_startup_point("first_frame_aborted", format_args!(" reason=empty_editor"));
             }
             return FrameRenderOutcome::Aborted;
-        }
-        if let Some(text) = resources.text.as_mut() {
-            text.begin_frame();
         }
         self.platform.clear_redraw();
         let screen_w = self.screen_width();
@@ -660,20 +571,23 @@ impl App {
         });
         let perf_paint_chrome_us = paint_chrome_started_at.elapsed().as_micros();
 
-        let mut vertices = Vec::new();
-        let frame_drain_started_at = Instant::now();
-        frame.drain_into(ui::core::Screen::new(screen_w, screen_h), resources, &mut vertices);
-        let perf_chrome_drain_us = frame_drain_started_at.elapsed().as_micros();
-
         let [red, green, blue, _] = self.editor_runtime.theme().editor.background;
-        let submit_result = resources.submit_surface_frame_with_timing(
-            &vertices,
+        let frame_drain_started_at = Instant::now();
+        let mut vertex_count = 0;
+        let mut perf_chrome_drain_us = 0;
+        let submit_result = frame.submit_surface(
+            ui::Screen::new(screen_w, screen_h),
+            resources,
             SurfaceFrameOptions {
                 background: [red, green, blue, 1.0],
                 empty_frame_target: EmptyFrameTarget::MultisampledWhenTextAvailable,
                 window_corner_clip: WindowCornerClip::Preserve,
             },
             self.platform.has_pending_input_sample(),
+            |count| {
+                vertex_count = count;
+                perf_chrome_drain_us = frame_drain_started_at.elapsed().as_micros();
+            },
         );
         let submission = match submit_result {
             Ok(Some(submission)) => submission,
@@ -725,7 +639,7 @@ impl App {
                     perf_paint_chrome_us as f64 / 1_000.0,
                     perf_chrome_drain_us as f64 / 1_000.0,
                     resources.last_surface_report(),
-                    vertices.len(),
+                    vertex_count,
                 ),
             );
             if let Some(event_loop_proxy) = self.platform.event_loop_proxy() {
@@ -739,7 +653,7 @@ impl App {
             let plugin = self.active_plugin_name().unwrap_or("unknown");
             eprintln!(
                 "[perf:app_render] plugin={plugin} total={_total_render_us}us sync_prepare={perf_sync_prepare_us}us editor_paint={perf_editor_paint_us}us chrome_drain={perf_chrome_drain_us}us gpu_submit={perf_gpu_submit_us}us vertices={}",
-                vertices.len(),
+                vertex_count,
             );
         }
         #[cfg(debug_assertions)]

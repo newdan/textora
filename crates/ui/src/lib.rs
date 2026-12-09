@@ -19,6 +19,8 @@ pub mod plugin;
 pub mod render_geom;
 pub mod settings;
 pub mod tapered_path;
+#[cfg(test)]
+mod test_support;
 pub mod theme;
 mod theme_file;
 mod theme_registry;
@@ -27,6 +29,7 @@ pub mod view_mode;
 pub mod viewport;
 mod widgets;
 pub use widgets::inspector_panel;
+pub use widgets::settings_view::schema as settings_schema;
 
 // 语义根级 re-export：稳定路径
 pub use widgets::{

@@ -29,6 +29,7 @@ pub struct RenderResources {
     pub gpu: Option<GpuState>,
     pub frame_cache: crate::frame_cache::FrameCache,
     last_surface_report: Option<SurfaceFrameReport>,
+    surface_vertices: Vec<GlyphVertex>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,17 +75,7 @@ impl RenderResources {
 
     /// 提交已按产品顺序组合的顶点，并返回 GPU 队列提交与呈现的耗时。
     /// 缺少 GPU 或无法取得当前表面纹理时，返回 `Ok(None)`。
-    pub fn submit_surface_frame(
-        &mut self,
-        vertices: &[GlyphVertex],
-        options: SurfaceFrameOptions,
-    ) -> Result<Option<Duration>, GpuError> {
-        Ok(self
-            .submit_surface_frame_with_timing(vertices, options, false)?
-            .map(|submission| submission.submit_and_present))
-    }
-
-    pub fn submit_surface_frame_with_timing(
+    fn submit_surface_frame_with_timing(
         &mut self,
         vertices: &[GlyphVertex],
         options: SurfaceFrameOptions,
@@ -407,6 +398,25 @@ impl EditorFrame {
         Ok(())
     }
 
+    /// Drain in paint order and reuse the allocation even if acquisition skips a frame.
+    pub fn submit_surface(
+        &mut self,
+        screen: ui::Screen,
+        resources: &mut RenderResources,
+        options: SurfaceFrameOptions,
+        measure_preparation: bool,
+        drained: impl FnOnce(usize),
+    ) -> Result<Option<SurfaceFrameSubmission>, GpuError> {
+        let mut vertices = std::mem::take(&mut resources.surface_vertices);
+        self.drain_into(screen, resources, &mut vertices);
+        drained(vertices.len());
+        let result =
+            resources.submit_surface_frame_with_timing(&vertices, options, measure_preparation);
+        vertices.clear();
+        resources.surface_vertices = vertices;
+        result
+    }
+
     pub fn drain_into(
         &mut self,
         screen: ui::Screen,
@@ -513,15 +523,23 @@ mod tests {
     fn headless_frame_submission_reports_no_presentation() {
         let mut resources = RenderResources::default();
 
-        let submission = resources.submit_surface_frame(
-            &[],
+        let mut frame = frame(theme(), 1.0, None);
+        resources.surface_vertices.reserve(64);
+        let capacity = resources.surface_vertices.capacity();
+        let mut drained = None;
+        let submission = frame.submit_surface(
+            ui::Screen::new(800.0, 600.0),
+            &mut resources,
             SurfaceFrameOptions {
                 background: [0.0; 4],
                 empty_frame_target: EmptyFrameTarget::Surface,
                 window_corner_clip: WindowCornerClip::Synchronize(None),
             },
+            false,
+            |count| drained = Some(count),
         );
-
+        assert_eq!(drained, Some(0));
+        assert_eq!(resources.surface_vertices.capacity(), capacity);
         assert!(matches!(submission, Ok(None)));
         assert_eq!(
             resources.last_surface_report(),

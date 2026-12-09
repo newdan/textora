@@ -1,4 +1,5 @@
 use crate::{App, AppEvent, Edition, headless_init, parse_args};
+use appkit_shell::DesktopAppShell;
 use winit::event_loop::EventLoop;
 
 pub fn launch(edition: Edition) {
@@ -43,5 +44,5 @@ pub fn launch(edition: Edition) {
         std::process::exit(1);
     }
     app.set_event_loop_proxy(event_loop_proxy);
-    event_loop.run_app(&mut app).expect("event loop error");
+    event_loop.run_app(&mut DesktopAppShell::new(app)).expect("event loop error");
 }

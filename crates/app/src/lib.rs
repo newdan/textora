@@ -57,6 +57,8 @@ mod app_renderer;
 mod app_reshape;
 mod app_scroll;
 mod app_tab;
+#[cfg(test)]
+mod app_test_session;
 mod app_window;
 mod cli;
 pub(crate) mod dispatch;

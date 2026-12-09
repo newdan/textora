@@ -9,6 +9,7 @@ use crate::core::widget::{
     ControlAction, Event, EventCtx, TextPayload, Widget, WidgetAction, WidgetId,
 };
 use crate::core::{Clipboard, KeyCode, LayoutCtx, Modifiers, MouseButton, PaintCtx, Rect};
+use crate::test_support::{WidgetDriver, default_theme};
 
 #[test]
 fn password_mode_owns_the_input_method_policy() {
@@ -511,12 +512,16 @@ fn double_click_selects_the_word_at_the_pointer() {
 fn triple_click_selects_all_single_line_text() {
     let mut text_box = laid_out_widget(TextBox::new());
     text_box.set_text("hello world");
-    let pointer_x = text_box.rect.x + text_box.text_pad;
+    let position = (text_box.rect.x + text_box.text_pad, 14.0);
+    let theme = default_theme();
+    let mut context = EventCtx::new(&theme, 1.0);
+    let mut driver = WidgetDriver::new(&mut text_box, &mut context);
 
-    for _ in 0..3 {
-        assert!(text_box.on_mouse_down(pointer_x, 14.0));
-        text_box.on_mouse_up();
+    for (pressed, _) in driver.double_click(position) {
+        assert_eq!(pressed, Some(WidgetAction::Consumed));
     }
+    let (pressed, _) = driver.click(position);
+    assert_eq!(pressed, Some(WidgetAction::Consumed));
 
     assert_eq!(text_box.selection_text(), Some("hello world"));
 }

@@ -3,6 +3,7 @@ use std::ops::Range;
 use crate::core::Rect;
 use crate::core::text_layout::wrap_text_to_lines;
 use crate::core::text_util::estimate_text_width_px;
+use crate::core::virtual_list::VirtualListCore;
 
 use super::CardInput;
 
@@ -145,35 +146,62 @@ impl VirtualCardListLayout {
     }
 }
 
+impl CardPlacement {
+    fn span(&self) -> Range<f32> {
+        self.top_px..self.top_px + self.height_px
+    }
+}
+
+impl VirtualCardListLayout {
+    fn viewport(&self) -> VirtualListCore {
+        VirtualListCore::new(self.scroll_offset_px..self.scroll_offset_px + self.viewport_rect.h)
+    }
+
+    pub(super) fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.viewport_rect.contains(x, y) {
+            return None;
+        }
+        self.viewport().row_at(
+            &self.card_placements,
+            CardPlacement::span,
+            y - self.viewport_rect.y + self.scroll_offset_px,
+        )
+    }
+
+    pub(super) fn update_viewport(&mut self, rect: Rect, offset: f32) {
+        self.viewport_rect = rect;
+        self.scroll_offset_px =
+            VirtualListCore::clamp_scroll(offset, self.content_height_px, rect.h);
+        self.visible_range = self.viewport().intersecting_rows(
+            &self.card_placements,
+            CardPlacement::span,
+            VIRTUAL_CARD_OVERSCAN_COUNT,
+        );
+    }
+
+    pub(super) fn layout(&mut self, cards: &[CardInput], rect: Rect, offset: f32, dpi: f32) -> f32 {
+        if self.card_count != cards.len() || self.viewport_rect.w != rect.w || self.dpi != dpi {
+            self.card_placements = build_card_placements(cards, rect.w, dpi);
+            self.content_height_px =
+                self.card_placements.last().map_or(0.0, |last| last.span().end);
+            self.card_count = cards.len();
+            self.dpi = dpi;
+        }
+        self.update_viewport(rect, offset);
+        self.scroll_offset_px
+    }
+}
+
+#[cfg(test)]
 pub(super) fn build_virtual_card_layout(
     cards: &[CardInput],
-    viewport_rect: Rect,
-    scroll_offset_px: f32,
+    rect: Rect,
+    offset: f32,
     dpi: f32,
 ) -> VirtualCardListLayout {
-    let card_placements = build_card_placements(cards, viewport_rect.w, dpi);
-    let content_height_px = card_placements
-        .last()
-        .map(|placement| placement.top_px + placement.height_px)
-        .unwrap_or(0.0);
-    let first_visible = card_placements
-        .partition_point(|placement| placement.top_px + placement.height_px <= scroll_offset_px);
-    let viewport_end = scroll_offset_px + viewport_rect.h;
-    let visible_end = card_placements.partition_point(|placement| placement.top_px < viewport_end);
-    let range_start = first_visible.saturating_sub(VIRTUAL_CARD_OVERSCAN_COUNT);
-    let range_end =
-        visible_end.saturating_add(VIRTUAL_CARD_OVERSCAN_COUNT).min(cards.len()).max(range_start);
-    let visible_range = range_start..range_end;
-
-    VirtualCardListLayout {
-        viewport_rect,
-        card_count: cards.len(),
-        visible_range,
-        content_height_px,
-        card_placements,
-        scroll_offset_px,
-        dpi,
-    }
+    let mut layout = VirtualCardListLayout::default();
+    layout.layout(cards, rect, offset, dpi);
+    layout
 }
 
 fn build_card_placements(cards: &[CardInput], card_width_px: f32, dpi: f32) -> Vec<CardPlacement> {
@@ -348,5 +376,42 @@ mod tests {
             selection: super::super::CardSelection::Unselected,
             closable: false,
         }
+    }
+
+    #[test]
+    fn scrolling_reuses_measurements_but_changing_text_rebuilds_geometry() {
+        use crate::test_support::{default_theme, layout_widget};
+        use crate::virtual_card_list::{CardKey, VirtualCardListInput, VirtualCardListWidget};
+        let theme = default_theme();
+        let mut widget = VirtualCardListWidget::new();
+        let mut cards = vec![card(""); 50];
+        for (i, entry) in cards.iter_mut().enumerate() {
+            entry.key = CardKey(i as u64);
+        }
+        let rect = Rect::new(0.0, 0.0, 190.0, 180.0);
+        let mut input = VirtualCardListInput { cards, scroll_offset_px: 0.0 };
+        widget.set_input(input.clone());
+        layout_widget(&mut widget, rect, &theme, 1.0);
+        let initial = widget.layout().card_placements.as_ptr();
+        let height = widget.layout().content_height_px;
+        input.scroll_offset_px = 900.0;
+        widget.set_input(input.clone());
+        layout_widget(&mut widget, rect, &theme, 1.0);
+        assert_eq!(widget.layout().card_placements.as_ptr(), initial);
+        assert!(widget.layout().visible_range.start > 0);
+        widget.set_input(VirtualCardListInput { cards: vec![], scroll_offset_px: 0.0 });
+        input.cards[0].excerpt = "longer excerpt ".repeat(20);
+        widget.set_input(input);
+        layout_widget(&mut widget, rect, &theme, 1.0);
+        assert!(widget.layout().content_height_px > height);
+    }
+    #[test]
+    fn oversized_scroll_position_is_clamped_before_the_next_wheel_event() {
+        use crate::test_support::{default_theme, layout_widget};
+        use crate::virtual_card_list::{VirtualCardListInput, VirtualCardListWidget};
+        let mut widget = VirtualCardListWidget::new();
+        widget.set_input(VirtualCardListInput { cards: vec![card("")], scroll_offset_px: 900.0 });
+        layout_widget(&mut widget, Rect::new(0.0, 0.0, 190.0, 180.0), &default_theme(), 1.0);
+        assert_eq!(widget.input().scroll_offset_px, 0.0);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::any::Any;
 
+use crate::core::interactive::{ControlPointer, PointerRelease, paint_focus_ring};
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
@@ -58,8 +59,7 @@ pub struct SplitButtonWidget {
     menu_action_id: WidgetId,
     icon: Option<String>,
     menu: SplitButtonMenu,
-    hovered_region: Option<SplitButtonRegion>,
-    pressed_region: Option<SplitButtonRegion>,
+    pointer: ControlPointer<SplitButtonRegion>,
     focused: bool,
 }
 
@@ -81,8 +81,7 @@ impl SplitButtonWidget {
             menu_action_id: WidgetId(0),
             icon: None,
             menu: SplitButtonMenu::Closed,
-            hovered_region: None,
-            pressed_region: None,
+            pointer: ControlPointer::default(),
             focused: false,
         }
     }
@@ -90,8 +89,7 @@ impl SplitButtonWidget {
     pub fn set_input(&mut self, input: SplitButtonInput) {
         self.input = input;
         if !self.input.enabled {
-            self.hovered_region = None;
-            self.pressed_region = None;
+            self.pointer = ControlPointer::default();
             self.focused = false;
         }
     }
@@ -114,8 +112,10 @@ impl SplitButtonWidget {
             (true, SplitButtonMenu::Hidden) => self.menu = SplitButtonMenu::Closed,
             (false, _) => {
                 self.menu = SplitButtonMenu::Hidden;
-                self.hovered_region = self.hovered_region.filter(|r| *r == SplitButtonRegion::Main);
-                self.pressed_region = self.pressed_region.filter(|r| *r == SplitButtonRegion::Main);
+                self.pointer.hovered =
+                    self.pointer.hovered.filter(|r| *r == SplitButtonRegion::Main);
+                self.pointer.pressed =
+                    self.pointer.pressed.filter(|r| *r == SplitButtonRegion::Main);
             }
             _ => {}
         }
@@ -127,7 +127,7 @@ impl SplitButtonWidget {
         }
         self.menu = if menu_open { SplitButtonMenu::Open } else { SplitButtonMenu::Closed };
         if menu_open {
-            self.pressed_region = None;
+            self.pointer.pressed = None;
         }
     }
 
@@ -167,10 +167,10 @@ impl SplitButtonWidget {
         if region == SplitButtonRegion::Menu && self.menu == SplitButtonMenu::Open {
             return ButtonVisualState::Selected;
         }
-        if self.hovered_region != Some(region) {
+        if self.pointer.hovered != Some(region) {
             return ButtonVisualState::Normal;
         }
-        if self.pressed_region == Some(region) {
+        if self.pointer.pressed == Some(region) {
             ButtonVisualState::Pressed
         } else {
             ButtonVisualState::Hovered
@@ -272,14 +272,7 @@ impl Widget for SplitButtonWidget {
         }
         style.paint_outline(ctx, self.rect, state);
         if self.focused && self.input.enabled {
-            let mut focus_ring = ctx.theme.application_theme().focus_ring;
-            focus_ring[3] *= alpha;
-            ctx.list.stroke_rounded(
-                self.rect,
-                focus_ring,
-                corner_radius,
-                ctx.theme.control_metrics().focus_ring_width_logical * ctx.dpi,
-            );
+            paint_focus_ring(ctx, self.rect, corner_radius);
         }
     }
 
@@ -374,38 +367,28 @@ impl Widget for SplitButtonWidget {
         }
 
         match event {
-            Event::PointerLeave => self.hovered_region.take().map(|_| WidgetAction::Consumed),
-            Event::InteractionCancel => {
-                let interaction_changed =
-                    self.hovered_region.take().is_some() | self.pressed_region.take().is_some();
-                interaction_changed.then_some(WidgetAction::Consumed)
-            }
+            Event::PointerLeave => self.pointer.leave(),
+            Event::InteractionCancel => self.pointer.cancel(),
             Event::MouseMove { px, py } => {
-                let next_hovered_region = self.region_at(*px, *py);
-                let hover_changed = self.hovered_region != next_hovered_region;
-                self.hovered_region = next_hovered_region;
-                if self.hovered_region.is_some() {
-                    ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
-                    return Some(WidgetAction::Consumed);
-                }
-                hover_changed.then_some(WidgetAction::Consumed)
+                let region = self.region_at(*px, *py);
+                let hover_changed = self.pointer.update_hover(region, ctx);
+                (region.is_some() || hover_changed).then_some(WidgetAction::Consumed)
             }
             Event::MouseDown { px, py, button: MouseButton::Left } => {
-                self.pressed_region = self.region_at(*px, *py);
-                self.hovered_region = self.pressed_region;
-                self.pressed_region?;
+                self.pointer.pressed = self.region_at(*px, *py);
+                self.pointer.hovered = self.pointer.pressed;
+                self.pointer.pressed?;
                 Some(WidgetAction::Consumed)
             }
             Event::MouseUp { px, py, button: MouseButton::Left } => {
-                let pressed_region = self.pressed_region.take()?;
-                let released_region = self.region_at(*px, *py);
-                self.hovered_region = released_region;
-                if released_region == Some(pressed_region) {
-                    Some(WidgetAction::Control(ControlAction::Activated {
-                        id: self.action_id_for(pressed_region),
-                    }))
-                } else {
-                    Some(WidgetAction::Consumed)
+                match self.pointer.release_at(self.region_at(*px, *py)) {
+                    PointerRelease::Activated(region) => {
+                        Some(WidgetAction::Control(ControlAction::Activated {
+                            id: self.action_id_for(region),
+                        }))
+                    }
+                    PointerRelease::Cancelled => Some(WidgetAction::Consumed),
+                    PointerRelease::Uncaptured => None,
                 }
             }
             Event::KeyDown(KeyCode::Enter, modifiers)
@@ -423,7 +406,7 @@ impl Widget for SplitButtonWidget {
     }
 
     fn is_capturing(&self) -> bool {
-        self.pressed_region.is_some()
+        self.pointer.pressed.is_some()
     }
 
     fn tooltip_at(&self, px: f32, py: f32) -> Option<TooltipHint> {
@@ -479,7 +462,7 @@ mod tests {
                     let menu_color =
                         background_at(&menu_draws, menu.item_rects[0].shrink(dpi, dpi, dpi, dpi));
                     for region in [SplitButtonRegion::Main, SplitButtonRegion::Menu] {
-                        split.hovered_region = Some(region);
+                        split.pointer.hovered = Some(region);
                         let target = match region {
                             SplitButtonRegion::Main => split.main_rect(),
                             SplitButtonRegion::Menu => split.menu_rect(),
@@ -724,6 +707,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_between_regions_before_release_does_not_activate_either() {
+        let theme = crate::theme::test_theme();
+        for (pressed_x, released_x) in [(20.0, 155.0), (155.0, 20.0)] {
+            let mut widget = widget();
+            let mut context = event_context(&theme);
+            assert_eq!(
+                widget.on_event(
+                    &Event::MouseDown { px: pressed_x, py: 30.0, button: MouseButton::Left },
+                    &mut context,
+                ),
+                Some(WidgetAction::Consumed)
+            );
+            assert_eq!(
+                widget.on_event(&Event::MouseMove { px: released_x, py: 30.0 }, &mut context),
+                Some(WidgetAction::Consumed)
+            );
+            assert!(widget.is_capturing());
+            assert_eq!(
+                widget.on_event(
+                    &Event::MouseUp { px: released_x, py: 30.0, button: MouseButton::Left },
+                    &mut context,
+                ),
+                Some(WidgetAction::Consumed)
+            );
+            assert!(!widget.is_capturing());
+        }
+    }
+
+    #[test]
     fn keyboard_triggers_the_main_or_menu_action() {
         let mut widget = widget();
         let theme = crate::theme::test_theme();
@@ -746,10 +758,10 @@ mod tests {
         let mut context = event_context(&theme);
 
         let _ = widget.on_event(&Event::MouseMove { px: 20.0, py: 30.0 }, &mut context);
-        assert_eq!(widget.hovered_region, Some(SplitButtonRegion::Main));
+        assert_eq!(widget.pointer.hovered, Some(SplitButtonRegion::Main));
 
         let _ = widget.on_event(&Event::MouseMove { px: 500.0, py: 500.0 }, &mut context);
-        assert_eq!(widget.hovered_region, None);
+        assert_eq!(widget.pointer.hovered, None);
     }
 
     #[test]
@@ -770,8 +782,8 @@ mod tests {
                         Rect::new(10.0 * dpi, 20.0 * dpi, width * dpi, 28.0 * dpi),
                         dpi,
                     );
-                    widget.hovered_region = Some(SplitButtonRegion::Menu);
-                    widget.pressed_region =
+                    widget.pointer.hovered = Some(SplitButtonRegion::Menu);
+                    widget.pointer.pressed =
                         (state == ButtonVisualState::Pressed).then_some(SplitButtonRegion::Menu);
                     widget.set_menu_open(state == ButtonVisualState::Selected);
                     let mut draw_list = DrawList::new();
@@ -812,7 +824,7 @@ mod tests {
                 widget.set_presentation(SplitButtonPresentation::Toolbar);
                 widget.set_keyboard_focus(None);
                 layout(&mut widget, Rect::new(10.0 * dpi, 20.0 * dpi, 96.0 * dpi, 28.0 * dpi), dpi);
-                widget.hovered_region = Some(region);
+                widget.pointer.hovered = Some(region);
                 let target = match region {
                     SplitButtonRegion::Main => widget.main_rect(),
                     SplitButtonRegion::Menu => widget.menu_rect(),
@@ -900,8 +912,9 @@ mod tests {
                     }
                     widget.set_menu_open(true);
                 } else {
-                    widget.hovered_region = Some(region);
-                    widget.pressed_region = (state == ButtonVisualState::Pressed).then_some(region);
+                    widget.pointer.hovered = Some(region);
+                    widget.pointer.pressed =
+                        (state == ButtonVisualState::Pressed).then_some(region);
                 }
                 let mut draw_list = DrawList::new();
                 let mut context = PaintCtx::new(&mut draw_list, &theme, 1.0);

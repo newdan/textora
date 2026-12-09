@@ -256,11 +256,15 @@ impl DrawList {
         }
     }
 
+    pub(crate) fn push_clip(&mut self, rect: Rect) {
+        let clip = Rect { x: rect.x + self.offset.0, y: rect.y + self.offset.1, ..rect };
+        self.cmds.push(DrawCmd::PushClip(clip));
+    }
+
     /// 推入裁剪区域，执行闭包，再弹出裁剪。
     /// 保证 PushClip / PopClip 配对。
     pub fn clip<F: FnOnce(&mut DrawList)>(&mut self, rect: Rect, f: F) {
-        let r = Rect::new(rect.x + self.offset.0, rect.y + self.offset.1, rect.w, rect.h);
-        self.cmds.push(DrawCmd::PushClip(r));
+        self.push_clip(rect);
         f(self);
         self.cmds.push(DrawCmd::PopClip);
     }

@@ -1,3 +1,4 @@
+use crate::core::stack::{Align, Padding, Size, Stack};
 use std::any::Any;
 use std::borrow::Cow;
 use std::time::Instant;
@@ -263,14 +264,13 @@ impl FormRow {
             let description_gap = gap_px.min(block.h);
             let available_height = (block.h - description_gap).max(0.0);
             let label_height = available_height * DESCRIPTION_PRIMARY_LINE_RATIO;
-            let description_height = (available_height - label_height).max(0.0);
-            self.label_rect = Rect::new(block.x, block.y, block.w, label_height);
-            self.description_rect = Some(Rect::new(
-                block.x,
-                block.y + label_height + description_gap,
-                block.w,
-                description_height,
-            ));
+            let [label, description] = Stack::Vertical.layout(
+                block,
+                description_gap,
+                [(Size::Fixed(label_height), Align::Stretch), (Size::Flex(1.0), Align::Stretch)],
+            );
+            self.label_rect = label;
+            self.description_rect = Some(description);
         } else {
             self.label_rect = block;
             self.description_rect = None;
@@ -296,17 +296,15 @@ impl FormRow {
             self.column_control_width_logical.map_or(available_control_width, |width| {
                 Self::logical_to_px(width, ctx.dpi).min(available_control_width)
             });
-        let label_width = (content_rect.w - control_gap - control_width).max(0.0);
-        let label_block = Rect::new(content_rect.x, content_rect.y, label_width, content_rect.h);
+        let [label_block, control] = Stack::Horizontal.layout(
+            content_rect,
+            control_gap,
+            [(Size::Flex(1.0), Align::Stretch), (Size::Fixed(control_width), Align::Stretch)],
+        );
 
         self.layout_mode = FormRowLayoutMode::Columns;
         self.assign_label_block(label_block, gap_px, ctx);
-        self.control_rect = Rect::new(
-            content_rect.x + label_width + control_gap,
-            content_rect.y,
-            control_width,
-            content_rect.h,
-        );
+        self.control_rect = control;
         self.control.set_rect(Rect::new(0.0, 0.0, self.control_rect.w, self.control_rect.h), ctx);
     }
 
@@ -314,17 +312,15 @@ impl FormRow {
         let gap_px = Self::logical_to_px(self.style.stack_gap_logical, ctx.dpi).min(content_rect.h);
         let available_height = (content_rect.h - gap_px).max(0.0);
         let header_height = available_height * STACKED_HEADER_HEIGHT_RATIO;
-        let control_height = (available_height - header_height).max(0.0);
-        let label_block = Rect::new(content_rect.x, content_rect.y, content_rect.w, header_height);
+        let [label_block, control] = Stack::Vertical.layout(
+            content_rect,
+            gap_px,
+            [(Size::Fixed(header_height), Align::Stretch), (Size::Flex(1.0), Align::Stretch)],
+        );
 
         self.layout_mode = FormRowLayoutMode::Stacked;
         self.assign_label_block(label_block, gap_px, ctx);
-        self.control_rect = Rect::new(
-            content_rect.x,
-            content_rect.y + header_height + gap_px,
-            content_rect.w,
-            control_height,
-        );
+        self.control_rect = control;
         self.control.set_rect(Rect::new(0.0, 0.0, self.control_rect.w, self.control_rect.h), ctx);
     }
 }
@@ -337,8 +333,13 @@ impl Widget for FormRow {
 
         let [padding_top, padding_right, padding_bottom, padding_left] =
             self.style_padding_px(ctx.dpi);
-        let content_rect =
-            self.rect.shrink(padding_top, padding_right, padding_bottom, padding_left);
+        let content_rect = Padding {
+            top: padding_top,
+            right: padding_right,
+            bottom: padding_bottom,
+            left: padding_left,
+        }
+        .inset(self.rect);
         let responsive_threshold_px =
             Self::logical_to_px(self.style.responsive_threshold_logical, ctx.dpi);
 

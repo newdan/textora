@@ -23,9 +23,9 @@ fn binary_and_three_pane_editor_rect_are_product_specific() {
 
 #[test]
 fn public_notora_composition_root_handles_platform_events_directly() {
-    let mut app = app();
+    let mut shell = appkit_shell::DesktopAppShell::new(app());
     let _handler: &mut dyn winit::application::ApplicationHandler<appkit_shell::ShellEvent> =
-        &mut app;
+        &mut shell;
     let source = include_str!("../src/events.rs");
     assert!(!source.contains("self.runtime_mut()"));
 }
@@ -169,7 +169,7 @@ fn modal_new_document_menu_and_tooltip_are_painted_after_the_editor() {
 #[test]
 fn session_restore_is_scheduled_only_after_the_first_presented_frame() {
     let runtime_source = include_str!("../src/runtime.rs");
-    let events_source = include_str!("../src/events.rs");
+    let shell = include_str!("../../appkit-shell/src/desktop_app.rs");
     let resume_start = runtime_source.find("pub(crate) fn resume").expect("resume should exist");
     let resume_end = runtime_source[resume_start..]
         .find("pub(crate) fn resize_window")
@@ -177,14 +177,26 @@ fn session_restore_is_scheduled_only_after_the_first_presented_frame() {
         .expect("resume should end before resize_window");
 
     assert!(!runtime_source[resume_start..resume_end].contains("restore_pending_session"));
-    let redraw_start =
-        events_source.find("WindowEvent::RedrawRequested").expect("redraw handling should exist");
-    let redraw_source = &events_source[redraw_start..];
-    let render_position = redraw_source.find("self.render()").expect("redraw should render");
-    let restore_position = redraw_source
-        .find("self.restore_session_after_first_frame()")
-        .expect("redraw should schedule session restore");
-    assert!(render_position < restore_position);
+    assert!(shell.contains("WindowEvent::RedrawRequested => delegate.request_frame("));
+    let (_, transaction) = shell.split_once("fn present_frame(").expect("shared presentation");
+    let (_, drawn) = transaction.split_once("let submitted = self.draw_frame();").expect("draw");
+    let (_, finished) = drawn.split_once("self.finish_frame();").expect("release frame");
+    assert!(
+        finished
+            .split_once("if submitted {")
+            .expect("successful submission")
+            .1
+            .trim_start()
+            .starts_with("self.after_present();")
+    );
+    let (_, hooks) = runtime_source
+        .split_once("impl appkit_shell::DesktopFrames for NotoraRuntime")
+        .expect("Notora frame hooks");
+    let (draw, presented) = hooks.split_once("fn after_present(").expect("presentation hook");
+    assert!(draw.contains("self.render()"));
+    assert!(!draw.contains("self.restore_session_after_first_frame()"));
+    let (_, visible) = presented.split_once("first_frame_presented()").expect("first frame guard");
+    assert!(visible.contains("self.restore_session_after_first_frame()"));
 }
 
 #[test]

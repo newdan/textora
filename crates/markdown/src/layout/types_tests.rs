@@ -375,63 +375,27 @@ fn reconciled_edit_sequence_matches_full_layout_and_projection_index() {
     }
 }
 
-#[test]
-fn apply_deltas_empty_height_deltas_noop() {
-    let mut yd = vec![0.0f32; 5];
-    let orig = yd.clone();
-    apply_deltas(&mut yd, &[]);
-    assert_eq!(yd, orig);
+macro_rules! height_delta_cases {
+    ($($name:ident: $deltas:expr => $expected:expr),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let expected: &[f32] = &$expected;
+                let mut positions = vec![0.0; expected.len()];
+                apply_deltas(&mut positions, &$deltas);
+                assert_eq!(positions, expected);
+            }
+        )+
+    };
 }
 
-#[test]
-fn apply_deltas_single_block_shifts_subsequent() {
-    let mut yd = vec![0.0f32; 5];
-    // block 2 grew by 10px -> shifts blocks 3, 4
-    apply_deltas(&mut yd, &[(2, 10.0)]);
-    assert_eq!(yd[0], 0.0); // block 0 unaffected
-    assert_eq!(yd[1], 0.0); // block 1 unaffected
-    assert_eq!(yd[2], 0.0); // block 2 unaffected (own delta doesn't shift self)
-    assert_eq!(yd[3], 10.0);
-    assert_eq!(yd[4], 10.0);
-}
-
-#[test]
-fn apply_deltas_multiple_blocks_accumulate() {
-    let mut yd = vec![0.0f32; 5];
-    apply_deltas(&mut yd, &[(1, 5.0), (3, 7.0)]);
-    assert_eq!(yd[0], 0.0);
-    assert_eq!(yd[1], 0.0);
-    assert_eq!(yd[2], 5.0);
-    assert_eq!(yd[3], 5.0); // block 3 unaffected by own delta
-    assert_eq!(yd[4], 12.0); // 5.0 + 7.0
-}
-
-#[test]
-fn apply_deltas_negative_delta() {
-    let mut yd = vec![0.0f32; 5];
-    apply_deltas(&mut yd, &[(2, -3.0)]);
-    assert_eq!(yd[0], 0.0);
-    assert_eq!(yd[1], 0.0);
-    assert_eq!(yd[2], 0.0);
-    assert_eq!(yd[3], -3.0);
-    assert_eq!(yd[4], -3.0);
-}
-
-#[test]
-fn apply_deltas_first_block_shifts_all_others() {
-    let mut yd = vec![0.0f32; 3];
-    apply_deltas(&mut yd, &[(0, 8.0)]);
-    assert_eq!(yd[0], 0.0); // block 0 unaffected
-    assert_eq!(yd[1], 8.0);
-    assert_eq!(yd[2], 8.0);
-}
-
-#[test]
-fn apply_deltas_single_element() {
-    let mut yd = vec![0.0f32; 1];
-    apply_deltas(&mut yd, &[(0, 5.0)]);
-    // Only block 0, no subsequent blocks to shift
-    assert_eq!(yd[0], 0.0);
+height_delta_cases! {
+    apply_deltas_empty_height_deltas_noop: [] => [0.0; 5],
+    apply_deltas_single_block_shifts_subsequent: [(2, 10.0)] => [0.0, 0.0, 0.0, 10.0, 10.0],
+    apply_deltas_multiple_blocks_accumulate: [(1, 5.0), (3, 7.0)] => [0.0, 0.0, 5.0, 5.0, 12.0],
+    apply_deltas_negative_delta: [(2, -3.0)] => [0.0, 0.0, 0.0, -3.0, -3.0],
+    apply_deltas_first_block_shifts_all_others: [(0, 8.0)] => [0.0, 8.0, 8.0],
+    apply_deltas_single_element: [(0, 5.0)] => [0.0],
 }
 
 #[test]

@@ -508,9 +508,13 @@ impl FrameRuntime {
         refresh_source_spacing_state(document_runtime.editor_mut());
         trace.mark("source_spacing");
         let editor = document_runtime.editor_mut();
-        let rendered_frame = editor.with_render_resources(|editor, resources| {
-            self.render_editor_frame(editor, resources, input, &model, &mut trace)
-        })?;
+        let rendered_frame = EditorRuntime::with_frame_for(
+            editor,
+            |editor| editor,
+            |editor, resources, frame| {
+                self.render_editor_frame(editor, resources, frame, input, &model, &mut trace)
+            },
+        )?;
         if let Some(submission) = &rendered_frame.1 {
             trace.report(submission);
         }
@@ -524,21 +528,18 @@ impl FrameRuntime {
         &mut self,
         editor: &mut EditorRuntime,
         resources: &mut RenderResources,
+        frame: &mut EditorFrame,
         input: FrameInput<'_>,
         model: &NotoraRenderModel,
         trace: &mut FrameCpuTrace,
     ) -> Result<(EditorSurfacePaint, Option<SurfaceFrameSubmission>), RenderError> {
-        let mut frame = editor.begin_frame()?;
-        if let Some(text) = resources.text.as_mut() {
-            text.begin_frame();
-        }
         let frame_state = super::window_runtime::frame_state(editor.window());
-        self.paint_frame_underlay(&mut frame, &input, frame_state);
+        self.paint_frame_underlay(frame, &input, frame_state);
         let editor_body_rect =
             crate::render::editor_inspector_rects(input.layout, model.inspector_panel.is_some()).0;
         trace.mark("frame_underlay");
         let editor_surface = if input.editor_is_active {
-            editor.paint_active_editor(&mut frame, resources, editor_body_rect)?
+            editor.paint_active_editor(frame, resources, editor_body_rect)?
         } else {
             EditorSurfacePaint::Empty
         };
@@ -556,27 +557,22 @@ impl FrameRuntime {
         });
         let search_bar = (input.state.layout.overlay == crate::OverlayState::None)
             .then_some(&self.document_search_bar);
-        self.shell.render_with_document_search(&mut frame, input.layout, model, search_bar)?;
+        self.shell.render_with_document_search(frame, input.layout, model, search_bar)?;
         self.shell.synchronize_focus(input.state.layout.focus_target, Instant::now());
         frame.with_paint_context(|context| self.window_frame.paint_border(context));
         trace.mark("chrome_paint");
-        let mut vertices = Vec::new();
-        frame.drain_into(
-            ui::Screen::new(input.window_width_px, input.window_height_px),
-            resources,
-            &mut vertices,
-        );
-        trace.mark("vertices");
         let window_corner_radius = (frame_state == ui::window_frame::WindowFrameState::Restored)
             .then_some(ui::rounded_surface_frame::SHELL_CORNER_RADIUS_LOGICAL * input.layout.dpi);
-        let submission = match resources.submit_surface_frame_with_timing(
-            &vertices,
+        let submission = match frame.submit_surface(
+            ui::Screen::new(input.window_width_px, input.window_height_px),
+            resources,
             SurfaceFrameOptions {
                 background: self.theme.application_theme().editor_surface,
                 empty_frame_target: EmptyFrameTarget::Surface,
                 window_corner_clip: WindowCornerClip::Synchronize(window_corner_radius),
             },
             input.measure_input,
+            |_| trace.mark("vertices"),
         ) {
             Ok(submission) => submission,
             Err(error) => {
@@ -629,18 +625,8 @@ impl FrameRuntime {
                 (state.layout.focus_target == crate::FocusTarget::Editor)
                     .then(|| document_runtime.editor().active_editor_ime_cursor_rect())?
             });
-        let Some(ime_rect) = ime_rect else {
-            self.ime_cursor_area.invalidate();
-            return;
-        };
-        if let Some((position, size)) = self.ime_cursor_area.update(
-            ime_rect.x,
-            ime_rect.bottom(),
-            ime_rect.w.max(2.0),
-            ime_rect.h,
-        ) {
-            window.set_ime_cursor_area(position, size);
-        }
+        let pixels = ime_rect.map(|rect| (rect.x, rect.bottom(), rect.w.max(2.0), rect.h));
+        self.ime_cursor_area.submit(window, pixels);
     }
 
     pub(super) fn invalidate_ime_cursor_area(&mut self) {

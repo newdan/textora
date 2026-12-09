@@ -1,9 +1,10 @@
 use crate::constants::{BAR_HEIGHT, BODY_FONT_SIZE, CLOSE_BTN_SIZE, H_PADDING, SMALL_GAP};
+use crate::core::stack::{Align, Size, Stack};
 use crate::core::widget::{ControlAction, WidgetId};
 use crate::core::{
     AccessibilityActionRequest, AccessibilityContext, AccessibilityId, AccessibilityNode,
     AccessibilityRole, ChildEventRouter, Event, EventCtx, KeyCode, LayoutCtx, MouseButton,
-    PaintCtx, Rect, Widget, WidgetAction, dispatch_child_event_route,
+    OverlayLayout, PaintCtx, Rect, Widget, WidgetAction, dispatch_child_event_route,
 };
 use crate::theme::ApplicationTheme;
 use crate::widgets::button::{Button, ButtonStyle};
@@ -33,6 +34,13 @@ const SETTINGS_FORM_GAP_LOGICAL: f32 = 12.0;
 const SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 const MODAL_FRAME_CLOSE_BUTTON_ID: WidgetId = WidgetId(0x6d6f_6461_6c5f_636c);
 const MODAL_FRAME_ACCESSIBILITY_ID: AccessibilityId = AccessibilityId(0x6d6f_6461_6c5f_726f);
+
+pub const SETTINGS_PANEL_LAYOUT: OverlayLayout = OverlayLayout::CenteredWithinBounds {
+    preferred_size: (720.0, 560.0),
+    min_margin: 24.0,
+    max_width_ratio: 0.92,
+    max_height_ratio: 0.90,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModalChildTarget {
@@ -263,8 +271,11 @@ impl ModalFrame {
         }
         let settings = ctx.theme.settings_theme();
         let sidebar_width = SettingsPanelColumns::new(self.rect.w, ctx.dpi).sidebar_width;
-        let sidebar_rect = Rect::new(0.0, 0.0, sidebar_width, self.rect.h);
-        let form_rect = Rect::new(sidebar_width, 0.0, self.rect.w - sidebar_width, self.rect.h);
+        let [sidebar_rect, form_rect] = Stack::Horizontal.layout(
+            self.rect,
+            0.0,
+            [(Size::Fixed(sidebar_width), Align::Stretch), (Size::Flex(1.0), Align::Stretch)],
+        );
         for (clip, surface) in
             [(sidebar_rect, settings.sidebar_surface), (form_rect, settings.modal_surface)]
         {

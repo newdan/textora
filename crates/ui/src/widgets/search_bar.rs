@@ -885,26 +885,19 @@ mod tests {
     use super::*;
     use crate::Modifiers;
     use crate::core::Clipboard;
-    use crate::core::measure::NoopMeasure;
     use crate::core::paint::DrawList;
-    use crate::theme::test_theme;
+    use crate::test_support::{
+        SearchBarInputBuilder, WidgetDriver, default_theme, layout_widget, paint_widget,
+    };
 
     fn visible_find_only_bar(query: &str, focused: bool, count: usize) -> SearchBarWidget {
         let mut widget = SearchBarWidget::find_only();
         widget.set_input_with_focus(
-            SearchBarSnapshot {
-                query: query.to_owned(),
-                visible: true,
-                match_count: count,
-                ..Default::default()
-            },
+            SearchBarInputBuilder::visible(query).match_count(count).build(),
             focused,
         );
-        let theme = crate::theme::test_theme();
-        let mut measure = crate::NoopMeasure;
-        let mut context =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
-        widget.set_rect(Rect::new(100.0, 50.0, 300.0, SEARCH_BAR_HEIGHT), &mut context);
+        let theme = default_theme();
+        layout_widget(&mut widget, Rect::new(100.0, 50.0, 300.0, SEARCH_BAR_HEIGHT), &theme, 1.0);
         widget
     }
 
@@ -912,7 +905,7 @@ mod tests {
     fn full_width_find_uses_compact_input_with_focus_underline() {
         use crate::core::paint::DrawCmd;
 
-        let theme = test_theme();
+        let theme = default_theme();
         let application = theme.application_theme();
         let radius = theme.control_metrics().compact_corner_radius_logical;
 
@@ -946,7 +939,7 @@ mod tests {
     #[test]
     fn full_width_find_ime_preedit_is_consumed_without_changing_query_and_commit_edits_query() {
         let mut widget = visible_find_only_bar("", true, 0);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let preedit = widget.route_event(
             &Event::ImePreedit { text: "中文".to_owned(), cursor: Some((0, 6)) },
@@ -966,7 +959,7 @@ mod tests {
     fn full_width_find_snapshot_keeps_selection_and_preedit_until_focus_is_lost() {
         let mut widget = visible_find_only_bar("中文", true, 1);
         widget.select_query();
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         widget.route_event(
             &Event::ImePreedit { text: "zhong".to_owned(), cursor: None },
@@ -984,7 +977,7 @@ mod tests {
     #[test]
     fn full_width_find_unfocused_query_does_not_consume_keyboard_or_ime() {
         let mut widget = visible_find_only_bar("", false, 0);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         for event in [
             Event::KeyDown(KeyCode::Char('x'), Modifiers::NONE),
@@ -1001,7 +994,7 @@ mod tests {
     #[test]
     fn full_width_find_enter_during_ime_composition_does_not_navigate_results() {
         let mut widget = visible_find_only_bar("中文", true, 2);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         widget.route_event(
             &Event::ImePreedit { text: "拼".to_owned(), cursor: Some((0, 3)) },
@@ -1013,12 +1006,23 @@ mod tests {
         assert_ne!(routed.action, Some(SearchBarAction::Next));
     }
 
+    fn click_control(
+        widget: &mut SearchBarWidget,
+        bounds: Rect,
+        context: &mut EventCtx<'_>,
+    ) -> SearchBarEvent {
+        let px = bounds.x + bounds.w * 0.5;
+        let py = bounds.y + bounds.h * 0.5;
+        widget.route_event(&Event::MouseDown { px, py, button: crate::MouseButton::Left }, context);
+        widget.route_event(&Event::MouseUp { px, py, button: crate::MouseButton::Left }, context)
+    }
+
     #[test]
     fn full_width_find_narrow_layout_uses_global_coordinates_and_buttons_navigate() {
         let mut widget = visible_find_only_bar("中文", true, 2);
         assert!(widget.find_box.rect().w > 100.0);
         assert!(widget.find_box.rect().x >= widget.rect.x);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         for (rect, expected) in [
             (widget.layout.prev_btn_rect, SearchBarAction::Prev),
@@ -1026,21 +1030,7 @@ mod tests {
             (widget.layout.close_btn_rect, SearchBarAction::Close),
         ] {
             assert!(rect.x >= widget.rect.x && rect.x + rect.w <= widget.rect.x + widget.rect.w);
-            let px = rect.x + rect.w * 0.5;
-            let py = rect.y + rect.h * 0.5;
-            widget.route_event(
-                &Event::MouseDown { px, py, button: crate::MouseButton::Left },
-                &mut context,
-            );
-            assert_eq!(
-                widget
-                    .route_event(
-                        &Event::MouseUp { px, py, button: crate::MouseButton::Left },
-                        &mut context
-                    )
-                    .action,
-                Some(expected)
-            );
+            assert_eq!(click_control(&mut widget, rect, &mut context).action, Some(expected));
         }
     }
 
@@ -1048,33 +1038,18 @@ mod tests {
     fn full_width_find_no_results_shows_zero_and_disables_navigation() {
         let mut widget = visible_find_only_bar("不存在", true, 0);
         assert_eq!(widget.auxiliary_result_text().as_deref(), Some("0/0"));
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let rect = widget.layout.prev_btn_rect;
-        let px = rect.x + rect.w * 0.5;
-        let py = rect.y + rect.h * 0.5;
-        widget.route_event(
-            &Event::MouseDown { px, py, button: crate::MouseButton::Left },
-            &mut context,
-        );
-        assert_eq!(
-            widget
-                .route_event(
-                    &Event::MouseUp { px, py, button: crate::MouseButton::Left },
-                    &mut context
-                )
-                .action,
-            None
-        );
-        widget
-            .set_input_with_focus(SearchBarSnapshot { visible: true, ..Default::default() }, false);
+        assert_eq!(click_control(&mut widget, rect, &mut context).action, None);
+        widget.set_input_with_focus(SearchBarInputBuilder::visible("").build(), false);
         assert_eq!(widget.auxiliary_result_text(), None);
     }
 
     #[test]
     fn full_width_find_dragging_query_over_button_keeps_text_selection_capture() {
         let mut widget = visible_find_only_bar("abcdef", true, 1);
-        let theme = crate::theme::test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let rect = widget.find_box.rect();
         let py = rect.y + rect.h * 0.5;
@@ -1095,8 +1070,8 @@ mod tests {
     #[test]
     fn full_width_find_focused_enter_navigates_and_escape_closes() {
         let mut widget = SearchBarWidget::find_only();
-        widget.set_input(SearchBarSnapshot { visible: true, ..Default::default() });
-        let theme = crate::theme::test_theme();
+        widget.set_input(SearchBarInputBuilder::visible("").build());
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         assert_eq!(
             widget
@@ -1125,7 +1100,7 @@ mod tests {
     }
     #[test]
     fn full_width_find_hiding_releases_capture_and_clears_ime() {
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let hit_rects: [fn(&SearchBarWidget) -> Rect; 2] =
             [|bar| bar.find_box.rect(), |bar| bar.layout.next_btn_rect];
@@ -1202,7 +1177,7 @@ mod tests {
             Some(WidgetAction::Control(ControlAction::FocusRequested { id: ids::SEARCH_BAR }))
         );
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         assert_eq!(
             bar.route_event(&Event::KeyDown(KeyCode::Enter, Modifiers::NONE), &mut context),
@@ -1215,10 +1190,7 @@ mod tests {
         use crate::core::paint::DrawCmd;
 
         const MINIMUM_TEXT_CONTRAST: f32 = 4.5;
-        let search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { query: "needle".into(), visible: true, ..Default::default() },
-        );
+        let search_bar = layout_search_bar(480.0, SearchBarInputBuilder::visible("needle").build());
         let theme =
             crate::theme::Theme::from_definition(&crate::theme::ThemeDefinition::default_light());
         let mut draw_list = DrawList::new();
@@ -1259,54 +1231,30 @@ mod tests {
 
     fn setup_search_bar(query: &str) -> SearchBarWidget {
         let mut w = SearchBarWidget::new();
-        w.set_input(SearchBarSnapshot {
-            query: query.into(),
-            match_count: 0,
-            current_match: 0,
-            visible: true,
-
-            replace_query: String::new(),
-            replace_mode: false,
-            focus_replace: false,
-            options_use_regex: false,
-        });
+        w.set_input(SearchBarInputBuilder::visible(query).build());
         // Do a layout + paint to initialize button rects
-        let theme = test_theme();
-        let mut m = NoopMeasure;
-        let mut ctx = LayoutCtx { ui_measure: None, measure: &mut m, theme: &theme, dpi: 1.0 };
-        w.set_rect(crate::core::geom::Rect::new(0.0, 0.0, 800.0, 28.0), &mut ctx);
-        let mut dl = DrawList::new();
-        let mut pctx =
-            PaintCtx { list: &mut dl, theme: &theme, dpi: 1.0, global_alpha: 1.0, shaper: None };
-        w.paint(&mut pctx);
+        let theme = default_theme();
+        layout_widget(&mut w, Rect::new(0.0, 0.0, 800.0, 28.0), &theme, 1.0);
+        let _ = paint_widget(&w, &theme, 1.0);
         w
     }
 
     fn layout_search_bar(width: f32, snapshot: SearchBarSnapshot) -> SearchBarWidget {
         let mut search_bar = SearchBarWidget::new();
         search_bar.set_input(snapshot);
-        let theme = test_theme();
-        let mut measure = NoopMeasure;
-        let mut context =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
-        search_bar.set_rect(Rect::new(0.0, 0.0, width, 28.0), &mut context);
+        let theme = default_theme();
+        layout_widget(&mut search_bar, Rect::new(0.0, 0.0, width, 28.0), &theme, 1.0);
         search_bar
     }
 
     fn paint_search_bar(search_bar: &SearchBarWidget) -> DrawList {
-        let theme = test_theme();
-        let mut draw_list = DrawList::new();
-        let mut context = PaintCtx::new(&mut draw_list, &theme, 1.0);
-        search_bar.paint(&mut context);
-        draw_list
+        let theme = default_theme();
+        paint_widget(search_bar, &theme, 1.0)
     }
 
     #[test]
     fn find_only_layout_does_not_reserve_replace_action_width() {
-        let search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { visible: true, ..SearchBarSnapshot::default() },
-        );
+        let search_bar = layout_search_bar(480.0, SearchBarInputBuilder::visible("").build());
         let _ = paint_search_bar(&search_bar);
 
         assert!(
@@ -1317,14 +1265,11 @@ mod tests {
 
     #[test]
     fn button_hit_regions_exist_immediately_after_layout() {
-        let mut search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { visible: true, ..SearchBarSnapshot::default() },
-        );
+        let mut search_bar = layout_search_bar(480.0, SearchBarInputBuilder::visible("").build());
         let close_rect = search_bar.close_btn_rect();
 
         assert!(close_rect.w > 0.0, "layout should establish the close button hit region");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let px = close_rect.x + close_rect.w * 0.5;
         let py = close_rect.y + close_rect.h * 0.5;
@@ -1344,7 +1289,7 @@ mod tests {
     fn search_control_release_outside_does_not_activate() {
         let mut search_bar = setup_search_bar("needle");
         let close_rect = search_bar.close_btn_rect();
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let px = close_rect.x + close_rect.w * 0.5;
         let py = close_rect.y + close_rect.h * 0.5;
@@ -1365,7 +1310,7 @@ mod tests {
     #[test]
     fn search_control_supports_accessibility_focus_and_keyboard_activation() {
         let mut search_bar = setup_search_bar("needle");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let target = crate::core::AccessibilityId::from(SearchControl::Prev.id());
 
@@ -1391,14 +1336,9 @@ mod tests {
     fn clicking_search_input_clears_accessibility_button_focus() {
         let mut search_bar = layout_search_bar(
             800.0,
-            SearchBarSnapshot {
-                query: "needle".to_owned(),
-                match_count: 1,
-                visible: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle").match_count(1).build(),
         );
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let target = crate::core::AccessibilityId::from(SearchControl::Prev.id());
         let _ = search_bar.on_accessibility_action(&crate::core::AccessibilityActionRequest::new(
@@ -1431,12 +1371,10 @@ mod tests {
 
     #[test]
     fn disabled_replace_control_consumes_pointer_press() {
-        let mut search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { visible: true, replace_mode: true, ..SearchBarSnapshot::default() },
-        );
+        let mut search_bar =
+            layout_search_bar(480.0, SearchBarInputBuilder::visible("").replace("").build());
         let rect = search_bar.layout.replace_btn_rect;
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
@@ -1455,10 +1393,7 @@ mod tests {
 
     #[test]
     fn focused_search_input_uses_text_box_blink_deadline() {
-        let mut search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { visible: true, ..SearchBarSnapshot::default() },
-        );
+        let mut search_bar = layout_search_bar(480.0, SearchBarInputBuilder::visible("").build());
 
         let deadline =
             search_bar.next_cursor_blink_at().expect("focused search input should blink");
@@ -1469,13 +1404,10 @@ mod tests {
     fn narrow_find_layout_keeps_input_before_visible_buttons() {
         let search_bar = layout_search_bar(
             160.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                match_count: usize::MAX,
-                current_match: usize::MAX - 1,
-                visible: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle")
+                .match_count(usize::MAX)
+                .current_match(usize::MAX - 1)
+                .build(),
         );
         let _ = paint_search_bar(&search_bar);
         let first_button_x = [
@@ -1501,14 +1433,7 @@ mod tests {
     fn narrow_replace_layout_keeps_actions_clickable_and_inside_bounds() {
         let mut search_bar = layout_search_bar(
             160.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                replace_query: "replacement".into(),
-                match_count: 1,
-                visible: true,
-                replace_mode: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle").match_count(1).replace("replacement").build(),
         );
 
         assert!(search_bar.find_box.rect().w > 0.0);
@@ -1525,7 +1450,7 @@ mod tests {
         }
 
         let replace_rect = search_bar.layout.replace_btn_rect;
-        let theme = test_theme();
+        let theme = default_theme();
         let mut context = EventCtx::new(&theme, 1.0);
         let px = replace_rect.x + replace_rect.w * 0.5;
         let py = replace_rect.y + replace_rect.h * 0.5;
@@ -1544,16 +1469,9 @@ mod tests {
 
         let search_bar = layout_search_bar(
             160.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                replace_query: "replacement".into(),
-                match_count: 1,
-                visible: true,
-                replace_mode: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle").match_count(1).replace("replacement").build(),
         );
-        let theme = test_theme();
+        let theme = default_theme();
         let mut draw_list = DrawList::new();
         let mut shaper = shaping::Shaper::new().expect("测试环境必须能创建文字塑形器");
         let mut context = PaintCtx {
@@ -1588,15 +1506,11 @@ mod tests {
     fn reasonable_replace_width_shows_all_controls() {
         let search_bar = layout_search_bar(
             480.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                replace_query: "replacement".into(),
-                match_count: 120,
-                current_match: 11,
-                visible: true,
-                replace_mode: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle")
+                .match_count(120)
+                .current_match(11)
+                .replace("replacement")
+                .build(),
         );
 
         assert!(search_bar.layout.full_replace_labels);
@@ -1619,21 +1533,14 @@ mod tests {
     fn no_match_message_reserves_width_for_chinese_text() {
         use crate::core::paint::DrawCmd;
 
-        let search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                visible: true,
-                ..SearchBarSnapshot::default()
-            },
-        );
+        let search_bar = layout_search_bar(480.0, SearchBarInputBuilder::visible("needle").build());
 
         assert!(
             search_bar.layout.auxiliary_text_rect.w >= 70.0,
             "无匹配结果 should reserve five UI glyphs at the 14px font size"
         );
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut draw_list = DrawList::new();
         let mut shaper = shaping::Shaper::new().expect("测试环境必须能创建文字塑形器");
         let mut context = PaintCtx {
@@ -1663,13 +1570,10 @@ mod tests {
 
         let search_bar = layout_search_bar(
             240.0,
-            SearchBarSnapshot {
-                query: "a very long query that must stay inside its input".into(),
-                visible: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("a very long query that must stay inside its input")
+                .build(),
         );
-        let theme = test_theme();
+        let theme = default_theme();
         let draw_list = paint_search_bar(&search_bar);
         let row = search_bar.rect;
 
@@ -1694,21 +1598,16 @@ mod tests {
     fn search_inputs_use_compact_corners_and_only_underline_the_focused_field() {
         use crate::core::paint::DrawCmd;
 
-        let theme = test_theme();
+        let theme = default_theme();
         let application = theme.application_theme();
         let radius = theme.control_metrics().compact_corner_radius_logical;
-        let mut search_bar = layout_search_bar(
-            480.0,
-            SearchBarSnapshot { visible: true, replace_mode: true, ..Default::default() },
-        );
+        let mut search_bar =
+            layout_search_bar(480.0, SearchBarInputBuilder::visible("").replace("").build());
 
         for focus_replace in [false, true] {
-            search_bar.set_input(SearchBarSnapshot {
-                visible: true,
-                replace_mode: true,
-                focus_replace,
-                ..Default::default()
-            });
+            search_bar.set_input(
+                SearchBarInputBuilder::visible("").replace("").focus_replace(focus_replace).build(),
+            );
             let draw_list = paint_search_bar(&search_bar);
             let find = search_bar.find_box.rect();
             let replace = search_bar.replace_box.rect();
@@ -1784,14 +1683,7 @@ mod tests {
     fn action_tooltips_use_chinese_labels() {
         let search_bar = layout_search_bar(
             480.0,
-            SearchBarSnapshot {
-                query: "needle".into(),
-                replace_query: "replacement".into(),
-                match_count: 2,
-                visible: true,
-                replace_mode: true,
-                ..SearchBarSnapshot::default()
-            },
+            SearchBarInputBuilder::visible("needle").match_count(2).replace("replacement").build(),
         );
         for (rect, expected) in [
             (search_bar.layout.toggle_replace_btn_rect, "隐藏替换"),
@@ -1811,15 +1703,13 @@ mod tests {
     #[test]
     fn cmd_a_selects_find_box_text() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
 
         let mut w = setup_search_bar("hello");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
         let cmd = Modifiers { cmd: true, ..Modifiers::NONE };
 
-        let action = w.on_event(&Event::KeyDown(KeyCode::Char('a'), cmd), &mut ctx);
+        let action = WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('a'), cmd);
         assert_eq!(action, Some(WidgetAction::Consumed));
         assert_eq!(w.find_box.selection_text(), Some("hello"));
     }
@@ -1829,7 +1719,7 @@ mod tests {
         use crate::core::EventCtx;
 
         let mut search_bar = setup_search_bar("hello");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut event_context = EventCtx::new(&theme, 1.0);
         let find_rect = search_bar.find_box.rect();
 
@@ -1861,7 +1751,7 @@ mod tests {
     #[test]
     fn search_bar_leave_clears_hover_and_cancel_ends_child_interaction() {
         let mut search_bar = setup_search_bar("hello");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut event_context = EventCtx::new(&theme, 1.0);
         let close_rect = search_bar.close_btn_rect();
         let find_rect = search_bar.find_box.rect();
@@ -1915,7 +1805,7 @@ mod tests {
     #[test]
     fn hiding_search_bar_releases_child_capture_and_preedit() {
         let mut search_bar = setup_search_bar("hello");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut event_context = EventCtx::new(&theme, 1.0);
         let find_rect = search_bar.find_box.rect();
         let _ = search_bar.on_event(
@@ -1946,18 +1836,16 @@ mod tests {
     #[test]
     fn cmd_c_copies_find_box_selection() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
         let mut w = setup_search_bar("hello");
         w.find_box.select_all();
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut clipboard = TestClipboard::default();
         let cmd = Modifiers { cmd: true, ..Modifiers::NONE };
 
         {
             let mut ctx = EventCtx::with_clipboard(&theme, 1.0, &mut clipboard);
-            let action = w.on_event(&Event::KeyDown(KeyCode::Char('c'), cmd), &mut ctx);
+            let action = WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('c'), cmd);
             assert_eq!(action, Some(WidgetAction::Consumed));
         }
         assert_eq!(clipboard.text.as_deref(), Some("hello"));
@@ -1966,32 +1854,28 @@ mod tests {
     #[test]
     fn cmd_v_pastes_into_focused_find_box() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
         let mut w = setup_search_bar("");
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut clipboard = TestClipboard { text: Some("pasted".to_owned()) };
         let mut ctx = EventCtx::with_clipboard(&theme, 1.0, &mut clipboard);
         let cmd = Modifiers { cmd: true, ..Modifiers::NONE };
 
-        w.on_event(&Event::KeyDown(KeyCode::Char('v'), cmd), &mut ctx);
+        WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('v'), cmd);
         assert_eq!(w.find_box.text(), "pasted");
     }
 
     #[test]
     fn delete_after_select_all_keeps_find_focus() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
 
         let mut w = setup_search_bar("hello");
         w.find_box.select_all();
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
-        w.on_event(&Event::KeyDown(KeyCode::Delete, Modifiers::NONE), &mut ctx);
+        WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Delete, Modifiers::NONE);
         assert_eq!(w.find_box.text(), "");
         assert!(w.find_box.is_focused());
     }
@@ -1999,26 +1883,19 @@ mod tests {
     #[test]
     fn replace_box_receives_clipboard_shortcuts_when_focused() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
         let mut w = setup_search_bar("find");
-        w.set_input(SearchBarSnapshot {
-            query: "find".into(),
-            replace_query: "repl".into(),
-            visible: true,
-            replace_mode: true,
-            focus_replace: true,
-            ..Default::default()
-        });
+        w.set_input(
+            SearchBarInputBuilder::visible("find").replace("repl").focus_replace(true).build(),
+        );
         w.replace_box.select_all();
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut clipboard = TestClipboard::default();
         let cmd = Modifiers { cmd: true, ..Modifiers::NONE };
 
         {
             let mut ctx = EventCtx::with_clipboard(&theme, 1.0, &mut clipboard);
-            w.on_event(&Event::KeyDown(KeyCode::Char('c'), cmd), &mut ctx);
+            WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('c'), cmd);
         }
         assert_eq!(clipboard.text.as_deref(), Some("repl"));
     }
@@ -2026,24 +1903,17 @@ mod tests {
     #[test]
     fn escape_keeps_replace_focus_behavior_without_dismissing() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
 
         let mut w = setup_search_bar("find");
-        w.set_input(SearchBarSnapshot {
-            query: "find".into(),
-            replace_query: "repl".into(),
-            visible: true,
-            replace_mode: true,
-            focus_replace: true,
-            ..Default::default()
-        });
+        w.set_input(
+            SearchBarInputBuilder::visible("find").replace("repl").focus_replace(true).build(),
+        );
 
-        let theme = test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            w.on_event(&Event::KeyDown(KeyCode::Escape, Modifiers::NONE), &mut ctx),
+            WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Escape, Modifiers::NONE),
             Some(WidgetAction::Consumed)
         );
     }
@@ -2051,15 +1921,13 @@ mod tests {
     #[test]
     fn escape_dismisses_when_find_box_is_focused() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
 
         let mut w = setup_search_bar("find");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            w.on_event(&Event::KeyDown(KeyCode::Escape, Modifiers::NONE), &mut ctx),
+            WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Escape, Modifiers::NONE),
             Some(WidgetAction::SearchBar(SearchBarAction::DismissOrClear))
         );
     }
@@ -2067,19 +1935,17 @@ mod tests {
     #[test]
     fn find_box_widget_actions_map_to_existing_search_bar_actions() {
         use crate::core::EventCtx;
-        use crate::core::widget::{Event, KeyCode, Modifiers};
-        use crate::theme::test_theme;
 
         let mut w = setup_search_bar("");
-        let theme = test_theme();
+        let theme = default_theme();
         let mut ctx = EventCtx::new(&theme, 1.0);
 
         assert_eq!(
-            w.on_event(&Event::KeyDown(KeyCode::Char('x'), Modifiers::NONE), &mut ctx),
+            WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Char('x'), Modifiers::NONE),
             Some(WidgetAction::SearchBar(SearchBarAction::QueryChanged("x".into())))
         );
         assert_eq!(
-            w.on_event(&Event::KeyDown(KeyCode::Enter, Modifiers::NONE), &mut ctx),
+            WidgetDriver::new(&mut w, &mut ctx).press(KeyCode::Enter, Modifiers::NONE),
             Some(WidgetAction::SearchBar(SearchBarAction::Next))
         );
     }

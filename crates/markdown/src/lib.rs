@@ -146,3 +146,5 @@ pub(crate) mod test_utils {
 
 #[cfg(test)]
 mod lib_tests;
+#[cfg(test)]
+mod test_harness;

@@ -9,6 +9,7 @@ use super::menu::build_new_document_menu;
 use super::persistent::SidebarInteraction;
 use super::types::*;
 use crate::constants;
+use crate::core::virtual_list::VirtualListCore;
 use crate::core::{PaintCtx, Rect};
 use crate::view_mode::ViewMode;
 use crate::widgets::icon::{draw_icon, draw_sidebar_icon};
@@ -107,9 +108,8 @@ impl SidebarState {
     }
     /// Clamp scroll offset to valid range.
     pub fn clamp_scroll(&mut self, total_items: usize, row_h: f32, visible_h: f32) {
-        let max_scroll = ((total_items as f32) * row_h - visible_h).max(0.0);
-        self.interaction.list_scroll_offset =
-            self.interaction.list_scroll_offset.clamp(0.0, max_scroll);
+        let offset = &mut self.interaction.list_scroll_offset;
+        *offset = VirtualListCore::clamp_scroll(*offset, total_items as f32 * row_h, visible_h);
     }
 
     pub fn editor_left_offset(
