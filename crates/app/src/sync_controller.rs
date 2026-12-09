@@ -76,7 +76,7 @@ enum ControllerCommand {
     TestConnection { request_id: RequestId, endpoint: LoopbackEndpoint, api_key: String },
     Configure { request_id: RequestId, endpoint: LoopbackEndpoint, new_api_key: String },
     PublishLibrary { request_id: RequestId, root: PathBuf, remote: RemoteDeviceSpec },
-    AcceptRemoteLibrary { request_id: RequestId, folder_id: FolderId, empty_root: PathBuf },
+    AcceptRemoteLibrary { request_id: RequestId, invitation: PendingFolder, empty_root: PathBuf },
     RepairLibrary { request_id: RequestId, library_id: String },
     ScanLibrary { request_id: RequestId, library_id: String },
     PauseLibrary { request_id: RequestId, library_id: String, paused: bool },
@@ -193,12 +193,12 @@ impl SyncController {
 
     pub(crate) fn accept_remote_library(
         &mut self,
-        folder_id: FolderId,
+        invitation: PendingFolder,
         empty_root: PathBuf,
     ) -> Result<RequestId, SyncControllerError> {
         self.submit_library_command(ControllerCommand::AcceptRemoteLibrary {
             request_id: RequestId(0),
-            folder_id,
+            invitation,
             empty_root,
         })
     }
@@ -264,8 +264,8 @@ impl SyncController {
             ControllerCommand::PublishLibrary { root, remote, .. } => {
                 ControllerCommand::PublishLibrary { request_id, root, remote }
             }
-            ControllerCommand::AcceptRemoteLibrary { folder_id, empty_root, .. } => {
-                ControllerCommand::AcceptRemoteLibrary { request_id, folder_id, empty_root }
+            ControllerCommand::AcceptRemoteLibrary { invitation, empty_root, .. } => {
+                ControllerCommand::AcceptRemoteLibrary { request_id, invitation, empty_root }
             }
             ControllerCommand::RepairLibrary { library_id, .. } => {
                 ControllerCommand::RepairLibrary { request_id, library_id }
@@ -485,7 +485,7 @@ fn handle_controller_command(
             );
             false
         }
-        ControllerCommand::AcceptRemoteLibrary { request_id, folder_id, empty_root } => {
+        ControllerCommand::AcceptRemoteLibrary { request_id, invitation, empty_root } => {
             accept_remote_library(
                 service,
                 registry,
@@ -493,7 +493,7 @@ fn handle_controller_command(
                 sender,
                 wake,
                 request_id,
-                folder_id,
+                invitation,
                 empty_root,
                 next_service_request_id,
             );
@@ -884,6 +884,16 @@ fn publish_library(
     }
 }
 
+pub(crate) fn find_invitation<'a>(
+    offers: &'a [PendingFolder],
+    folder_id: &str,
+    offered_by: &str,
+) -> Option<&'a PendingFolder> {
+    offers.iter().find(|offer| {
+        offer.folder_id.as_str() == folder_id && offer.offered_by.as_str() == offered_by
+    })
+}
+
 fn accept_remote_library(
     service: &mut Option<SyncService>,
     registry: &mut LibraryRegistry,
@@ -891,7 +901,7 @@ fn accept_remote_library(
     sender: &mpsc::Sender<ControllerResult>,
     wake: &Arc<dyn Fn() + Send + Sync + 'static>,
     request_id: RequestId,
-    folder_id: FolderId,
+    invitation: PendingFolder,
     empty_root: PathBuf,
     next_service_request_id: &mut u64,
 ) {
@@ -914,7 +924,9 @@ fn accept_remote_library(
                 return;
             }
         };
-    let Some(pending) = pending_folders.into_iter().find(|pending| pending.folder_id == folder_id)
+    let folder_id = invitation.folder_id;
+    let Some(pending) =
+        find_invitation(&pending_folders, folder_id.as_str(), invitation.offered_by.as_str())
     else {
         send_library_error(sender, wake, request_id, "remote folder invitation was not found");
         return;
@@ -1662,6 +1674,20 @@ mod tests {
     use super::{SyncConnectionState, SyncController, SyncControllerError};
     use crate::sync_connection_store::{StoredSyncConnection, SyncConnectionStore};
     use crate::sync_secret_store::{SyncSecretStore, SyncSecretStoreError};
+
+    #[test]
+    fn invitation_lookup_distinguishes_devices_offering_the_same_folder() {
+        use textora_sync::{DeviceId, FolderId, PendingFolder};
+        let offer = |group: &str| PendingFolder {
+            folder_id: FolderId::new("shared".to_owned()).expect("valid fixture folder"),
+            offered_by: DeviceId::parse([group; 8].join("-")).expect("valid fixture device"),
+            label: None,
+        };
+        let offers = [offer("ABCDEFG"), offer("HIJKLMN")];
+        let device = offers[1].offered_by.as_str();
+        assert_eq!(super::find_invitation(&offers, "shared", device), Some(&offers[1]));
+        assert_eq!(super::find_invitation(&offers[..1], "shared", device), None);
+    }
 
     struct FakeSecretStore {
         value: Mutex<Option<String>>,

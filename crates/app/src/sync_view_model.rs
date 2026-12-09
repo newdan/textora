@@ -68,6 +68,7 @@ fn map_library(record: &crate::library_registry::LibraryRecord) -> LibraryView {
     };
     let can_repair = matches!(record.state, LibraryRegistrationState::ConfigurationMismatch);
     LibraryView {
+        library_id: record.library_id.clone(),
         name: record.remote.name.clone(),
         root_display: record.root.display().to_string(),
         state,
@@ -198,6 +199,8 @@ mod tests {
                 version: "2.1.1".to_owned(),
             }
         );
+        assert_eq!(input.libraries[0].library_id, "library-1");
+        assert_eq!(input.libraries[0].name, "Remote");
         assert_eq!(input.libraries[0].state, LibrarySyncState::AwaitingRemoteAcceptance);
         assert_eq!(input.pending_folders[0].offered_by, REMOTE_DEVICE_ID);
         assert!(!format!("{input:?}").contains("secret"));

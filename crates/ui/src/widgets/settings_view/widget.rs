@@ -1,4 +1,3 @@
-use crate::core::stack::{Align, Size, Stack};
 use std::any::Any;
 use std::borrow::Cow;
 
@@ -16,13 +15,14 @@ use crate::widgets::label::{Label, LabelStyle};
 use crate::widgets::modal_frame::SettingsPanelColumns;
 
 use super::schema::{
-    SettingsCategorySpec, SettingsFieldSpec, SettingsFormLayout, SettingsSectionSpec,
-    theme_mode_field,
+    self as fields, BoundSetting, SettingsCategorySpec, SettingsFieldSpec, SettingsFormLayout,
+    SettingsSchema, SettingsSectionSpec, TextSetting,
 };
 use super::types::{
     SettingsCategory, SettingsPersistenceView, SettingsViewAction, SettingsViewInput,
-    ValidationError, parse_font_family, parse_font_size, parse_line_height_ratio, parse_tab_width,
+    ValidationError, parse_font_family,
 };
+#[cfg(test)]
 use crate::settings::ThemeMode;
 use crate::view_mode::ViewMode;
 
@@ -53,6 +53,71 @@ const SETTINGS_BANNER_HEIGHT_LOGICAL: f32 = 40.0;
 const SETTINGS_BANNER_GAP_LOGICAL: f32 = 12.0;
 const SETTINGS_BANNER_LABEL_WIDTH_LOGICAL: f32 = 220.0;
 const SETTINGS_BANNER_BUTTON_WIDTH_LOGICAL: f32 = crate::button::ButtonMetrics::text_width(2);
+
+type Field = dyn BoundSetting<SettingsViewInput, SettingsViewAction>;
+const THEME_ROW: fields::ThemeSetting<SettingsViewInput, SettingsViewAction> =
+    fields::ThemeSetting::new(
+        [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID],
+        |input| input.theme_mode,
+        SettingsViewAction::SetThemeMode,
+    );
+const EDITOR_FONT: TextSetting<String> =
+    TextSetting::new("字体", "输入字体名称。", "字体名称", "字体名称不能为空", parse_font_family);
+const FONT_ROW: &Field = &EDITOR_FONT.bind(
+    FONT_FAMILY_ID,
+    |s: &SettingsViewInput| s.font_family.clone(),
+    SettingsViewAction::SetFontFamily,
+);
+const FONT_SIZE_ROW: &Field = &fields::FONT_SIZE.bind(
+    FONT_SIZE_ID,
+    |s: &SettingsViewInput| format_float(s.font_size),
+    SettingsViewAction::SetFontSize,
+);
+const LINE_HEIGHT_ROW: &Field = &fields::LINE_HEIGHT.bind(
+    LINE_HEIGHT_RATIO_ID,
+    |s: &SettingsViewInput| format_float(s.line_height_ratio),
+    SettingsViewAction::SetLineHeightRatio,
+);
+const WORD_WRAP_ROW: &Field = &fields::WORD_WRAP.bind(
+    WORD_WRAP_ID,
+    |s: &SettingsViewInput| s.word_wrap,
+    SettingsViewAction::SetWordWrap,
+);
+const INDENT_ROW: &Field = &fields::MARKDOWN_INDENT.bind(
+    MARKDOWN_FIRST_LINE_INDENT_ID,
+    |s: &SettingsViewInput| s.markdown_first_line_indent,
+    SettingsViewAction::SetMarkdownFirstLineIndent,
+);
+const LINE_NUMBERS_ROW: &Field = &fields::LINE_NUMBERS.bind(
+    LINE_NUMBERS_ID,
+    |s: &SettingsViewInput| s.show_line_numbers,
+    SettingsViewAction::SetShowLineNumbers,
+);
+const TAB_WIDTH_ROW: &Field = &fields::TAB_WIDTH.bind(
+    TAB_WIDTH_ID,
+    |s: &SettingsViewInput| s.tab_width.to_string(),
+    SettingsViewAction::SetTabWidth,
+);
+const STATUS_BAR_ROW: &Field = &fields::STATUS_BAR.bind(
+    STATUS_BAR_ID,
+    |s: &SettingsViewInput| s.show_status_bar,
+    SettingsViewAction::SetShowStatusBar,
+);
+
+fn bound_field(id: WidgetId) -> Option<&'static Field> {
+    [
+        FONT_ROW,
+        FONT_SIZE_ROW,
+        LINE_HEIGHT_ROW,
+        WORD_WRAP_ROW,
+        INDENT_ROW,
+        LINE_NUMBERS_ROW,
+        TAB_WIDTH_ROW,
+        STATUS_BAR_ROW,
+    ]
+    .into_iter()
+    .find(|field| field.id() == id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FieldValidation {
@@ -264,49 +329,16 @@ impl SettingsView {
     }
 
     fn theme_mode_row(&self) -> FormRow {
-        theme_mode_field(
-            [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID],
-            self.input.theme_mode,
-            SETTINGS_FORM_LAYOUT.row_style(),
-            self.settings_theme.application,
-        )
+        self.bound_row(&THEME_ROW)
     }
 
     fn build_editor_sections(&self) -> Vec<FormSection> {
-        let font_size = format_float(self.input.font_size);
-        let line_height_ratio = format_float(self.input.line_height_ratio);
-        let tab_width = self.input.tab_width.to_string();
-        let mut rows = vec![
-            self.field(SettingsFieldSpec::text(
-                FONT_FAMILY_ID,
-                "字体",
-                "输入字体名称。",
-                &self.input.font_family,
-                "字体名称",
-            )),
-            self.field(SettingsFieldSpec::text(
-                FONT_SIZE_ID,
-                "字号",
-                "允许范围：6–72。",
-                &font_size,
-                "6–72",
-            )),
-            self.field(SettingsFieldSpec::text(
-                LINE_HEIGHT_RATIO_ID,
-                "行高比例",
-                "允许范围：1–3。",
-                &line_height_ratio,
-                "1–3",
-            )),
-            self.word_wrap_row(),
-        ];
+        let mut rows: Vec<_> = [FONT_ROW, FONT_SIZE_ROW, LINE_HEIGHT_ROW, WORD_WRAP_ROW]
+            .into_iter()
+            .map(|field| self.bound_row(field))
+            .collect();
         if self.markdown_controls_visible {
-            rows.push(self.field(SettingsFieldSpec::toggle(
-                MARKDOWN_FIRST_LINE_INDENT_ID,
-                "Markdown 首行缩进",
-                "缩进两字符，仅影响排版。",
-                self.input.markdown_first_line_indent,
-            )));
+            rows.push(self.bound_row(INDENT_ROW));
         }
         let spacing = match self.input.text_spacing_mode {
             TextSpacingMode::Natural => TEXT_SPACING_NATURAL_ID,
@@ -319,19 +351,8 @@ impl SettingsView {
                 &[(TEXT_SPACING_NATURAL_ID, "自然"), (TEXT_SPACING_VERBATIM_ID, "原样")],
                 spacing,
             )),
-            self.field(SettingsFieldSpec::toggle(
-                LINE_NUMBERS_ID,
-                "显示行号",
-                "在左侧显示行号。",
-                self.input.show_line_numbers,
-            )),
-            self.field(SettingsFieldSpec::text(
-                TAB_WIDTH_ID,
-                "制表符宽度",
-                "允许范围：1–16 个空格。",
-                &tab_width,
-                "1–16",
-            )),
+            self.bound_row(LINE_NUMBERS_ROW),
+            self.bound_row(TAB_WIDTH_ROW),
         ]);
         vec![
             SettingsSectionSpec::new("编辑器", "文本输入按 Enter 应用。")
@@ -340,28 +361,20 @@ impl SettingsView {
     }
 
     fn build_interface_sections(&self) -> Vec<FormSection> {
-        let rows = vec![
-            self.view_mode_row(),
-            self.field(SettingsFieldSpec::toggle(
-                STATUS_BAR_ID,
-                "显示状态栏",
-                "在底部显示文档状态。",
-                self.input.show_status_bar,
-            )),
-        ];
+        let rows = vec![self.view_mode_row(), self.bound_row(STATUS_BAR_ROW)];
         vec![
             SettingsSectionSpec::new("界面", "调整布局与状态显示，即时生效。")
                 .build(rows, SettingsSectionSpec::standard_style(SETTINGS_ROW_HEIGHT_LOGICAL)),
         ]
     }
 
-    fn word_wrap_row(&self) -> FormRow {
-        self.field(SettingsFieldSpec::toggle(
-            WORD_WRAP_ID,
-            "自动换行",
-            "根据编辑区域宽度折行。",
-            self.input.word_wrap,
-        ))
+    fn bound_row(&self, field: &Field) -> FormRow {
+        let schema = SettingsSchema::new(
+            SETTINGS_FORM_LAYOUT,
+            SETTINGS_ROW_HEIGHT_LOGICAL,
+            self.settings_theme.application,
+        );
+        field.row(&schema, &self.input, None)
     }
 
     fn view_mode_row(&self) -> FormRow {
@@ -494,18 +507,11 @@ impl SettingsView {
     }
 
     fn handle_activated_control(&mut self, id: WidgetId) -> Option<WidgetAction> {
+        if let Some(update) = THEME_ROW.activate(id) {
+            self.validation = None;
+            return Some(self.apply_field_change(update));
+        }
         match id {
-            THEME_SYSTEM_ID | THEME_DARK_ID | THEME_LIGHT_ID => {
-                let theme_mode = match id {
-                    THEME_SYSTEM_ID => ThemeMode::System,
-                    THEME_DARK_ID => ThemeMode::Dark,
-                    THEME_LIGHT_ID => ThemeMode::Light,
-                    _ => unreachable!("theme id was checked before dispatch"),
-                };
-                self.input.theme_mode = theme_mode;
-                self.validation = None;
-                Some(WidgetAction::Settings(SettingsViewAction::SetThemeMode(theme_mode)))
-            }
             VIEW_SIDEBAR_ID => self.map_view_mode(ViewMode::Sidebar),
             VIEW_TABS_ID => self.map_view_mode(ViewMode::Tabs),
             TEXT_SPACING_NATURAL_ID | TEXT_SPACING_VERBATIM_ID => {
@@ -532,27 +538,8 @@ impl SettingsView {
     }
 
     fn handle_toggle(&mut self, id: WidgetId, checked: bool) -> Option<WidgetAction> {
-        match id {
-            WORD_WRAP_ID => {
-                self.input.word_wrap = checked;
-                Some(WidgetAction::Settings(SettingsViewAction::SetWordWrap(checked)))
-            }
-            MARKDOWN_FIRST_LINE_INDENT_ID => {
-                self.input.markdown_first_line_indent = checked;
-                Some(WidgetAction::Settings(SettingsViewAction::SetMarkdownFirstLineIndent(
-                    checked,
-                )))
-            }
-            LINE_NUMBERS_ID => {
-                self.input.show_line_numbers = checked;
-                Some(WidgetAction::Settings(SettingsViewAction::SetShowLineNumbers(checked)))
-            }
-            STATUS_BAR_ID => {
-                self.input.show_status_bar = checked;
-                Some(WidgetAction::Settings(SettingsViewAction::SetShowStatusBar(checked)))
-            }
-            _ => Some(WidgetAction::Consumed),
-        }
+        let update = bound_field(id).and_then(|field| field.toggle(checked));
+        Some(update.map_or(WidgetAction::Consumed, |update| self.apply_field_change(update)))
     }
 
     fn handle_text_commit(&mut self, id: WidgetId, value: TextPayload) -> Option<WidgetAction> {
@@ -560,71 +547,37 @@ impl SettingsView {
             self.set_validation(id, ValidationError::InvalidNumber);
             return None;
         };
-        match id {
-            FONT_FAMILY_ID => self.map_font_family(id, &value),
-            FONT_SIZE_ID => self.map_font_size(id, &value),
-            LINE_HEIGHT_RATIO_ID => self.map_line_height_ratio(id, &value),
-            TAB_WIDTH_ID => self.map_tab_width(id, &value),
-            _ => Some(WidgetAction::Consumed),
-        }
-    }
-
-    fn map_font_family(&mut self, id: WidgetId, value: &str) -> Option<WidgetAction> {
-        match parse_font_family(value) {
-            Ok(font_family) => {
-                self.input.font_family = font_family.clone();
+        let Some(result) = bound_field(id).and_then(|field| field.commit(&value)) else {
+            return Some(WidgetAction::Consumed);
+        };
+        match result {
+            Ok(update) => {
                 self.validation = None;
-                Some(WidgetAction::Settings(SettingsViewAction::SetFontFamily(font_family)))
+                Some(self.apply_field_change(update))
             }
             Err(error) => {
-                self.set_validation(id, error);
+                self.set_validation(id, error.reason);
                 None
             }
         }
     }
 
-    fn map_font_size(&mut self, id: WidgetId, value: &str) -> Option<WidgetAction> {
-        match parse_font_size(value) {
-            Ok(font_size) => {
-                self.input.font_size = font_size;
-                self.validation = None;
-                Some(WidgetAction::Settings(SettingsViewAction::SetFontSize(font_size)))
+    fn apply_field_change(&mut self, update: SettingsViewAction) -> WidgetAction {
+        match &update {
+            SettingsViewAction::SetThemeMode(value) => self.input.theme_mode = *value,
+            SettingsViewAction::SetFontFamily(value) => self.input.font_family.clone_from(value),
+            SettingsViewAction::SetFontSize(value) => self.input.font_size = *value,
+            SettingsViewAction::SetLineHeightRatio(value) => self.input.line_height_ratio = *value,
+            SettingsViewAction::SetTabWidth(value) => self.input.tab_width = *value,
+            SettingsViewAction::SetWordWrap(value) => self.input.word_wrap = *value,
+            SettingsViewAction::SetMarkdownFirstLineIndent(value) => {
+                self.input.markdown_first_line_indent = *value
             }
-            Err(error) => {
-                self.set_validation(id, error);
-                None
-            }
+            SettingsViewAction::SetShowLineNumbers(value) => self.input.show_line_numbers = *value,
+            SettingsViewAction::SetShowStatusBar(value) => self.input.show_status_bar = *value,
+            _ => {}
         }
-    }
-
-    fn map_line_height_ratio(&mut self, id: WidgetId, value: &str) -> Option<WidgetAction> {
-        match parse_line_height_ratio(value) {
-            Ok(line_height_ratio) => {
-                self.input.line_height_ratio = line_height_ratio;
-                self.validation = None;
-                Some(WidgetAction::Settings(SettingsViewAction::SetLineHeightRatio(
-                    line_height_ratio,
-                )))
-            }
-            Err(error) => {
-                self.set_validation(id, error);
-                None
-            }
-        }
-    }
-
-    fn map_tab_width(&mut self, id: WidgetId, value: &str) -> Option<WidgetAction> {
-        match parse_tab_width(value) {
-            Ok(tab_width) => {
-                self.input.tab_width = tab_width;
-                self.validation = None;
-                Some(WidgetAction::Settings(SettingsViewAction::SetTabWidth(tab_width)))
-            }
-            Err(error) => {
-                self.set_validation(id, error);
-                None
-            }
-        }
+        WidgetAction::Settings(update)
     }
 
     fn set_validation(&mut self, field_id: WidgetId, error: ValidationError) {
@@ -725,13 +678,12 @@ impl Widget for SettingsView {
                 self.refresh_persistence_banner();
             }
         }
-        let SettingsPanelColumns { sidebar_width, form_inset, form_gap } =
-            SettingsPanelColumns::new(self.rect.w, ctx.dpi);
+        let columns = SettingsPanelColumns::new(self.rect.w, ctx.dpi);
         self.category_rects.clear();
         if self.category_navigation_visible {
             self.category_rects = SettingsCategorySpec::rects(
                 self.category_buttons.len(),
-                sidebar_width,
+                columns.sidebar_width,
                 0.0,
                 ctx.dpi,
             );
@@ -746,20 +698,12 @@ impl Widget for SettingsView {
             .as_ref()
             .map(|_| (SETTINGS_BANNER_HEIGHT_LOGICAL * ctx.dpi).min(self.rect.h))
             .unwrap_or(0.0);
-        let banner_gap =
-            if banner_height > 0.0 { SETTINGS_BANNER_GAP_LOGICAL * ctx.dpi } else { 0.0 };
-        let navigation_width =
-            if self.category_navigation_visible { sidebar_width + form_gap } else { 0.0 };
-        let column = Rect::new(
-            navigation_width + form_inset,
-            form_inset,
-            (self.rect.w - navigation_width - form_inset * 2.0).max(0.0),
-            self.rect.h - form_inset * 2.0,
-        );
-        [self.form_rect, self.persistence_banner_rect] = Stack::Vertical.layout(
-            column,
-            banner_gap,
-            [(Size::Flex(1.0), Align::Stretch), (Size::Fixed(banner_height), Align::Stretch)],
+        [self.form_rect, self.persistence_banner_rect] = columns.form_and_footer(
+            self.rect,
+            self.category_navigation_visible,
+            0.0,
+            banner_height,
+            SETTINGS_BANNER_GAP_LOGICAL * ctx.dpi,
         );
         if self.form_needs_layout {
             self.rebuild_form(ctx);
@@ -1400,7 +1344,7 @@ mod tests {
     #[test]
     fn editor_rows_keep_labels_and_descriptions_separate_in_two_columns() {
         let view = settings_fixture(SettingsCategory::Editor);
-        let mut row = view.word_wrap_row();
+        let mut row = view.bound_row(WORD_WRAP_ROW);
         let theme = crate::theme::test_theme();
         let mut measure = NoopMeasure;
         let mut ctx =

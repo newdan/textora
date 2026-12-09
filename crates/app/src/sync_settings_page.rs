@@ -1,204 +1,177 @@
-use std::any::Any;
+use std::collections::HashMap;
 
-use ui::button::{Button, ButtonCollection, ButtonStyle};
 use ui::core::widget::{ControlAction, SensitiveText, TextPayload, WidgetId};
 use ui::core::{
-    AccessibilityActionRequest, AccessibilityContext, AccessibilityNode, Event, EventCtx,
-    LayoutCtx, PaintCtx, Rect, Widget, WidgetAction,
+    AccessibilityActionRequest, AccessibilityId, LayoutCtx, Rect, Widget, WidgetAction,
 };
-use ui::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView};
-use ui::inline_group::{CrossAlignment, InlineChild, InlineGroup};
+use ui::form::{FormRow, FormRowStyle, FormSection, FormView};
 use ui::label::{Label, LabelStyle};
-use ui::settings_schema::{SettingsSectionSpec, settings_form_row, settings_text_box};
-use ui::text_box::TextBox;
+use ui::settings_schema::{
+    SettingsActionButton as ActionButton, SettingsFormLayout, SettingsSchema,
+    SettingsTextField as TextField, settings_action_group, settings_form_row,
+};
 use ui::theme::ApplicationTheme;
 
 use crate::sync_settings_types::{
-    LibrarySyncState, LibraryView, SyncConnectionView, SyncNoticeSeverity, SyncSettingsAction,
-    SyncSettingsInput,
+    LibrarySyncState, LibraryView, PendingFolderView, SyncConnectionView, SyncNoticeSeverity,
+    SyncSettingsAction, SyncSettingsInput,
 };
 
-const SYNC_ROW_HEIGHT_LOGICAL: f32 = 64.0;
-const SYNC_ROW_LABEL_WIDTH_LOGICAL: f32 = 176.0;
-const SYNC_ROW_HORIZONTAL_INSET_LOGICAL: f32 = 16.0;
-const SYNC_ROW_VERTICAL_INSET_LOGICAL: f32 = 10.0;
-pub(super) const SYNC_CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
-const SYNC_TEXT_BOX_WIDTH_LOGICAL: f32 = 320.0;
-const SYNC_CONNECTION_STACK_THRESHOLD_LOGICAL: f32 = 400.0;
-const SYNC_CONNECTION_FIELD_STACK_THRESHOLD_LOGICAL: f32 = 240.0;
-const SYNC_CONNECTION_ACTION_STACK_THRESHOLD_LOGICAL: f32 = 204.0;
-const SYNC_COMPACT_CONNECTION_ROW_HEIGHT_LOGICAL: f32 = 96.0;
-const SYNC_STACKED_ACTION_GAP_LOGICAL: f32 = 8.0;
-const SYNC_BUTTON_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(4);
-const SYNC_SECTION_GAP_LOGICAL: f32 = 24.0;
-const SYNC_SECTION_TITLE_GAP_LOGICAL: f32 = 6.0;
-const SYNC_SECTION_DESCRIPTION_GAP_LOGICAL: f32 = 14.0;
-const SYNC_SECTION_CORNER_RADIUS_LOGICAL: f32 = 10.0;
+const FORM_LAYOUT: SettingsFormLayout = SettingsFormLayout::new(176.0);
+const ROW_HORIZONTAL_INSET: f32 = 16.0;
+const TEXT_BOX_WIDTH: f32 = 320.0;
+const CONNECTION_STACK_THRESHOLD: f32 = 400.0;
+const FIELD_STACK_THRESHOLD: f32 = 240.0;
+const ACTION_STACK_THRESHOLD: f32 = 204.0;
+const COMPACT_ROW_HEIGHT: f32 = 96.0;
+const CONNECTION_MAX_BYTES: usize = 512;
+const DEVICE_MAX_BYTES: usize = 256;
+const ADDRESSES_MAX_BYTES: usize = 1024;
 
-pub(super) const ENDPOINT_ID: WidgetId = WidgetId(0x7379_6e63_656e_6470);
-pub(super) const API_KEY_ID: WidgetId = WidgetId(0x7379_6e63_6170_696b);
+const ENDPOINT_ID: WidgetId = WidgetId(0x7379_6e63_656e_6470);
+const API_KEY_ID: WidgetId = WidgetId(0x7379_6e63_6170_696b);
 const REMOTE_DEVICE_ID: WidgetId = WidgetId(0x7379_6e63_7264_6576);
 const REMOTE_NAME_ID: WidgetId = WidgetId(0x7379_6e63_726e_616d);
 const REMOTE_ADDRESSES_ID: WidgetId = WidgetId(0x7379_6e63_7261_6464);
 const TEST_CONNECTION_ID: WidgetId = WidgetId(0x7379_6e63_7465_7374);
 const CONFIGURE_CONNECTION_ID: WidgetId = WidgetId(0x7379_6e63_636f_6e66);
 const PUBLISH_LIBRARY_ID: WidgetId = WidgetId(0x7379_6e63_7075_626c);
-const PENDING_ACCEPT_BASE_ID: WidgetId = WidgetId(0x7379_6e63_7065_6e00);
-const SCAN_BASE_ID: WidgetId = WidgetId(0x7379_6e63_7363_6e00);
-const PAUSE_BASE_ID: WidgetId = WidgetId(0x7379_6e63_7061_7500);
-const REPAIR_BASE_ID: WidgetId = WidgetId(0x7379_6e63_7265_7000);
-const REMOVE_MAPPING_BASE_ID: WidgetId = WidgetId(0x7379_6e63_726d_7600);
-const UNREGISTER_BASE_ID: WidgetId = WidgetId(0x7379_6e63_756e_7200);
+const PENDING_ACCEPT_NAMESPACE: WidgetId = WidgetId(0x7379_6e63_7065_6e00);
+
+const DEVICE_ID_LABEL: &str = "远端 Device ID";
+const PUBLISH_FIELDS: [TextField<'static>; 3] = [
+    TextField::new(REMOTE_DEVICE_ID, DEVICE_ID_LABEL, None, DEVICE_ID_LABEL, DEVICE_MAX_BYTES),
+    TextField::new(REMOTE_NAME_ID, "远端名称", None, "远端设备名称", DEVICE_MAX_BYTES),
+    TextField::new(
+        REMOTE_ADDRESSES_ID,
+        "远端地址",
+        Some("多个地址以逗号分隔。"),
+        "tcp://host:22000, dynamic",
+        ADDRESSES_MAX_BYTES,
+    ),
+];
 
 #[derive(Default)]
 struct SyncSettingsDraft {
-    endpoint: String,
+    endpoint: Option<String>,
     api_key: Option<SensitiveText>,
-    remote_device_id: String,
-    remote_name: String,
-    remote_addresses: String,
+    publish_fields: HashMap<WidgetId, String>,
 }
 
-struct StackedConnectionActions {
-    rect: Rect,
-    buttons: ButtonCollection,
-    button_rects: [Rect; 2],
+impl SyncSettingsDraft {
+    fn publish_value(&self, id: WidgetId) -> &str {
+        self.publish_fields.get(&id).map_or("", String::as_str)
+    }
 }
 
-impl StackedConnectionActions {
-    fn new(test_button: Button, configure_button: Button) -> Self {
-        Self {
-            rect: Rect::ZERO,
-            buttons: ButtonCollection::new(vec![test_button, configure_button]),
-            button_rects: [Rect::ZERO; 2],
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum LibraryCommand {
+    Scan = 0x7379_6e63_7363_6e00,
+    Pause = 0x7379_6e63_7061_7500,
+    Repair = 0x7379_6e63_7265_7000,
+    RemoveMapping = 0x7379_6e63_726d_7600,
+    Unregister = 0x7379_6e63_756e_7200,
+}
+
+impl LibraryCommand {
+    const ALL: [Self; 5] =
+        [Self::Scan, Self::Pause, Self::Repair, Self::RemoveMapping, Self::Unregister];
+
+    fn button(self, library: &LibraryView) -> (&str, &'static str, bool) {
+        match self {
+            Self::Scan => (&library.name, "扫描", true),
+            Self::Pause => (
+                "同步状态",
+                if library.state == LibrarySyncState::Paused { "继续" } else { "暂停" },
+                true,
+            ),
+            Self::Repair => ("修复索引", "修复", library.can_repair),
+            Self::RemoveMapping => ("同步映射", "移除映射", library.can_remove_mapping),
+            Self::Unregister => ("资料库注册", "注销", library.can_unregister),
+        }
+    }
+
+    fn id(self, library: &LibraryView) -> WidgetId {
+        WidgetId(AccessibilityId(self as u64).named_child(&library.library_id).0)
+    }
+
+    fn activate(self, library: &LibraryView) -> SyncSettingsAction {
+        use SyncSettingsAction::*;
+        let library_id = library.library_id.clone();
+        match self {
+            Self::Scan => ScanLibrary { library_id },
+            Self::Pause => {
+                SetLibraryPaused { library_id, paused: library.state != LibrarySyncState::Paused }
+            }
+            Self::Repair => RepairLibrary { library_id },
+            Self::RemoveMapping => RemoveLibraryMapping { library_id },
+            Self::Unregister => UnregisterLibrary { library_id },
         }
     }
 }
 
-impl Widget for StackedConnectionActions {
-    fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
-        self.rect = Rect::new(0.0, 0.0, rect.w.max(0.0), rect.h.max(0.0));
-        let gap = (SYNC_STACKED_ACTION_GAP_LOGICAL * ctx.dpi).min(self.rect.h);
-        let available_height = (self.rect.h - gap).max(0.0);
-        let button_height = (SYNC_CONTROL_HEIGHT_LOGICAL * ctx.dpi).min(available_height * 0.5);
-        let actions_height = button_height * 2.0 + gap;
-        let first_y = ((self.rect.h - actions_height) * 0.5).max(0.0);
-        self.button_rects = [
-            Rect::new(0.0, first_y, self.rect.w, button_height),
-            Rect::new(0.0, first_y + button_height + gap, self.rect.w, button_height),
-        ];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionLayout {
+    Wide,
+    Compact,
+    StackedActions,
+}
 
-        self.buttons.set_rects(self.button_rects.to_vec(), ctx);
-    }
-
-    fn paint(&self, ctx: &mut PaintCtx) {
-        self.buttons.paint(ctx);
-    }
-
-    fn hit(&self, px: f32, py: f32) -> bool {
-        self.rect.contains(px, py)
-    }
-
-    fn collect_focusable_ids(&self, output: &mut Vec<WidgetId>) {
-        self.buttons.collect_focusable_ids(output);
-    }
-
-    fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.buttons.set_keyboard_focus(focused_id);
-    }
-
-    fn collect_accessibility_nodes(
-        &self,
-        context: &AccessibilityContext,
-        output: &mut Vec<AccessibilityNode>,
-    ) {
-        self.buttons.collect_accessibility_nodes(context, output);
-    }
-
-    fn on_accessibility_action(
-        &mut self,
-        request: &AccessibilityActionRequest,
-    ) -> Option<WidgetAction> {
-        self.buttons.on_accessibility_action(request)
-    }
-
-    fn on_event(&mut self, event: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        self.buttons.on_event(event, ctx)
-    }
-
-    fn is_capturing(&self) -> bool {
-        self.buttons.is_capturing()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+impl ConnectionLayout {
+    fn for_width(content_width: f32, dpi: f32) -> Self {
+        if content_width < ACTION_STACK_THRESHOLD * dpi {
+            Self::StackedActions
+        } else if content_width < CONNECTION_STACK_THRESHOLD * dpi {
+            Self::Compact
+        } else {
+            Self::Wide
+        }
     }
 }
 
-pub struct SyncSettingsPage {
-    rect: Rect,
+pub(super) struct SyncSettingsPage {
     input: SyncSettingsInput,
     draft: SyncSettingsDraft,
     pending_action: Option<SyncSettingsAction>,
     form: FormView,
     form_needs_rebuild: bool,
-    form_has_sections: bool,
-    compact_connection_layout: bool,
-    stack_connection_actions: bool,
-    endpoint_dirty: bool,
+    layout: ConnectionLayout,
     application_theme: ApplicationTheme,
 }
 
 impl SyncSettingsPage {
     pub fn new(input: SyncSettingsInput) -> Self {
-        let draft =
-            SyncSettingsDraft { endpoint: input.endpoint.clone(), ..SyncSettingsDraft::default() };
         Self {
-            rect: Rect::ZERO,
+            draft: SyncSettingsDraft::default(),
             input,
-            draft,
             pending_action: None,
-            form: FormView::new(ui::form::FormViewStyle {
-                section_gap_logical: SYNC_SECTION_GAP_LOGICAL,
-            }),
+            form: FormView::new(Default::default()),
             form_needs_rebuild: true,
-            form_has_sections: false,
-            compact_connection_layout: false,
-            stack_connection_actions: false,
-            endpoint_dirty: false,
-            application_theme: fallback_application_theme(),
+            layout: ConnectionLayout::Wide,
+            application_theme: ui::theme::test_theme().application_theme(),
         }
     }
 
     pub fn set_input(&mut self, mut input: SyncSettingsInput) {
-        let mut retained_notices = self.input.notices.clone();
-        for notice in std::mem::take(&mut input.notices) {
-            if !retained_notices.contains(&notice) {
-                retained_notices.push(notice);
+        let mut notices = std::mem::take(&mut self.input.notices);
+        let previous_count = notices.len();
+        for notice in input.notices.drain(..) {
+            if !notices.contains(&notice) {
+                notices.push(notice);
             }
         }
-        input.notices = retained_notices;
-        let input_changed = self.input != input;
-        let previous_draft_endpoint = self.draft.endpoint.clone();
-        if !self.endpoint_dirty || self.draft.endpoint == input.endpoint {
-            self.draft.endpoint.clone_from(&input.endpoint);
-            self.endpoint_dirty = false;
+        self.form_needs_rebuild |= notices.len() != previous_count;
+        self.form_needs_rebuild |= self.input != input;
+        if self.draft.endpoint.as_deref() == Some(input.endpoint.as_str()) {
+            self.draft.endpoint = None;
         }
-        let endpoint_draft_changed = self.draft.endpoint != previous_draft_endpoint;
-        if !input_changed && !endpoint_draft_changed {
-            return;
-        }
+        input.notices = notices;
         self.input = input;
-        self.form_needs_rebuild = true;
     }
 
-    #[cfg(test)]
-    pub fn input(&self) -> &SyncSettingsInput {
-        &self.input
+    fn endpoint(&self) -> &str {
+        self.draft.endpoint.as_deref().unwrap_or(&self.input.endpoint)
     }
 
     pub fn take_pending_action(&mut self) -> Option<SyncSettingsAction> {
@@ -210,521 +183,257 @@ impl SyncSettingsPage {
         self.form.set_keyboard_focus(Some(ENDPOINT_ID));
     }
 
-    pub(super) fn handle_control_action(&mut self, action: ControlAction) -> Option<WidgetAction> {
+    fn handle_control_action(&mut self, action: ControlAction) -> Option<WidgetAction> {
         match action {
-            ControlAction::FocusRequested { id } => {
-                self.form.set_keyboard_focus(Some(id));
-                Some(WidgetAction::Consumed)
-            }
+            ControlAction::FocusRequested { id } => self.form.set_keyboard_focus(Some(id)),
             ControlAction::TextEdited { id, value }
-            | ControlAction::TextCommitted { id, value } => self.handle_text_action(id, value),
-            ControlAction::Activated { id } => self.handle_activation(id),
-            ControlAction::Toggled { .. } => Some(WidgetAction::Consumed),
-        }
-    }
-
-    fn handle_text_action(&mut self, id: WidgetId, value: TextPayload) -> Option<WidgetAction> {
-        match (id, value) {
-            (API_KEY_ID, TextPayload::Sensitive(value)) => {
-                self.draft.api_key = Some(value);
-                Some(WidgetAction::Consumed)
-            }
-            (ENDPOINT_ID, TextPayload::Plain(value)) => {
-                self.draft.endpoint = value;
-                self.endpoint_dirty = self.draft.endpoint != self.input.endpoint;
-                Some(WidgetAction::Consumed)
-            }
-            (REMOTE_DEVICE_ID, TextPayload::Plain(value)) => {
-                self.draft.remote_device_id = value;
-                Some(WidgetAction::Consumed)
-            }
-            (REMOTE_NAME_ID, TextPayload::Plain(value)) => {
-                self.draft.remote_name = value;
-                Some(WidgetAction::Consumed)
-            }
-            (REMOTE_ADDRESSES_ID, TextPayload::Plain(value)) => {
-                self.draft.remote_addresses = value;
-                Some(WidgetAction::Consumed)
-            }
-            _ => Some(WidgetAction::Consumed),
-        }
-    }
-
-    fn handle_activation(&mut self, id: WidgetId) -> Option<WidgetAction> {
-        let action = match id {
-            CONFIGURE_CONNECTION_ID => {
-                self.form_needs_rebuild = true;
-                SyncSettingsAction::ConfigureConnection {
-                    endpoint: self.draft.endpoint.clone(),
-                    api_key: self.take_api_key_draft(),
+            | ControlAction::TextCommitted { id, value } => match (id, value) {
+                (API_KEY_ID, TextPayload::Sensitive(value)) => self.draft.api_key = Some(value),
+                (ENDPOINT_ID, TextPayload::Plain(value)) => {
+                    self.draft.endpoint = (value != self.input.endpoint).then_some(value);
                 }
-            }
-            TEST_CONNECTION_ID => {
-                self.form_needs_rebuild = true;
-                SyncSettingsAction::TestConnection {
-                    endpoint: self.draft.endpoint.clone(),
-                    api_key: self.take_api_key_draft(),
+                (id, TextPayload::Plain(value))
+                    if PUBLISH_FIELDS.iter().any(|field| field.id() == id) =>
+                {
+                    self.draft.publish_fields.insert(id, value);
                 }
-            }
-            PUBLISH_LIBRARY_ID => SyncSettingsAction::PublishLibrary {
-                remote_device_id: self.draft.remote_device_id.clone(),
-                remote_name: self.draft.remote_name.clone(),
-                remote_addresses: parse_remote_addresses(&self.draft.remote_addresses),
+                _ => {}
             },
-            id if self.pending_index_from_id(id).is_some() => {
-                let pending_index =
-                    self.pending_index_from_id(id).expect("pending ID was checked before mapping");
-                SyncSettingsAction::AcceptRemoteLibrary { pending_index }
+            ControlAction::Activated { id } => {
+                if let Some(action) = self.activation(id) {
+                    self.pending_action = Some(action);
+                }
             }
-            id if self.scan_index_from_id(id).is_some() => {
-                let library_index =
-                    self.scan_index_from_id(id).expect("scan ID was checked before mapping");
-                SyncSettingsAction::ScanLibrary { library_index }
-            }
-            id if self.pause_index_from_id(id).is_some() => {
-                let library_index =
-                    self.pause_index_from_id(id).expect("pause ID was checked before mapping");
-                let paused =
-                    !matches!(self.input.libraries[library_index].state, LibrarySyncState::Paused);
-                SyncSettingsAction::SetLibraryPaused { library_index, paused }
-            }
-            id if self.repair_index_from_id(id).is_some() => {
-                let library_index =
-                    self.repair_index_from_id(id).expect("repair ID was checked before mapping");
-                SyncSettingsAction::RepairLibrary { library_index }
-            }
-            id if self.remove_mapping_index_from_id(id).is_some() => {
-                let library_index = self
-                    .remove_mapping_index_from_id(id)
-                    .expect("remove mapping ID was checked before mapping");
-                SyncSettingsAction::RemoveLibraryMapping { library_index }
-            }
-            id if self.unregister_index_from_id(id).is_some() => {
-                let library_index = self
-                    .unregister_index_from_id(id)
-                    .expect("unregister ID was checked before mapping");
-                SyncSettingsAction::UnregisterLibrary { library_index }
-            }
-            _ => return Some(WidgetAction::Consumed),
-        };
-        self.pending_action = Some(action);
+            ControlAction::Toggled { .. } => {}
+        }
         Some(WidgetAction::Consumed)
     }
 
-    fn take_api_key_draft(&mut self) -> SensitiveText {
-        self.draft.api_key.take().unwrap_or_else(|| SensitiveText::new(String::new()))
+    fn activation(&mut self, id: WidgetId) -> Option<SyncSettingsAction> {
+        use SyncSettingsAction::*;
+        match id {
+            TEST_CONNECTION_ID | CONFIGURE_CONNECTION_ID => {
+                let endpoint = self.endpoint().to_owned();
+                let api_key =
+                    self.draft.api_key.take().unwrap_or_else(|| SensitiveText::new(String::new()));
+                let empty = TextPayload::Sensitive(SensitiveText::new(String::new()));
+                self.form.on_accessibility_action(&AccessibilityActionRequest::set_value(
+                    API_KEY_ID.into(),
+                    empty,
+                ));
+                Some(if id == TEST_CONNECTION_ID {
+                    TestConnection { endpoint, api_key }
+                } else {
+                    ConfigureConnection { endpoint, api_key }
+                })
+            }
+            PUBLISH_LIBRARY_ID => Some(PublishLibrary {
+                remote_device_id: self.draft.publish_value(REMOTE_DEVICE_ID).to_owned(),
+                remote_name: self.draft.publish_value(REMOTE_NAME_ID).to_owned(),
+                remote_addresses: parse_remote_addresses(
+                    self.draft.publish_value(REMOTE_ADDRESSES_ID),
+                ),
+            }),
+            _ => self.dynamic_action(id),
+        }
     }
 
-    fn index_from_id(&self, id: WidgetId, base: WidgetId, count: usize) -> Option<usize> {
-        let offset = id.0.checked_sub(base.0)?;
-        let index = usize::try_from(offset).ok()?;
-        (index < count).then_some(index)
-    }
-
-    fn pending_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, PENDING_ACCEPT_BASE_ID, self.input.pending_folders.len())
-    }
-
-    fn scan_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, SCAN_BASE_ID, self.input.libraries.len())
-    }
-
-    fn pause_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, PAUSE_BASE_ID, self.input.libraries.len())
-    }
-
-    fn repair_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, REPAIR_BASE_ID, self.input.libraries.len())
-    }
-
-    fn remove_mapping_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, REMOVE_MAPPING_BASE_ID, self.input.libraries.len())
-    }
-
-    fn unregister_index_from_id(&self, id: WidgetId) -> Option<usize> {
-        self.index_from_id(id, UNREGISTER_BASE_ID, self.input.libraries.len())
+    fn dynamic_action(&self, id: WidgetId) -> Option<SyncSettingsAction> {
+        if let Some(folder) =
+            self.input.pending_folders.iter().find(|folder| pending_button_id(folder) == id)
+        {
+            return Some(SyncSettingsAction::AcceptRemoteLibrary {
+                folder_id: folder.folder_id.clone(),
+                offered_by: folder.offered_by.clone(),
+            });
+        }
+        self.input.libraries.iter().find_map(|library| {
+            let command =
+                LibraryCommand::ALL.into_iter().find(|command| command.id(library) == id)?;
+            let (_, _, enabled) = command.button(library);
+            enabled.then(|| command.activate(library))
+        })
     }
 
     fn rebuild_form(&mut self, ctx: &mut LayoutCtx) {
-        let sections = self.build_sections();
-        if self.form_has_sections {
-            self.form.replace_sections_preserving_state(sections, ctx);
-        } else {
-            self.form.set_sections(sections, ctx);
-            self.form_has_sections = true;
+        let schema = self.schema(SettingsFormLayout::ROW_HEIGHT_LOGICAL);
+        let sections = vec![
+            self.connection_section(),
+            schema.section(
+                "发布资料库",
+                "选择本地目录后，将其共享给指定远端设备。",
+                self.publish_rows(),
+            ),
+            schema.section("待接收资料库", "接受前请选择一个空目录。", self.pending_folder_rows()),
+            schema.section("已注册资料库", "管理同步、映射和修复操作。", self.library_rows()),
+            schema.section("同步通知", "连接和资料库操作的最新结果。", self.notice_rows()),
+        ];
+        self.form.replace_sections_preserving_state(sections, ctx);
+        if let Some(focused) = self.form.focused_id() {
+            let mut focusable = Vec::new();
+            self.form.collect_focusable_ids(&mut focusable);
+            if !focusable.contains(&focused) {
+                self.form.set_keyboard_focus(None);
+            }
         }
         self.form_needs_rebuild = false;
     }
 
-    fn build_sections(&self) -> Vec<FormSection> {
-        vec![
-            self.connection_section(),
-            self.publish_section(),
-            self.pending_folders_section(),
-            self.libraries_section(),
-            self.notices_section(),
-        ]
-    }
-
     fn connection_section(&self) -> FormSection {
-        let mut endpoint = sync_text_box(ENDPOINT_ID);
-        endpoint.set_placeholder("http://127.0.0.1:8384");
-        endpoint.set_max_len_bytes(512);
-        endpoint.set_text(&self.draft.endpoint);
-
-        let mut api_key = sync_text_box(API_KEY_ID);
-        api_key.set_placeholder(if self.input.has_api_key {
+        let field_style = row_style(FIELD_STACK_THRESHOLD);
+        let endpoint = TextField::new(
+            ENDPOINT_ID,
+            "Syncthing 地址",
+            Some("仅支持本机 Syncthing 服务。"),
+            "http://127.0.0.1:8384",
+            CONNECTION_MAX_BYTES,
+        );
+        let placeholder = if self.input.has_api_key {
             "已保存 API Key（输入以替换）"
         } else {
             "API Key"
-        });
-        api_key.set_password_mode(true);
-        api_key.set_max_len_bytes(512);
-        if let Some(value) = &self.draft.api_key {
-            api_key.set_text(value.expose());
-        }
-
-        SettingsSectionSpec::new("连接", &connection_description(&self.input.connection)).build(
-            vec![
-                connection_field_row(
-                    "Syncthing 地址",
-                    Some("仅支持本机 Syncthing 服务。"),
-                    Box::new(endpoint),
-                ),
-                connection_field_row(
-                    "API Key",
-                    Some("密钥仅保留在本次操作中。"),
-                    Box::new(api_key),
-                ),
-                connection_action_row(
-                    "连接操作",
-                    self.connection_actions(),
-                    self.stack_connection_actions,
-                ),
-            ],
-            connection_section_style(self.compact_connection_layout),
-        )
+        };
+        let api_key = TextField::new(
+            API_KEY_ID,
+            "API Key",
+            Some("密钥仅保留在本次操作中。"),
+            placeholder,
+            CONNECTION_MAX_BYTES,
+        );
+        let action_style = if self.layout == ConnectionLayout::StackedActions {
+            FormRowStyle { label_width_logical: 0.0, column_gap_logical: 0.0, ..row_style(0.0) }
+        } else {
+            row_style(CONNECTION_STACK_THRESHOLD)
+        };
+        let rows = vec![
+            endpoint.build(self.endpoint(), TEXT_BOX_WIDTH, field_style.clone()),
+            api_key.build_sensitive(self.draft.api_key.as_ref(), TEXT_BOX_WIDTH, field_style),
+            settings_form_row("连接操作", None, self.connection_actions(), action_style),
+        ];
+        let height = if self.layout == ConnectionLayout::Wide {
+            SettingsFormLayout::ROW_HEIGHT_LOGICAL
+        } else {
+            COMPACT_ROW_HEIGHT
+        };
+        self.schema(height).section("连接", &connection_description(&self.input.connection), rows)
     }
 
     fn connection_actions(&self) -> Box<dyn Widget> {
-        let test_button =
-            action_button(TEST_CONNECTION_ID, "测试连接", true, self.application_theme);
-        let configure_button =
-            action_button(CONFIGURE_CONNECTION_ID, "保存连接", true, self.application_theme);
-        if self.stack_connection_actions {
-            return Box::new(StackedConnectionActions::new(test_button, configure_button));
-        }
-
-        Box::new(
-            InlineGroup::new(vec![
-                InlineChild::fixed(Box::new(test_button), SYNC_BUTTON_WIDTH_LOGICAL)
-                    .with_cross_size(SYNC_CONTROL_HEIGHT_LOGICAL),
-                InlineChild::fixed(Box::new(configure_button), SYNC_BUTTON_WIDTH_LOGICAL)
-                    .with_cross_size(SYNC_CONTROL_HEIGHT_LOGICAL),
-            ])
-            .with_gap(ui::button::ButtonMetrics::ACTION_GAP)
-            .with_alignment(CrossAlignment::Center),
-        )
-    }
-
-    fn publish_section(&self) -> FormSection {
-        let mut remote_device_id = sync_text_box(REMOTE_DEVICE_ID);
-        remote_device_id.set_placeholder("远端 Device ID");
-        remote_device_id.set_max_len_bytes(256);
-        remote_device_id.set_text(&self.draft.remote_device_id);
-
-        let mut remote_name = sync_text_box(REMOTE_NAME_ID);
-        remote_name.set_placeholder("远端设备名称");
-        remote_name.set_max_len_bytes(256);
-        remote_name.set_text(&self.draft.remote_name);
-
-        let mut remote_addresses = sync_text_box(REMOTE_ADDRESSES_ID);
-        remote_addresses.set_placeholder("tcp://host:22000, dynamic");
-        remote_addresses.set_max_len_bytes(1024);
-        remote_addresses.set_text(&self.draft.remote_addresses);
-
-        SettingsSectionSpec::new("发布资料库", "选择本地目录后，将其共享给指定远端设备。").build(
-            vec![
-                form_row("远端 Device ID", None, Box::new(remote_device_id)),
-                form_row("远端名称", None, Box::new(remote_name)),
-                form_row("远端地址", Some("多个地址以逗号分隔。"), Box::new(remote_addresses)),
-                form_row(
-                    "发布",
-                    None,
-                    Box::new(single_button_group(
-                        PUBLISH_LIBRARY_ID,
-                        "选择目录并发布资料库",
-                        true,
-                        self.application_theme,
-                    )),
-                ),
+        settings_action_group(
+            &[
+                ActionButton::new(TEST_CONNECTION_ID, "测试连接", true),
+                ActionButton::new(CONFIGURE_CONNECTION_ID, "保存连接", true),
             ],
-            section_style(),
+            self.layout == ConnectionLayout::StackedActions,
+            self.application_theme,
         )
     }
 
-    fn pending_folders_section(&self) -> FormSection {
-        let rows = self
-            .input
-            .pending_folders
-            .iter()
-            .enumerate()
-            .map(|(index, folder)| {
-                form_row(
-                    &folder.folder_id,
-                    Some(&format!("来自设备 {}", folder.offered_by)),
-                    Box::new(single_button_group(
-                        indexed_id(PENDING_ACCEPT_BASE_ID, index),
-                        "选择空目录",
-                        true,
-                        self.application_theme,
-                    )),
-                )
-            })
-            .collect();
-        SettingsSectionSpec::new("待接收资料库", "接受前请选择一个空目录。")
-            .build(rows, section_style())
+    fn publish_rows(&self) -> Vec<FormRow> {
+        let mut rows = Vec::new();
+        for field in PUBLISH_FIELDS {
+            let value = self.draft.publish_value(field.id());
+            rows.push(field.build(value, TEXT_BOX_WIDTH, row_style(0.0)));
+        }
+        let publish = ActionButton::new(PUBLISH_LIBRARY_ID, "选择目录并发布资料库", true);
+        rows.push(self.action_row("发布", None, publish));
+        rows
     }
 
-    fn libraries_section(&self) -> FormSection {
-        let rows = self
-            .input
-            .libraries
-            .iter()
-            .enumerate()
-            .flat_map(|(index, library)| self.library_action_rows(index, library))
-            .collect();
-        SettingsSectionSpec::new("已注册资料库", "管理同步、映射和修复操作。")
-            .build(rows, section_style())
+    fn pending_folder_rows(&self) -> Vec<FormRow> {
+        let mut rows = Vec::new();
+        for folder in &self.input.pending_folders {
+            let offered_by = format!("来自设备 {}", folder.offered_by);
+            let id = pending_button_id(folder);
+            rows.push(self.action_row(
+                &folder.folder_id,
+                Some(&offered_by),
+                ActionButton::new(id, "选择空目录", true),
+            ));
+        }
+        rows
     }
 
-    fn library_action_rows(&self, index: usize, library: &LibraryView) -> Vec<FormRow> {
-        let library_description =
-            format!("{} · {}", library.root_display, library_state_label(&library.state));
-        vec![
-            form_row(
-                &library.name,
-                Some(&library_description),
-                Box::new(single_button_group(
-                    indexed_id(SCAN_BASE_ID, index),
-                    "扫描",
-                    true,
-                    self.application_theme,
-                )),
-            ),
-            form_row(
-                "同步状态",
-                None,
-                Box::new(single_button_group(
-                    indexed_id(PAUSE_BASE_ID, index),
-                    if matches!(library.state, LibrarySyncState::Paused) {
-                        "继续"
-                    } else {
-                        "暂停"
-                    },
-                    true,
-                    self.application_theme,
-                )),
-            ),
-            form_row(
-                "修复索引",
-                None,
-                Box::new(single_button_group(
-                    indexed_id(REPAIR_BASE_ID, index),
-                    "修复",
-                    library.can_repair,
-                    self.application_theme,
-                )),
-            ),
-            form_row(
-                "同步映射",
-                None,
-                Box::new(single_button_group(
-                    indexed_id(REMOVE_MAPPING_BASE_ID, index),
-                    "移除映射",
-                    library.can_remove_mapping,
-                    self.application_theme,
-                )),
-            ),
-            form_row(
-                "资料库注册",
-                None,
-                Box::new(single_button_group(
-                    indexed_id(UNREGISTER_BASE_ID, index),
-                    "注销",
-                    library.can_unregister,
-                    self.application_theme,
-                )),
-            ),
-        ]
+    fn library_rows(&self) -> Vec<FormRow> {
+        let mut rows = Vec::new();
+        for library in &self.input.libraries {
+            let summary =
+                format!("{} · {}", library.root_display, library_state_label(&library.state));
+            for command in LibraryCommand::ALL {
+                let (label, caption, enabled) = command.button(library);
+                let description =
+                    matches!(command, LibraryCommand::Scan).then_some(summary.as_str());
+                let id = command.id(library);
+                rows.push(self.action_row(
+                    label,
+                    description,
+                    ActionButton::new(id, caption, enabled),
+                ));
+            }
+        }
+        rows
     }
 
-    fn notices_section(&self) -> FormSection {
-        let rows = self
-            .input
-            .notices
-            .iter()
-            .map(|notice| {
-                form_row(
-                    notice_severity_label(&notice.severity),
-                    None,
-                    Box::new(description_label(&notice.message)),
-                )
-            })
-            .collect();
-        SettingsSectionSpec::new("同步通知", "连接和资料库操作的最新结果。")
-            .build(rows, section_style())
+    fn notice_rows(&self) -> Vec<FormRow> {
+        let mut rows = Vec::new();
+        for notice in &self.input.notices {
+            let message = Label::new(&notice.message, LabelStyle::form_description());
+            let label = notice_severity_label(&notice.severity);
+            rows.push(settings_form_row(label, None, Box::new(message), row_style(0.0)));
+        }
+        rows
     }
 
-    pub(super) fn focused_ime_cursor_rect(&self) -> Option<Rect> {
-        self.form.focused_ime_cursor_rect()
+    fn action_row(
+        &self,
+        label: &str,
+        description: Option<&str>,
+        button: ActionButton<'_>,
+    ) -> FormRow {
+        let group = settings_action_group(&[button], false, self.application_theme);
+        settings_form_row(label, description, group, row_style(0.0))
     }
 
-    pub(super) fn next_cursor_blink_at(&self) -> Option<std::time::Instant> {
-        self.form.next_cursor_blink_at()
+    pub(super) fn dispatch_form_action(
+        &mut self,
+        dispatch: impl FnOnce(&mut dyn Widget) -> Option<WidgetAction>,
+    ) -> Option<WidgetAction> {
+        match dispatch(&mut self.form)? {
+            WidgetAction::Control(control) => self.handle_control_action(control),
+            other => Some(other),
+        }
+    }
+
+    fn schema(&self, row_height: f32) -> SettingsSchema {
+        SettingsSchema::new(FORM_LAYOUT, row_height, self.application_theme)
+    }
+
+    pub(super) fn form(&self) -> &FormView {
+        &self.form
     }
 
     pub(super) fn advance_cursor_blink(&mut self, now: std::time::Instant) -> bool {
         self.form.advance_cursor_blink(now)
     }
 
-    #[cfg(test)]
-    fn scroll_for_test(&mut self, delta: f32) {
-        let theme = ui::theme::test_theme();
-        let mut ctx = EventCtx::new(&theme, 1.0);
-        let _ =
-            self.form.on_event(&Event::Wheel { dx: 0.0, dy: -delta, px: 0.0, py: 0.0 }, &mut ctx);
-    }
-
-    #[cfg(test)]
-    fn rebuild_for_test(&mut self) {
-        let theme = ui::theme::test_theme();
-        let mut measure = ui::core::measure::NoopMeasure;
-        let mut layout =
-            LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 };
-        self.form.set_rect(self.rect, &mut layout);
-        self.rebuild_form(&mut layout);
-    }
-
-    #[cfg(test)]
-    pub(super) fn focused_id(&self) -> Option<WidgetId> {
-        self.form.focused_id()
-    }
-
-    #[cfg(test)]
-    pub(super) fn scroll_offset(&self) -> f32 {
-        self.form.scroll_offset()
-    }
-
-    #[cfg(test)]
-    pub(super) fn api_key_draft_for_test(&self) -> Option<&str> {
-        self.draft.api_key.as_ref().map(SensitiveText::expose)
-    }
-
-    #[cfg(test)]
-    fn dynamic_row_rects_for_test(&self) -> Vec<Rect> {
-        let dynamic_row_count = self.input.pending_folders.len()
-            + self.input.libraries.len()
-            + self.input.notices.len();
-        (0..dynamic_row_count)
-            .map(|index| {
-                Rect::new(
-                    0.0,
-                    index as f32 * SYNC_ROW_HEIGHT_LOGICAL,
-                    self.rect.w,
-                    SYNC_ROW_HEIGHT_LOGICAL,
-                )
-            })
-            .collect()
-    }
-}
-
-impl Widget for SyncSettingsPage {
-    fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
-        self.rect = Rect::new(0.0, 0.0, rect.w.max(0.0), rect.h.max(0.0));
-        let connection_content_width =
-            (self.rect.w - 2.0 * SYNC_ROW_HORIZONTAL_INSET_LOGICAL * ctx.dpi).max(0.0);
-        let compact_connection_layout =
-            connection_content_width < SYNC_CONNECTION_STACK_THRESHOLD_LOGICAL * ctx.dpi;
-        let stack_connection_actions =
-            connection_content_width < SYNC_CONNECTION_ACTION_STACK_THRESHOLD_LOGICAL * ctx.dpi;
-        if self.compact_connection_layout != compact_connection_layout {
-            self.compact_connection_layout = compact_connection_layout;
-            self.form_needs_rebuild = true;
-        }
-        if self.stack_connection_actions != stack_connection_actions {
-            self.stack_connection_actions = stack_connection_actions;
-            self.form_needs_rebuild = true;
-        }
-        let application_theme = ctx.theme.application_theme();
-        if self.application_theme != application_theme {
-            self.application_theme = application_theme;
-            self.form_needs_rebuild = true;
-        }
-        self.form.set_rect(self.rect, ctx);
+    pub(super) fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
+        let layout = ConnectionLayout::for_width(
+            (rect.w - 2.0 * ROW_HORIZONTAL_INSET * ctx.dpi).max(0.0),
+            ctx.dpi,
+        );
+        let theme = ctx.theme.application_theme();
+        self.form_needs_rebuild |= self.layout != layout || self.application_theme != theme;
+        self.layout = layout;
+        self.application_theme = theme;
+        self.form.set_rect(rect, ctx);
         if self.form_needs_rebuild {
             self.rebuild_form(ctx);
         }
     }
 
-    fn paint(&self, ctx: &mut PaintCtx) {
-        self.form.paint(ctx);
-    }
-
-    fn hit(&self, px: f32, py: f32) -> bool {
-        self.rect.contains(px, py)
-    }
-
-    fn collect_focusable_ids(&self, output: &mut Vec<WidgetId>) {
-        self.form.collect_focusable_ids(output);
-    }
-
-    fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
+    pub(super) fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
         self.form.set_keyboard_focus(focused_id);
     }
-
-    fn collect_accessibility_nodes(
-        &self,
-        context: &AccessibilityContext,
-        output: &mut Vec<AccessibilityNode>,
-    ) {
-        self.form.collect_accessibility_nodes(context, output);
-    }
-
-    fn on_accessibility_action(
-        &mut self,
-        request: &AccessibilityActionRequest,
-    ) -> Option<WidgetAction> {
-        let action = self.form.on_accessibility_action(request)?;
-        match action {
-            WidgetAction::Control(control_action) => self.handle_control_action(control_action),
-            other => Some(other),
-        }
-    }
-
-    fn on_event(&mut self, event: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        let action = self.form.on_event(event, ctx)?;
-        match action {
-            WidgetAction::Control(control_action) => self.handle_control_action(control_action),
-            other => Some(other),
-        }
-    }
-
-    fn is_capturing(&self) -> bool {
-        self.form.is_capturing()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-fn sync_text_box(id: WidgetId) -> TextBox {
-    settings_text_box(id, SYNC_TEXT_BOX_WIDTH_LOGICAL)
 }
 
 fn parse_remote_addresses(raw_addresses: &str) -> Vec<String> {
@@ -736,9 +445,9 @@ fn parse_remote_addresses(raw_addresses: &str) -> Vec<String> {
         .collect()
 }
 
-fn indexed_id(base: WidgetId, index: usize) -> WidgetId {
-    let index = u64::try_from(index).expect("widget collection index must fit in u64");
-    WidgetId(base.0.checked_add(index).expect("widget ID index must not overflow u64"))
+fn pending_button_id(folder: &PendingFolderView) -> WidgetId {
+    let folder_id = AccessibilityId::from(PENDING_ACCEPT_NAMESPACE).named_child(&folder.folder_id);
+    WidgetId(folder_id.named_child(&folder.offered_by).0)
 }
 
 fn connection_description(connection: &SyncConnectionView) -> String {
@@ -775,134 +484,143 @@ fn notice_severity_label(severity: &SyncNoticeSeverity) -> &'static str {
     }
 }
 
-fn form_row(label: &str, description: Option<&str>, control: Box<dyn Widget>) -> FormRow {
-    settings_form_row(label, description, control, row_style())
-}
-
-fn connection_field_row(
-    label: &str,
-    description: Option<&str>,
-    control: Box<dyn Widget>,
-) -> FormRow {
-    settings_form_row(label, description, control, connection_field_row_style())
-}
-
-fn connection_action_row(label: &str, control: Box<dyn Widget>, stacked: bool) -> FormRow {
-    let style =
-        if stacked { stacked_connection_action_row_style() } else { connection_action_row_style() };
-    settings_form_row(label, None, control, style)
-}
-
-fn row_style() -> FormRowStyle {
+fn row_style(responsive_threshold_logical: f32) -> FormRowStyle {
     FormRowStyle {
-        min_height_logical: SYNC_ROW_HEIGHT_LOGICAL,
-        label_width_logical: SYNC_ROW_LABEL_WIDTH_LOGICAL,
-        column_gap_logical: 12.0,
-        responsive_threshold_logical: 0.0,
-        padding_logical: [
-            SYNC_ROW_VERTICAL_INSET_LOGICAL,
-            SYNC_ROW_HORIZONTAL_INSET_LOGICAL,
-            SYNC_ROW_VERTICAL_INSET_LOGICAL,
-            SYNC_ROW_HORIZONTAL_INSET_LOGICAL,
-        ],
-        ..FormRowStyle::default()
+        responsive_threshold_logical,
+        stack_gap_logical: FormRowStyle::default().stack_gap_logical,
+        ..FORM_LAYOUT.row_style()
     }
 }
 
-fn connection_action_row_style() -> FormRowStyle {
-    FormRowStyle {
-        responsive_threshold_logical: SYNC_CONNECTION_STACK_THRESHOLD_LOGICAL,
-        ..row_style()
+#[cfg(test)]
+impl SyncSettingsPage {
+    pub fn input(&self) -> &SyncSettingsInput {
+        &self.input
     }
-}
 
-fn connection_field_row_style() -> FormRowStyle {
-    FormRowStyle {
-        responsive_threshold_logical: SYNC_CONNECTION_FIELD_STACK_THRESHOLD_LOGICAL,
-        ..row_style()
+    fn scroll_for_test(&mut self, delta: f32) {
+        let theme = ui::theme::test_theme();
+        let mut ctx = ui::core::EventCtx::new(&theme, 1.0);
+        let _ = self
+            .form
+            .on_event(&ui::core::Event::Wheel { dx: 0.0, dy: -delta, px: 0.0, py: 0.0 }, &mut ctx);
     }
-}
 
-fn stacked_connection_action_row_style() -> FormRowStyle {
-    FormRowStyle {
-        label_width_logical: 0.0,
-        column_gap_logical: 0.0,
-        responsive_threshold_logical: 0.0,
-        ..row_style()
+    fn rebuild_for_test(&mut self) {
+        let theme = ui::theme::test_theme();
+        let mut measure = ui::core::measure::NoopMeasure;
+        let mut layout =
+            LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 };
+        self.rebuild_form(&mut layout);
     }
-}
 
-fn connection_section_style(compact_layout: bool) -> FormSectionStyle {
-    FormSectionStyle {
-        row_height_logical: if compact_layout {
-            SYNC_COMPACT_CONNECTION_ROW_HEIGHT_LOGICAL
-        } else {
-            SYNC_ROW_HEIGHT_LOGICAL
-        },
-        ..section_style()
+    pub(super) fn focused_id(&self) -> Option<WidgetId> {
+        self.form.focused_id()
     }
-}
 
-fn section_style() -> FormSectionStyle {
-    FormSectionStyle {
-        title_gap_logical: SYNC_SECTION_TITLE_GAP_LOGICAL,
-        description_gap_logical: SYNC_SECTION_DESCRIPTION_GAP_LOGICAL,
-        row_height_logical: SYNC_ROW_HEIGHT_LOGICAL,
-        corner_radius_logical: SYNC_SECTION_CORNER_RADIUS_LOGICAL,
-        ..FormSectionStyle::default()
+    pub(super) fn scroll_offset(&self) -> f32 {
+        self.form.scroll_offset()
     }
-}
 
-fn action_button(
-    id: WidgetId,
-    text: &str,
-    enabled: bool,
-    application_theme: ApplicationTheme,
-) -> Button {
-    let mut button = Button::new(id, action_button_style(application_theme));
-    button.set_text(Some(text.to_owned()));
-    button.set_enabled(enabled);
-    button
-}
-
-fn single_button_group(
-    id: WidgetId,
-    text: &str,
-    enabled: bool,
-    application_theme: ApplicationTheme,
-) -> InlineGroup {
-    InlineGroup::new(vec![
-        InlineChild::fixed(
-            Box::new(action_button(id, text, enabled, application_theme)),
-            ui::button::ButtonMetrics::text_width(text.chars().count()),
-        )
-        .with_cross_size(SYNC_CONTROL_HEIGHT_LOGICAL),
-    ])
-    .with_alignment(CrossAlignment::Center)
-}
-
-fn action_button_style(settings: ApplicationTheme) -> ButtonStyle {
-    ButtonStyle::action(settings)
-}
-
-fn description_label(text: &str) -> Label {
-    Label::new(text, LabelStyle::form_description())
-}
-
-fn fallback_application_theme() -> ApplicationTheme {
-    ui::theme::test_theme().application_theme()
+    pub(super) fn api_key_draft_for_test(&self) -> Option<&str> {
+        self.draft.api_key.as_ref().map(SensitiveText::expose)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync_settings_types::{
-        LibrarySyncState, LibraryView, PendingFolderView, SyncConnectionView, SyncNoticeSeverity,
-        SyncNoticeView, SyncSettingsAction, SyncSettingsInput,
-    };
-    use ui::core::PaintCtx;
+    use crate::sync_settings_types::{PendingFolderView, SyncNoticeView};
+    use SyncSettingsAction::{ConfigureConnection, TestConnection};
+    use ui::button::ButtonStyle;
     use ui::core::paint::{DrawCmd, DrawList};
-    use ui::core::widget::{ControlAction, SensitiveText, TextPayload};
+    use ui::core::{
+        AccessibilityActionRequest, AccessibilityContext, AccessibilityNode, AccessibilityRole,
+        Event, EventCtx, MouseButton, PaintCtx,
+    };
+
+    const ORIGINAL_ENDPOINT: &str = "http://127.0.0.1:8384";
+    const DRAFT_ENDPOINT: &str = "http://127.0.0.1:8385";
+    const LATER_ENDPOINT: &str = "http://127.0.0.1:8386";
+
+    fn connected(endpoint: &str) -> SyncSettingsInput {
+        let libraries = ["Notes", "Archive"].map(|name| LibraryView {
+            library_id: format!("id-{name}"),
+            name: name.into(),
+            root_display: format!("/tmp/{}", name.to_lowercase()),
+            state: LibrarySyncState::UpToDate,
+            can_repair: false,
+            can_remove_mapping: true,
+            can_unregister: true,
+        });
+        SyncSettingsInput {
+            endpoint: endpoint.into(),
+            has_api_key: true,
+            connection: SyncConnectionView::Connected {
+                device_id: "LOCAL-DEVICE".into(),
+                version: "2.1.1".into(),
+            },
+            libraries: libraries.into(),
+            ..Default::default()
+        }
+    }
+
+    fn with_dynamic_rows() -> SyncSettingsInput {
+        let pending_folders = ["a", "b"].map(|suffix| PendingFolderView {
+            folder_id: format!("incoming-{suffix}"),
+            offered_by: format!("REMOTE-{suffix}"),
+        });
+        let notices =
+            [(SyncNoticeSeverity::Info, "同步完成"), (SyncNoticeSeverity::Warning, "需要刷新")]
+                .map(|(severity, message)| SyncNoticeView { severity, message: message.into() });
+        SyncSettingsInput {
+            pending_folders: pending_folders.into(),
+            notices: notices.into(),
+            ..connected(ORIGINAL_ENDPOINT)
+        }
+    }
+
+    fn with_layout(width: f32, height: f32, set_rect: impl FnOnce(Rect, &mut LayoutCtx)) {
+        let theme = ui::theme::test_theme();
+        let mut ctx =
+            LayoutCtx { measure: &mut ui::NoopMeasure, ui_measure: None, theme: &theme, dpi: 1.0 };
+        set_rect(Rect::new(0.0, 0.0, width, height), &mut ctx);
+    }
+
+    fn page_at_size(input: SyncSettingsInput, width: f32, height: f32) -> SyncSettingsPage {
+        let mut page = SyncSettingsPage::new(input);
+        with_layout(width, height, |rect, ctx| page.set_rect(rect, ctx));
+        page
+    }
+
+    fn edit(page: &mut SyncSettingsPage, id: WidgetId, text: &str) {
+        let value = match id {
+            API_KEY_ID => TextPayload::Sensitive(SensitiveText::new(text.into())),
+            ENDPOINT_ID => TextPayload::Plain(text.into()),
+            _ => panic!("测试输入应为密钥或连接地址"),
+        };
+        page.handle_control_action(ControlAction::TextEdited { id, value });
+    }
+
+    fn with_edited_endpoint() -> SyncSettingsPage {
+        let mut page = page_at_size(connected(ORIGINAL_ENDPOINT), 520.0, 260.0);
+        edit(&mut page, ENDPOINT_ID, DRAFT_ENDPOINT);
+        page
+    }
+
+    fn activate(page: &mut SyncSettingsPage, id: WidgetId) -> SyncSettingsAction {
+        let outcome = page.handle_control_action(ControlAction::Activated { id });
+        assert_eq!(outcome, Some(WidgetAction::Consumed));
+        page.take_pending_action().expect("按钮激活应产生同步设置操作")
+    }
+
+    fn configure_with_key(page: &mut SyncSettingsPage, key: &str) -> SyncSettingsAction {
+        edit(page, ENDPOINT_ID, ORIGINAL_ENDPOINT);
+        edit(page, API_KEY_ID, key);
+        let action = activate(page, CONFIGURE_CONNECTION_ID);
+        assert!(matches!(action, ConfigureConnection { .. }));
+        action
+    }
 
     #[test]
     fn page_starts_with_pure_not_configured_input() {
@@ -911,89 +629,54 @@ mod tests {
         assert!(!page.input().has_api_key);
     }
 
+    fn node_for(widget: &dyn Widget, id: WidgetId) -> AccessibilityNode {
+        let mut nodes = Vec::new();
+        widget.collect_accessibility_nodes(&AccessibilityContext::new(0.0, 0.0), &mut nodes);
+        while let Some(node) = nodes.pop() {
+            if node.id == id.into() {
+                return node;
+            }
+            nodes.extend(node.children);
+        }
+        panic!("缺少控件 {id:?} 的无障碍节点")
+    }
+
     #[test]
     fn sync_page_exposes_sensitive_field_without_value_and_routes_set_value() {
-        let mut page = laid_out_page(SyncSettingsInput::default());
-        let mut nodes = Vec::new();
-        page.collect_accessibility_nodes(
-            &ui::core::AccessibilityContext::new(10.0, 20.0),
-            &mut nodes,
-        );
-        let api_key_id = ui::core::AccessibilityId::from(API_KEY_ID);
-        let api_key = semantic_node_with_id(&nodes, api_key_id)
-            .expect("API key field must be exposed through the sync page");
-
-        assert_eq!(api_key.role, ui::core::AccessibilityRole::TextField);
-        assert!(api_key.state.sensitive);
-        assert_eq!(api_key.value, None);
-        assert_eq!(
-            page.on_accessibility_action(&ui::core::AccessibilityActionRequest::set_value(
-                api_key_id,
-                TextPayload::Sensitive(SensitiveText::new("voiceover-secret".to_owned())),
-            )),
-            Some(WidgetAction::Consumed)
-        );
+        let mut page = page_at_size(Default::default(), 520.0, 260.0);
+        let key = node_for(page.form(), API_KEY_ID);
+        assert_eq!(key.role, AccessibilityRole::TextField);
+        assert!(key.state.sensitive);
+        assert_eq!(key.value, None);
+        let value = TextPayload::Sensitive(SensitiveText::new("voiceover-secret".into()));
+        let request = AccessibilityActionRequest::set_value(key.id, value);
+        assert_eq!(dispatch_accessibility(&mut page, &request), Some(WidgetAction::Consumed));
         assert_eq!(page.api_key_draft_for_test(), Some("voiceover-secret"));
     }
 
     #[test]
     fn configure_activation_is_consumed_and_can_be_taken_as_a_product_action() {
-        let mut page = SyncSettingsPage::new(SyncSettingsInput::default());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain("http://127.0.0.1:8384".to_owned()),
-        });
-        page.handle_control_action(ControlAction::TextEdited {
-            id: API_KEY_ID,
-            value: TextPayload::Sensitive(SensitiveText::new("secret".to_owned())),
-        });
-
-        assert_eq!(
-            page.handle_control_action(ControlAction::Activated { id: CONFIGURE_CONNECTION_ID }),
-            Some(WidgetAction::Consumed),
-        );
-        assert!(matches!(
-            page.take_pending_action(),
-            Some(SyncSettingsAction::ConfigureConnection { .. })
-        ));
+        let mut page = SyncSettingsPage::new(Default::default());
+        configure_with_key(&mut page, "secret");
         assert_eq!(page.take_pending_action(), None);
     }
 
     #[test]
     fn configure_button_emits_redacted_sync_settings_action() {
-        let mut page = SyncSettingsPage::new(SyncSettingsInput::default());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain("http://127.0.0.1:8384".to_owned()),
-        });
-        page.handle_control_action(ControlAction::TextEdited {
-            id: API_KEY_ID,
-            value: TextPayload::Sensitive(SensitiveText::new("never-print-me".to_owned())),
-        });
-
-        assert_eq!(
-            page.handle_control_action(ControlAction::Activated { id: CONFIGURE_CONNECTION_ID }),
-            Some(WidgetAction::Consumed),
-        );
-        let action = page.take_pending_action();
-        assert!(matches!(action, Some(SyncSettingsAction::ConfigureConnection { .. })));
+        let mut page = SyncSettingsPage::new(Default::default());
+        let action = configure_with_key(&mut page, "never-print-me");
         assert!(!format!("{action:?}").contains("never-print-me"));
     }
 
     #[test]
     fn snapshot_refresh_preserves_drafts_focus_and_scroll() {
-        let mut page = laid_out_scrollable_page();
-        page.handle_control_action(ControlAction::TextEdited {
-            id: API_KEY_ID,
-            value: TextPayload::Sensitive(SensitiveText::new("draft-key".to_owned())),
-        });
+        let mut page = page_at_size(with_dynamic_rows(), 520.0, 260.0);
+        edit(&mut page, API_KEY_ID, "draft-key");
         page.set_keyboard_focus(Some(API_KEY_ID));
         page.scroll_for_test(96.0);
         let previous_scroll = page.scroll_offset();
-
-        page.set_input(connected_input_with_two_libraries());
+        page.set_input(connected(ORIGINAL_ENDPOINT));
         page.rebuild_for_test();
-
         assert_eq!(page.focused_id(), Some(API_KEY_ID));
         assert_eq!(page.scroll_offset(), previous_scroll);
         assert_eq!(page.api_key_draft_for_test(), Some("draft-key"));
@@ -1001,418 +684,354 @@ mod tests {
 
     #[test]
     fn snapshot_refresh_preserves_dirty_endpoint_after_focus_moves_to_api_key() {
-        const ORIGINAL_ENDPOINT: &str = "http://127.0.0.1:8384";
-        const DRAFT_ENDPOINT: &str = "http://127.0.0.1:8385";
-
-        let mut page = laid_out_page(connected_input_with_two_libraries());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain(DRAFT_ENDPOINT.to_owned()),
-        });
+        let mut page = with_edited_endpoint();
         page.set_keyboard_focus(Some(API_KEY_ID));
+        page.set_input(SyncSettingsInput {
+            connection: SyncConnectionView::Connecting,
+            ..connected(ORIGINAL_ENDPOINT)
+        });
+        assert_eq!(page.input.endpoint, ORIGINAL_ENDPOINT);
+        assert_eq!(page.endpoint(), DRAFT_ENDPOINT);
+    }
 
-        let mut refreshed_input = connected_input_with_two_libraries();
-        refreshed_input.connection = SyncConnectionView::Connecting;
-        assert_eq!(refreshed_input.endpoint, ORIGINAL_ENDPOINT);
-        page.set_input(refreshed_input);
+    fn assert_refresh(page: &mut SyncSettingsPage, snapshot: &str, shown: &str) {
+        page.set_input(connected(snapshot));
+        assert_eq!(page.input.endpoint, snapshot);
+        assert_eq!(page.endpoint(), shown);
+    }
 
-        assert_eq!(page.draft.endpoint, DRAFT_ENDPOINT);
+    fn assert_confirmation_releases_draft(page: &mut SyncSettingsPage) {
+        assert_refresh(page, DRAFT_ENDPOINT, DRAFT_ENDPOINT);
+        assert_refresh(page, LATER_ENDPOINT, LATER_ENDPOINT);
     }
 
     #[test]
     fn matching_snapshot_clears_endpoint_dirty_state() {
-        const DRAFT_ENDPOINT: &str = "http://127.0.0.1:8385";
-
-        let mut page = laid_out_page(connected_input_with_two_libraries());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain(DRAFT_ENDPOINT.to_owned()),
-        });
-
-        let mut confirmed_input = connected_input_with_two_libraries();
-        confirmed_input.endpoint = DRAFT_ENDPOINT.to_owned();
-        page.set_input(confirmed_input);
-
-        assert_eq!(page.draft.endpoint, DRAFT_ENDPOINT);
-
-        let mut later_input = connected_input_with_two_libraries();
-        later_input.endpoint = "http://127.0.0.1:8386".to_owned();
-        page.set_input(later_input);
-        assert_eq!(page.draft.endpoint, "http://127.0.0.1:8386");
+        assert_confirmation_releases_draft(&mut with_edited_endpoint());
     }
 
     #[test]
     fn testing_connection_preserves_endpoint_draft_across_stale_snapshot_refresh() {
-        const ORIGINAL_ENDPOINT: &str = "http://127.0.0.1:8384";
-        const DRAFT_ENDPOINT: &str = "http://127.0.0.1:8385";
-
-        let mut page = laid_out_page(connected_input_with_two_libraries());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain(DRAFT_ENDPOINT.to_owned()),
-        });
-
-        assert_eq!(
-            page.handle_control_action(ControlAction::Activated { id: TEST_CONNECTION_ID }),
-            Some(WidgetAction::Consumed),
-        );
-        assert!(matches!(
-            page.take_pending_action(),
-            Some(SyncSettingsAction::TestConnection { endpoint, .. })
-                if endpoint == DRAFT_ENDPOINT
-        ));
-
-        page.set_input(connected_input_with_two_libraries());
-        assert_eq!(page.input.endpoint, ORIGINAL_ENDPOINT);
-        assert_eq!(page.draft.endpoint, DRAFT_ENDPOINT);
+        let mut page = with_edited_endpoint();
+        let action = activate(&mut page, TEST_CONNECTION_ID);
+        assert!(matches!(action, TestConnection { endpoint, .. } if endpoint == DRAFT_ENDPOINT));
+        assert_refresh(&mut page, ORIGINAL_ENDPOINT, DRAFT_ENDPOINT);
     }
 
     #[test]
     fn configuring_connection_preserves_endpoint_until_snapshot_confirms_it() {
-        const ORIGINAL_ENDPOINT: &str = "http://127.0.0.1:8384";
-        const DRAFT_ENDPOINT: &str = "http://127.0.0.1:8385";
-        const LATER_ENDPOINT: &str = "http://127.0.0.1:8386";
-
-        let mut page = laid_out_page(connected_input_with_two_libraries());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: ENDPOINT_ID,
-            value: TextPayload::Plain(DRAFT_ENDPOINT.to_owned()),
-        });
-
-        assert_eq!(
-            page.handle_control_action(ControlAction::Activated { id: CONFIGURE_CONNECTION_ID }),
-            Some(WidgetAction::Consumed),
+        let mut page = with_edited_endpoint();
+        let action = activate(&mut page, CONFIGURE_CONNECTION_ID);
+        assert!(
+            matches!(action, ConfigureConnection { endpoint, .. } if endpoint == DRAFT_ENDPOINT)
         );
-        assert!(matches!(
-            page.take_pending_action(),
-            Some(SyncSettingsAction::ConfigureConnection { endpoint, .. })
-                if endpoint == DRAFT_ENDPOINT
-        ));
-
-        page.set_input(connected_input_with_two_libraries());
-        assert_eq!(page.input.endpoint, ORIGINAL_ENDPOINT);
-        assert_eq!(page.draft.endpoint, DRAFT_ENDPOINT, "未确认前必须保留提交中的草稿");
-
-        let mut confirmed_input = connected_input_with_two_libraries();
-        confirmed_input.endpoint = DRAFT_ENDPOINT.to_owned();
-        page.set_input(confirmed_input);
-        assert_eq!(page.draft.endpoint, DRAFT_ENDPOINT);
-
-        let mut later_input = connected_input_with_two_libraries();
-        later_input.endpoint = LATER_ENDPOINT.to_owned();
-        page.set_input(later_input);
-        assert_eq!(page.draft.endpoint, LATER_ENDPOINT, "确认后应恢复跟随后台快照");
+        assert_refresh(&mut page, ORIGINAL_ENDPOINT, DRAFT_ENDPOINT);
+        assert_confirmation_releases_draft(&mut page);
     }
 
     #[test]
     fn empty_snapshot_refresh_keeps_notices_without_rebuilding_the_form() {
-        let mut input = SyncSettingsInput::default();
-        input.notices.push(SyncNoticeView {
+        let notice = SyncNoticeView {
             severity: SyncNoticeSeverity::Error,
-            message: "同步操作失败".to_owned(),
-        });
-        let mut page = laid_out_page(input);
+            message: "同步操作失败".into(),
+        };
+        let input = SyncSettingsInput { notices: vec![notice.clone()], ..Default::default() };
+        let mut page = page_at_size(input, 520.0, 260.0);
         assert!(!page.form_needs_rebuild);
-
-        page.set_input(SyncSettingsInput::default());
-
-        assert_eq!(page.input().notices.len(), 1);
+        page.set_input(Default::default());
+        assert_eq!(page.input().notices, [notice]);
         assert!(!page.form_needs_rebuild);
     }
 
-    #[test]
-    fn testing_connection_rebuilds_the_cleared_api_key_field() {
-        let mut page = laid_out_page(SyncSettingsInput::default());
-        page.handle_control_action(ControlAction::TextEdited {
-            id: API_KEY_ID,
-            value: TextPayload::Sensitive(SensitiveText::new("test-only-key".to_owned())),
-        });
+    #[derive(Default)]
+    struct PaintedControls {
+        backgrounds: Vec<(Rect, [f32; 4])>,
+        labels: std::collections::HashMap<String, f32>,
+    }
 
-        assert_eq!(
-            page.handle_control_action(ControlAction::Activated { id: TEST_CONNECTION_ID }),
-            Some(WidgetAction::Consumed),
+    fn paint(widget: &dyn Widget) -> PaintedControls {
+        let theme = ui::theme::test_theme();
+        let mut list = DrawList::new();
+        let mut shaper = shaping::Shaper::new().expect("测试绘制需要文本排版器");
+        let mut ctx = PaintCtx::new(&mut list, &theme, 1.0);
+        ctx.shaper = Some(&mut shaper);
+        widget.paint(&mut ctx);
+        let mut controls = PaintedControls::default();
+        let corner = ui::theme::ControlMetrics::default().corner_radius_logical;
+        for cmd in list.cmds {
+            match cmd {
+                DrawCmd::FillRect { rect, color, radius } if radius == corner => {
+                    controls.backgrounds.push((rect, color))
+                }
+                DrawCmd::TextLayout { layout, y_baseline, .. } => {
+                    controls.labels.insert(layout.text.clone(), y_baseline);
+                }
+                _ => {}
+            }
+        }
+        controls
+    }
+
+    #[test]
+    fn testing_connection_immediately_clears_the_api_key_field() {
+        let mut page = page_at_size(Default::default(), 520.0, 260.0);
+        let key = TextPayload::Sensitive(SensitiveText::new("test-only-key".into()));
+        dispatch_accessibility(
+            &mut page,
+            &AccessibilityActionRequest::set_value(API_KEY_ID.into(), key),
         );
-        assert!(matches!(
-            page.take_pending_action(),
-            Some(SyncSettingsAction::TestConnection { .. })
-        ));
+        assert!(paint(page.form()).labels.keys().any(|label| label.contains('•')));
+        assert!(matches!(activate(&mut page, TEST_CONNECTION_ID), TestConnection { .. }));
         assert_eq!(page.api_key_draft_for_test(), None);
-        assert!(page.form_needs_rebuild, "测试连接取走 API Key 后必须重建表单，以清除旧的掩码文本");
-        page.rebuild_for_test();
-        let contains_masked_api_key = paint_for_test(&page).cmds.iter().any(|command| {
-            matches!(command, DrawCmd::TextLayout { layout, .. } if layout.text.contains('•'))
-        });
-        assert!(!contains_masked_api_key, "重建后的 API Key 输入框应为空");
+        assert!(!paint(page.form()).labels.keys().any(|label| label.contains('•')));
+    }
+
+    fn stacked_actions() -> (Box<dyn Widget>, [Rect; 2]) {
+        let page = page_at_size(Default::default(), 160.0, 260.0);
+        let mut actions = page.connection_actions();
+        with_layout(160.0, 80.0, |rect, ctx| actions.set_rect(rect, ctx));
+        let buttons = [TEST_CONNECTION_ID, CONFIGURE_CONNECTION_ID]
+            .map(|id| node_for(actions.as_ref(), id).bounds);
+        (actions, buttons)
     }
 
     #[test]
     fn stacked_connection_actions_clear_previous_hover_target() {
         let theme = ui::theme::test_theme();
-        let application_theme = theme.application_theme();
-        let mut measure = ui::core::measure::NoopMeasure;
-        let mut layout =
-            LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 };
-        let mut actions = StackedConnectionActions::new(
-            action_button(TEST_CONNECTION_ID, "测试连接", true, application_theme),
-            action_button(CONFIGURE_CONNECTION_ID, "保存连接", true, application_theme),
-        );
-        actions.set_rect(Rect::new(0.0, 0.0, 160.0, 80.0), &mut layout);
-        let mut event_ctx = EventCtx::new(&theme, 1.0);
-
-        let first_button = actions.button_rects[0];
-        let second_button = actions.button_rects[1];
-        let _ = actions.on_event(
-            &Event::MouseMove {
-                px: first_button.x + first_button.w * 0.5,
-                py: first_button.y + first_button.h * 0.5,
-            },
-            &mut event_ctx,
-        );
-        assert_eq!(
-            stacked_action_backgrounds(&actions),
-            [application_theme_hover_color(application_theme), application_theme.button_surface],
-        );
-
-        let _ = actions.on_event(
-            &Event::MouseMove {
-                px: second_button.x + second_button.w * 0.5,
-                py: second_button.y + second_button.h * 0.5,
-            },
-            &mut event_ctx,
-        );
-        assert_eq!(
-            stacked_action_backgrounds(&actions),
-            [application_theme.button_surface, application_theme_hover_color(application_theme)],
-            "同组按钮不得同时保持 hover",
-        );
-
-        let _ = actions.on_event(
-            &Event::MouseMove { px: actions.rect.right() + 1.0, py: actions.rect.bottom() + 1.0 },
-            &mut event_ctx,
-        );
-        assert_eq!(
-            stacked_action_backgrounds(&actions),
-            [application_theme.button_surface; 2],
-            "鼠标移出纵向按钮组后应清除全部 hover",
-        );
+        let colors = theme.application_theme();
+        let base = colors.button_surface;
+        let hover = colors.button_hover_surface;
+        let (mut actions, [first, second]) = stacked_actions();
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        for (px, py, expected) in [
+            (first.x + 1.0, first.y + 1.0, [hover, base]),
+            (second.x + 1.0, second.y + 1.0, [base, hover]),
+            (second.right() + 1.0, second.bottom() + 1.0, [base, base]),
+        ] {
+            actions.on_event(&Event::MouseMove { px, py }, &mut ctx);
+            let backgrounds = paint(actions.as_ref()).backgrounds;
+            for (button, color) in [first, second].into_iter().zip(expected) {
+                assert!(backgrounds.contains(&(button, color)));
+            }
+        }
     }
 
     #[test]
     fn stacked_connection_actions_cancel_pressed_button_without_activation() {
         let theme = ui::theme::test_theme();
-        let application_theme = theme.application_theme();
-        let mut measure = ui::core::measure::NoopMeasure;
-        let mut layout =
-            LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 };
-        let mut actions = StackedConnectionActions::new(
-            action_button(TEST_CONNECTION_ID, "测试连接", true, application_theme),
-            action_button(CONFIGURE_CONNECTION_ID, "保存连接", true, application_theme),
-        );
-        actions.set_rect(Rect::new(0.0, 0.0, 160.0, 80.0), &mut layout);
-        let mut event_ctx = EventCtx::new(&theme, 1.0);
-        let first_button = actions.button_rects[0];
-        let pointer =
-            (first_button.x + first_button.w * 0.5, first_button.y + first_button.h * 0.5);
-
-        assert!(
-            actions
-                .on_event(
-                    &Event::MouseDown {
-                        px: pointer.0,
-                        py: pointer.1,
-                        button: ui::core::MouseButton::Left,
-                    },
-                    &mut event_ctx,
-                )
-                .is_some()
-        );
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        let (mut actions, [first, _]) = stacked_actions();
+        let (px, py, button) = (first.x + 1.0, first.y + 1.0, MouseButton::Left);
+        assert!(actions.on_event(&Event::MouseDown { px, py, button }, &mut ctx).is_some());
         assert!(actions.is_capturing());
-        let _ = actions.on_event(&Event::PointerLeave, &mut event_ctx);
+        actions.on_event(&Event::PointerLeave, &mut ctx);
         assert!(actions.is_capturing());
-
         assert_eq!(
-            actions.on_event(&Event::InteractionCancel, &mut event_ctx),
+            actions.on_event(&Event::InteractionCancel, &mut ctx),
             Some(WidgetAction::Consumed)
         );
         assert!(!actions.is_capturing());
-        assert_eq!(actions.on_event(&Event::InteractionCancel, &mut event_ctx), None);
-        assert_eq!(
-            actions.on_event(
-                &Event::MouseUp {
-                    px: pointer.0,
-                    py: pointer.1,
-                    button: ui::core::MouseButton::Left,
-                },
-                &mut event_ctx,
-            ),
-            None
-        );
+        assert_eq!(actions.on_event(&Event::InteractionCancel, &mut ctx), None);
+        assert_eq!(actions.on_event(&Event::MouseUp { px, py, button }, &mut ctx), None);
     }
 
     #[test]
     fn narrow_library_rows_paint_all_five_action_buttons_at_full_width() {
-        let page = laid_out_page_at_width(380.0, 1_200.0, connected_input_with_two_libraries());
-        let draw = paint_for_test(&page);
+        let page = page_at_size(connected(ORIGINAL_ENDPOINT), 380.0, 1_200.0);
         let style = ButtonStyle::from_theme(&ui::theme::test_theme());
-        let button_rects = draw
-            .cmds
-            .iter()
-            .filter_map(|command| match command {
-                DrawCmd::FillRect { rect, color, radius }
-                    if (*color == style.background || *color == style.disabled_background)
-                        && *radius
-                            == ui::theme::ControlMetrics::default().corner_radius_logical
-                        && rect.h == SYNC_CONTROL_HEIGHT_LOGICAL
-                        && rect.y >= 750.0 =>
-                {
-                    Some(*rect)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(button_rects.len(), 10, "两个资料库应各有五个可见操作按钮");
-        assert!(button_rects.iter().all(|rect| rect.w >= ui::button::ButtonMetrics::text_width(2)));
+        let surfaces = [style.background, style.disabled_background];
+        let controls = paint(page.form());
+        let library_top = controls.labels["已注册资料库"];
+        const BUTTON_HEIGHT: f32 = 32.0;
+        let mut buttons = controls.backgrounds.iter().filter(|(rect, color)| {
+            surfaces.contains(color) && rect.h == BUTTON_HEIGHT && rect.y > library_top
+        });
+        assert_eq!(buttons.clone().count(), 10, "两个资料库应各有五个可见操作按钮");
+        assert!(buttons.all(|(rect, _)| rect.w >= ui::button::ButtonMetrics::text_width(2)));
     }
 
     #[test]
     fn dynamic_rows_and_notices_have_distinct_vertical_positions() {
-        let page = laid_out_page(sync_input_with_two_pending_two_libraries_two_notices());
-        let rows = page.dynamic_row_rects_for_test();
-        assert_eq!(rows.len(), 6);
-        assert!(rows.windows(2).all(|pair| pair[0].y < pair[1].y));
+        let page = page_at_size(with_dynamic_rows(), 520.0, 2_500.0);
+        let labels = paint(page.form()).labels;
+        let baselines = ["incoming-a", "incoming-b", "Notes", "Archive", "同步完成", "需要刷新"]
+            .map(|label| labels[label]);
+        assert!(baselines.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
-    fn laid_out_page(input: SyncSettingsInput) -> SyncSettingsPage {
-        laid_out_page_at_width(520.0, 260.0, input)
+    fn dispatch_accessibility(
+        page: &mut SyncSettingsPage,
+        request: &AccessibilityActionRequest,
+    ) -> Option<WidgetAction> {
+        page.dispatch_form_action(|form| form.on_accessibility_action(request))
     }
 
-    fn semantic_node_with_id(
-        nodes: &[ui::core::AccessibilityNode],
-        id: ui::core::AccessibilityId,
-    ) -> Option<&ui::core::AccessibilityNode> {
-        nodes.iter().find_map(|node| {
-            if node.id == id {
-                return Some(node);
+    fn press(page: &mut SyncSettingsPage, id: WidgetId) -> Option<SyncSettingsAction> {
+        let request =
+            AccessibilityActionRequest::new(id.into(), ui::core::AccessibilityAction::Activate);
+        assert_eq!(dispatch_accessibility(page, &request), Some(WidgetAction::Consumed));
+        page.take_pending_action()
+    }
+
+    #[test]
+    fn publish_keeps_device_name_and_split_addresses_in_their_own_fields() {
+        let mut page = page_at_size(Default::default(), 520.0, 1_200.0);
+        for (id, text) in [
+            (REMOTE_DEVICE_ID, "remote-id"),
+            (REMOTE_NAME_ID, "Desk"),
+            (REMOTE_ADDRESSES_ID, "tcp://desk, , dynamic "),
+        ] {
+            let request =
+                AccessibilityActionRequest::set_value(id.into(), TextPayload::Plain(text.into()));
+            assert_eq!(dispatch_accessibility(&mut page, &request), Some(WidgetAction::Consumed));
+        }
+        assert_eq!(
+            press(&mut page, PUBLISH_LIBRARY_ID),
+            Some(SyncSettingsAction::PublishLibrary {
+                remote_device_id: "remote-id".into(),
+                remote_name: "Desk".into(),
+                remote_addresses: vec!["tcp://desk".into(), "dynamic".into()],
+            })
+        );
+    }
+
+    fn buttons_named(page: &SyncSettingsPage, caption: &str) -> Vec<WidgetId> {
+        let mut nodes = Vec::new();
+        page.form().collect_accessibility_nodes(&AccessibilityContext::new(0.0, 0.0), &mut nodes);
+        let mut buttons = Vec::new();
+        while let Some(node) = nodes.pop() {
+            if node.role == AccessibilityRole::Button && node.name.as_deref() == Some(caption) {
+                buttons.push((node.bounds.y, WidgetId(node.id.0)));
             }
-            semantic_node_with_id(&node.children, id)
-        })
+            nodes.extend(node.children);
+        }
+        buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
+        buttons.into_iter().map(|(_, id)| id).collect()
     }
 
-    fn laid_out_page_at_width(
-        width: f32,
-        height: f32,
-        input: SyncSettingsInput,
-    ) -> SyncSettingsPage {
-        let theme = ui::theme::test_theme();
-        let mut measure = ui::core::measure::NoopMeasure;
-        let mut layout =
-            LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 };
-        let mut page = SyncSettingsPage::new(input);
-        page.set_rect(Rect::new(0.0, 0.0, width, height), &mut layout);
-        page
-    }
-
-    fn laid_out_scrollable_page() -> SyncSettingsPage {
-        laid_out_page(sync_input_with_two_pending_two_libraries_two_notices())
-    }
-
-    fn connected_input_with_two_libraries() -> SyncSettingsInput {
-        SyncSettingsInput {
-            endpoint: "http://127.0.0.1:8384".to_owned(),
-            has_api_key: true,
-            connection: SyncConnectionView::Connected {
-                device_id: "LOCAL-DEVICE".to_owned(),
-                version: "2.1.1".to_owned(),
-            },
-            libraries: vec![
-                test_library("Notes", "/tmp/notes"),
-                test_library("Archive", "/tmp/archive"),
-            ],
-            pending_folders: Vec::new(),
-            notices: Vec::new(),
+    #[test]
+    fn dynamic_buttons_emit_stable_folder_and_library_keys() {
+        use SyncSettingsAction::*;
+        let mut input = with_dynamic_rows();
+        let library_id = input.libraries[1].library_id.clone();
+        input.libraries[1].state = LibrarySyncState::Paused;
+        input.libraries[1].can_repair = true;
+        let mut page = page_at_size(input, 520.0, 2_500.0);
+        let actions = [
+            (
+                "选择空目录",
+                AcceptRemoteLibrary {
+                    folder_id: "incoming-b".into(),
+                    offered_by: "REMOTE-b".into(),
+                },
+            ),
+            ("扫描", ScanLibrary { library_id: library_id.clone() }),
+            ("继续", SetLibraryPaused { library_id: library_id.clone(), paused: false }),
+            ("修复", RepairLibrary { library_id: library_id.clone() }),
+            ("移除映射", RemoveLibraryMapping { library_id: library_id.clone() }),
+            ("注销", UnregisterLibrary { library_id }),
+        ];
+        let mut ids = Vec::new();
+        for (caption, action) in actions {
+            let id = buttons_named(&page, caption).pop().expect("最后一个资料库应有对应按钮");
+            assert_eq!(press(&mut page, id), Some(action));
+            ids.push(id);
+        }
+        page.set_input(SyncSettingsInput::default());
+        for id in ids {
+            assert_eq!(press(&mut page, id), None);
         }
     }
 
-    fn sync_input_with_two_pending_two_libraries_two_notices() -> SyncSettingsInput {
-        let mut input = connected_input_with_two_libraries();
-        input.pending_folders = vec![
-            PendingFolderView {
-                folder_id: "incoming-a".to_owned(),
-                offered_by: "REMOTE-A".to_owned(),
-            },
-            PendingFolderView {
-                folder_id: "incoming-b".to_owned(),
-                offered_by: "REMOTE-B".to_owned(),
-            },
-        ];
-        input.notices = vec![
-            SyncNoticeView {
-                severity: SyncNoticeSeverity::Info, message: "同步完成".to_owned()
-            },
-            SyncNoticeView {
-                severity: SyncNoticeSeverity::Warning,
-                message: "需要刷新".to_owned(),
-            },
-        ];
-        input
+    #[test]
+    fn revoked_permission_cancels_old_requests_and_clears_keyboard_focus() {
+        let mut input = connected(ORIGINAL_ENDPOINT);
+        let mut page = page_at_size(input.clone(), 520.0, 2_500.0);
+        let second = buttons_named(&page, "注销")[1];
+        page.set_keyboard_focus(Some(second));
+        input.libraries.swap(0, 1);
+        input.libraries[0].can_unregister = false;
+        page.set_input(input);
+        assert_eq!(press(&mut page, second), None);
+        with_layout(520.0, 2_500.0, |rect, ctx| page.set_rect(rect, ctx));
+        assert_eq!(page.form().focused_id(), None);
+        let request =
+            AccessibilityActionRequest::new(second.into(), ui::core::AccessibilityAction::Activate);
+        assert_eq!(dispatch_accessibility(&mut page, &request), None);
+        assert_eq!(page.take_pending_action(), None);
     }
 
-    fn test_library(name: &str, root_display: &str) -> LibraryView {
-        LibraryView {
-            name: name.to_owned(),
-            root_display: root_display.to_owned(),
-            state: LibrarySyncState::UpToDate,
-            can_repair: false,
-            can_remove_mapping: true,
-            can_unregister: true,
-        }
-    }
-
-    fn paint_for_test(page: &SyncSettingsPage) -> DrawList {
-        let theme = ui::theme::test_theme();
-        let mut draw_list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().expect("test shaper should initialize");
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut draw_list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
+    #[test]
+    fn reordered_rows_keep_accessibility_requests_and_keyboard_focus_on_the_same_library() {
+        let mut input = connected(ORIGINAL_ENDPOINT);
+        let expected = SyncSettingsAction::UnregisterLibrary {
+            library_id: input.libraries[0].library_id.clone(),
         };
-        page.paint(&mut paint);
-        draw_list
-    }
-
-    fn stacked_action_backgrounds(actions: &StackedConnectionActions) -> [[f32; 4]; 2] {
+        input.libraries[1].name = input.libraries[0].name.clone();
+        let mut page = page_at_size(input.clone(), 520.0, 2_500.0);
+        let first = buttons_named(&page, "注销")[0];
+        let request =
+            AccessibilityActionRequest::new(first.into(), ui::core::AccessibilityAction::Activate);
+        page.set_keyboard_focus(Some(first));
+        input.libraries.swap(0, 1);
+        input.libraries[1].name = "renamed".into();
+        page.set_input(input);
+        with_layout(520.0, 2_500.0, |rect, ctx| page.set_rect(rect, ctx));
+        dispatch_accessibility(&mut page, &request);
+        assert_eq!(page.take_pending_action().as_ref(), Some(&expected));
         let theme = ui::theme::test_theme();
-        let mut draw_list = DrawList::new();
-        let mut shaper = shaping::Shaper::new().expect("test shaper should initialize");
-        let mut paint = PaintCtx {
-            global_alpha: 1.0,
-            list: &mut draw_list,
-            theme: &theme,
-            dpi: 1.0,
-            shaper: Some(&mut shaper),
-        };
-        actions.paint(&mut paint);
-
-        let mut backgrounds = draw_list.cmds.iter().filter_map(|command| match command {
-            DrawCmd::FillRect { rect, color, radius }
-                if *radius == ui::theme::ControlMetrics::default().corner_radius_logical
-                    && actions.button_rects.contains(rect) =>
-            {
-                Some(*color)
-            }
-            _ => None,
-        });
-        [
-            backgrounds.next().expect("first stacked button background should be painted"),
-            backgrounds.next().expect("second stacked button background should be painted"),
-        ]
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        let event = Event::KeyDown(ui::core::KeyCode::Enter, Default::default());
+        page.dispatch_form_action(|form| form.on_event(&event, &mut ctx));
+        assert_eq!(page.take_pending_action(), Some(expected));
     }
 
-    fn application_theme_hover_color(application_theme: ApplicationTheme) -> [f32; 4] {
-        application_theme.button_hover_surface
+    #[test]
+    fn pending_requests_distinguish_devices_offering_the_same_folder() {
+        let mut input = with_dynamic_rows();
+        input.pending_folders[1].folder_id = "incoming-a".into();
+        let mut page = page_at_size(input.clone(), 520.0, 2_500.0);
+        let ids = buttons_named(&page, "选择空目录");
+        input.pending_folders.swap(0, 1);
+        input.pending_folders[1].offered_by = "OTHER".into();
+        page.set_input(input);
+        with_layout(520.0, 2_500.0, |rect, ctx| page.set_rect(rect, ctx));
+        let request =
+            AccessibilityActionRequest::new(ids[0].into(), ui::core::AccessibilityAction::Activate);
+        assert_eq!(dispatch_accessibility(&mut page, &request), None);
+        assert_eq!(page.take_pending_action(), None);
+        assert_eq!(
+            press(&mut page, ids[1]),
+            Some(SyncSettingsAction::AcceptRemoteLibrary {
+                folder_id: "incoming-a".into(),
+                offered_by: "REMOTE-b".into()
+            })
+        );
+    }
+
+    #[test]
+    fn focused_password_cannot_recommit_a_consumed_key_before_layout() {
+        let mut page = page_at_size(Default::default(), 520.0, 500.0);
+        let focus = AccessibilityActionRequest::new(
+            API_KEY_ID.into(),
+            ui::core::AccessibilityAction::Focus,
+        );
+        dispatch_accessibility(&mut page, &focus);
+        let value = TextPayload::Sensitive(SensitiveText::new("transient".into()));
+        dispatch_accessibility(
+            &mut page,
+            &AccessibilityActionRequest::set_value(API_KEY_ID.into(), value),
+        );
+        assert!(
+            matches!(press(&mut page, TEST_CONNECTION_ID), Some(TestConnection { api_key, .. }) if api_key.expose() == "transient")
+        );
+        assert_eq!(page.form().focused_id(), Some(API_KEY_ID));
+        let theme = ui::theme::test_theme();
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        let event = Event::KeyDown(ui::core::KeyCode::Enter, Default::default());
+        page.dispatch_form_action(|form| form.on_event(&event, &mut ctx));
+        assert!(
+            matches!(press(&mut page, CONFIGURE_CONNECTION_ID), Some(ConfigureConnection { api_key, .. }) if api_key.expose().is_empty())
+        );
     }
 }

@@ -81,6 +81,7 @@ pub struct InlineGroup {
     main_alignment: MainAlignment,
     alignment: CrossAlignment,
     event_router: ChildEventRouter<usize>,
+    stacked_row_height: Option<f32>,
 }
 
 impl InlineGroup {
@@ -92,7 +93,13 @@ impl InlineGroup {
             main_alignment: MainAlignment::Start,
             alignment: CrossAlignment::Stretch,
             event_router: ChildEventRouter::default(),
+            stacked_row_height: None,
         }
+    }
+
+    pub(crate) fn with_stacked_rows(mut self, height: f32) -> Self {
+        self.stacked_row_height = Some(height);
+        self
     }
 
     pub fn with_gap(mut self, gap_logical: f32) -> Self {
@@ -112,6 +119,10 @@ impl InlineGroup {
 
     pub fn child_rect(&self, index: usize) -> Rect {
         self.children[index].rect()
+    }
+
+    fn visible_children(&self) -> impl Iterator<Item = &InlineChild> {
+        self.children.iter().filter(|child| child.rect.w > 0.0 && child.rect.h > 0.0)
     }
 
     fn gap_px(&self, dpi: f32) -> f32 {
@@ -154,32 +165,6 @@ impl InlineGroup {
         }
     }
 
-    fn child_local_event(&self, event: &Event, child_rect: Rect) -> Event {
-        match event {
-            Event::MouseMove { px, py } => {
-                Event::MouseMove { px: px - child_rect.x, py: py - child_rect.y }
-            }
-            Event::PointerLeave => Event::PointerLeave,
-            Event::MouseDown { px, py, button } => {
-                Event::MouseDown { px: px - child_rect.x, py: py - child_rect.y, button: *button }
-            }
-            Event::MouseUp { px, py, button } => {
-                Event::MouseUp { px: px - child_rect.x, py: py - child_rect.y, button: *button }
-            }
-            Event::InteractionCancel => Event::InteractionCancel,
-            Event::Wheel { dx, dy, px, py } => {
-                Event::Wheel { dx: *dx, dy: *dy, px: px - child_rect.x, py: py - child_rect.y }
-            }
-            Event::KeyDown(key_code, modifiers) => Event::KeyDown(*key_code, *modifiers),
-            Event::ImePreedit { text, cursor } => {
-                Event::ImePreedit { text: text.clone(), cursor: *cursor }
-            }
-            Event::ImeCommit(text) => Event::ImeCommit(text.clone()),
-            Event::ImeEnable => Event::ImeEnable,
-            Event::ImeDisable => Event::ImeDisable,
-        }
-    }
-
     fn hit_child_index(&self, px: f32, py: f32) -> Option<usize> {
         self.children
             .iter()
@@ -203,7 +188,7 @@ impl InlineGroup {
         ctx: &mut EventCtx,
     ) -> Option<WidgetAction> {
         let child_rect = self.children[child_index].rect;
-        let local_event = self.child_local_event(event, child_rect);
+        let local_event = crate::core::Dock::to_local(event, child_rect.x, child_rect.y);
         self.children[child_index].widget.on_event(&local_event, ctx)
     }
 }
@@ -214,6 +199,22 @@ impl Widget for InlineGroup {
 
         let gap_px = self.gap_px(ctx.dpi);
         let child_count = self.children.len();
+        if let Some(height) = self.stacked_row_height {
+            if child_count == 0 {
+                return;
+            }
+            let gaps = child_count.saturating_sub(1) as f32;
+            let gap = gap_px.min(rect.h.max(0.0) / gaps.max(1.0));
+            let available = (rect.h - gap * gaps).max(0.0);
+            let height = (height * ctx.dpi).min(available / child_count as f32);
+            let mut top = (available - height * child_count as f32) * 0.5;
+            for child in &mut self.children {
+                child.rect = Rect::new(0.0, top, self.rect.w, height);
+                child.widget.set_rect(Self::child_local_rect(child.rect), ctx);
+                top += height + gap;
+            }
+            return;
+        }
         let total_gap_width = gap_px * child_count.saturating_sub(1) as f32;
         let mut remaining_width = (rect.w - total_gap_width).max(0.0);
         let mut total_flex_weight = 0.0;
@@ -264,18 +265,18 @@ impl Widget for InlineGroup {
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
-        let saved_offset = ctx.list.offset;
-        for child in &self.children {
-            let child_offset = ctx.list.offset;
-            ctx.list.offset = (child_offset.0 + child.rect.x, child_offset.1 + child.rect.y);
-            child.widget.paint(ctx);
-            ctx.list.offset = child_offset;
+        for child in self.visible_children() {
+            ctx.with_offset(child.rect.x, child.rect.y, |ctx| child.widget.paint(ctx));
         }
-        ctx.list.offset = saved_offset;
     }
 
     fn hit(&self, px: f32, py: f32) -> bool {
         self.rect.contains(px, py)
+    }
+
+    fn id(&self) -> Option<WidgetId> {
+        let [child] = self.children.as_slice() else { return None };
+        child.widget.id()
     }
 
     fn collect_focusable_ids(&self, output: &mut Vec<WidgetId>) {
@@ -290,6 +291,24 @@ impl Widget for InlineGroup {
         for child in &mut self.children {
             child.widget.set_keyboard_focus(focused_id);
         }
+    }
+
+    fn collect_accessibility_nodes(
+        &self,
+        ctx: &crate::core::AccessibilityContext,
+        output: &mut Vec<crate::core::AccessibilityNode>,
+    ) {
+        for child in self.visible_children() {
+            child
+                .widget
+                .collect_accessibility_nodes(&ctx.offset_by(child.rect.x, child.rect.y), output);
+        }
+    }
+    fn on_accessibility_action(
+        &mut self,
+        request: &crate::core::AccessibilityActionRequest,
+    ) -> Option<WidgetAction> {
+        self.children.iter_mut().find_map(|child| child.widget.on_accessibility_action(request))
     }
 
     fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {

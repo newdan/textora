@@ -73,6 +73,57 @@ impl SettingsPanelColumns {
             form_gap: SETTINGS_FORM_GAP_LOGICAL * dpi,
         }
     }
+
+    /// The settings form and optional footer share one inset column beside the navigation.
+    pub fn form_and_footer(
+        self,
+        panel: Rect,
+        navigation_visible: bool,
+        header_height: f32,
+        footer_height: f32,
+        gap: f32,
+    ) -> [Rect; 2] {
+        let navigation_width =
+            if navigation_visible { self.sidebar_width + self.form_gap } else { 0.0 };
+        let column = Rect::new(
+            panel.x + navigation_width + self.form_inset,
+            panel.y + header_height + self.form_inset,
+            (panel.w - navigation_width - self.form_inset * 2.0).max(0.0),
+            (panel.h - header_height - self.form_inset * 2.0).max(0.0),
+        );
+        Stack::Vertical.layout(
+            column,
+            if footer_height > 0.0 { gap } else { 0.0 },
+            [(Size::Flex(1.0), Align::Stretch), (Size::Fixed(footer_height), Align::Stretch)],
+        )
+    }
+
+    pub fn paint_panel(rect: Rect, ctx: &mut PaintCtx, corner_radius: f32) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let settings = ctx.theme.settings_theme();
+        let sidebar_width = Self::new(rect.w, ctx.dpi).sidebar_width;
+        let [sidebar_rect, form_rect] = Stack::Horizontal.layout(
+            rect,
+            0.0,
+            [(Size::Fixed(sidebar_width), Align::Stretch), (Size::Flex(1.0), Align::Stretch)],
+        );
+        for (clip, surface) in
+            [(sidebar_rect, settings.sidebar_surface), (form_rect, settings.modal_surface)]
+        {
+            ctx.list.clip(clip, |list| list.fill_rounded(rect, surface, corner_radius));
+        }
+
+        if form_rect.w > 0.0 {
+            let separator_width =
+                (SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL * ctx.dpi).min(sidebar_width);
+            ctx.list.fill(
+                Rect::new(form_rect.x - separator_width, rect.y, separator_width, rect.h),
+                settings.separator,
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -265,33 +316,6 @@ impl ModalFrame {
         self.content_rect = Rect::new(content_padding, content_y, content_width, content_height);
     }
 
-    fn paint_settings_panel(&self, ctx: &mut PaintCtx, corner_radius: f32) {
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
-            return;
-        }
-        let settings = ctx.theme.settings_theme();
-        let sidebar_width = SettingsPanelColumns::new(self.rect.w, ctx.dpi).sidebar_width;
-        let [sidebar_rect, form_rect] = Stack::Horizontal.layout(
-            self.rect,
-            0.0,
-            [(Size::Fixed(sidebar_width), Align::Stretch), (Size::Flex(1.0), Align::Stretch)],
-        );
-        for (clip, surface) in
-            [(sidebar_rect, settings.sidebar_surface), (form_rect, settings.modal_surface)]
-        {
-            ctx.list.clip(clip, |list| list.fill_rounded(self.rect, surface, corner_radius));
-        }
-
-        if form_rect.w > 0.0 {
-            let separator_width =
-                (SETTINGS_SIDEBAR_SEPARATOR_WIDTH_LOGICAL * ctx.dpi).min(sidebar_width);
-            ctx.list.fill(
-                Rect::new(sidebar_width - separator_width, 0.0, separator_width, self.rect.h),
-                settings.separator,
-            );
-        }
-    }
-
     fn paint_dialog(&self, ctx: &mut PaintCtx, corner_radius: f32) {
         let settings = ctx.theme.settings_theme();
         let border_width = Self::logical_to_px(self.style.border_width_logical, ctx.dpi);
@@ -452,7 +476,9 @@ impl Widget for ModalFrame {
         let corner_radius = Self::logical_to_px(self.style.corner_radius_logical, ctx.dpi);
         match self.layout {
             ModalFrameLayout::Dialog => self.paint_dialog(ctx, corner_radius),
-            ModalFrameLayout::Settings => self.paint_settings_panel(ctx, corner_radius),
+            ModalFrameLayout::Settings => {
+                SettingsPanelColumns::paint_panel(self.rect, ctx, corner_radius)
+            }
         }
         ctx.with_offset(self.title_rect.x, self.title_rect.y, |ctx| self.title.paint(ctx));
         ctx.with_offset(self.close_button_rect.x, self.close_button_rect.y, |ctx| {

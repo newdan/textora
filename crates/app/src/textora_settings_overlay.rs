@@ -7,7 +7,7 @@ use ui::core::{
     LayoutCtx, PaintCtx, Rect, Widget, WidgetAction,
 };
 use ui::modal_frame::SettingsPanelColumns;
-use ui::settings_schema::SettingsCategorySpec;
+use ui::settings_schema::{SettingsCategorySpec, SettingsNavigationEvent};
 use ui::settings_view::{SettingsView, SettingsViewInput};
 
 use crate::sync_settings_page::SyncSettingsPage;
@@ -55,11 +55,11 @@ impl TextoraSettingsOverlay {
         Self {
             rect: Rect::ZERO,
             active_category,
-            category_buttons: ButtonCollection::new(
-                CATEGORIES
-                    .iter()
-                    .map(|(category, spec)| spec.button(*category == active_category, theme))
-                    .collect(),
+            category_buttons: SettingsCategorySpec::buttons(
+                CATEGORIES.map(|(_, spec)| spec),
+                APPEARANCE_CATEGORY_ID,
+                theme,
+                None,
             ),
             settings_view,
             sync_page: SyncSettingsPage::new(sync_input),
@@ -82,7 +82,7 @@ impl TextoraSettingsOverlay {
 
     pub(crate) fn focused_ime_cursor_rect(&self) -> Option<Rect> {
         let (page_rect, local) = if self.active_category == ProductSettingsCategory::Sync {
-            (self.sync_page_rect, self.sync_page.focused_ime_cursor_rect()?)
+            (self.sync_page_rect, self.sync_page.form().focused_ime_cursor_rect()?)
         } else {
             (self.generic_page_rect, self.settings_view.focused_ime_cursor_rect()?)
         };
@@ -91,7 +91,7 @@ impl TextoraSettingsOverlay {
 
     pub(crate) fn next_cursor_blink_at(&self) -> Option<std::time::Instant> {
         if self.active_category == ProductSettingsCategory::Sync {
-            self.sync_page.next_cursor_blink_at()
+            self.sync_page.form().next_cursor_blink_at()
         } else {
             self.settings_view.next_cursor_blink_at()
         }
@@ -128,12 +128,7 @@ impl TextoraSettingsOverlay {
         }
     }
 
-    fn dispatch_category_event(
-        &mut self,
-        event: &Event,
-        ctx: &mut EventCtx,
-    ) -> Option<WidgetAction> {
-        let action = self.category_buttons.on_event(event, ctx)?;
+    fn category_action(&mut self, action: WidgetAction) -> Option<WidgetAction> {
         match action {
             WidgetAction::Control(ControlAction::Activated { id }) => {
                 let category = Self::category_for_id(id)?;
@@ -155,22 +150,25 @@ impl TextoraSettingsOverlay {
     ) -> Option<WidgetAction> {
         let rect = self.active_page_rect();
         let local_event = ui::core::dock::Dock::to_local(event, rect.x, rect.y);
-        self.active_page_mut().on_event(local_event.as_ref(), ctx)
+        self.dispatch_active_page_action(|page| page.on_event(&local_event, ctx))
+    }
+
+    fn dispatch_active_page_action(
+        &mut self,
+        dispatch: impl FnOnce(&mut dyn Widget) -> Option<WidgetAction>,
+    ) -> Option<WidgetAction> {
+        if self.active_category == ProductSettingsCategory::Sync {
+            self.sync_page.dispatch_form_action(dispatch)
+        } else {
+            dispatch(&mut self.settings_view)
+        }
     }
 
     fn active_page(&self) -> &dyn Widget {
         if self.active_category == ProductSettingsCategory::Sync {
-            &self.sync_page
+            self.sync_page.form()
         } else {
             &self.settings_view
-        }
-    }
-
-    fn active_page_mut(&mut self) -> &mut dyn Widget {
-        if self.active_category == ProductSettingsCategory::Sync {
-            &mut self.sync_page
-        } else {
-            &mut self.settings_view
         }
     }
 
@@ -179,15 +177,6 @@ impl TextoraSettingsOverlay {
             return self.sync_page_rect;
         }
         self.generic_page_rect
-    }
-
-    fn dispatch_interaction_lifecycle(
-        &mut self,
-        event: &Event,
-        ctx: &mut EventCtx,
-    ) -> Option<WidgetAction> {
-        let category_action = self.dispatch_category_event(event, ctx);
-        self.dispatch_active_page_event(event, ctx).or(category_action)
     }
 
     fn layout_pages(&mut self, columns: SettingsPanelColumns, ctx: &mut LayoutCtx) {
@@ -244,7 +233,11 @@ impl Widget for TextoraSettingsOverlay {
 
     fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
         self.category_buttons.set_keyboard_focus(focused_id);
-        self.active_page_mut().set_keyboard_focus(focused_id);
+        if self.active_category == ProductSettingsCategory::Sync {
+            self.sync_page.set_keyboard_focus(focused_id);
+        } else {
+            self.settings_view.set_keyboard_focus(focused_id);
+        }
     }
 
     fn collect_accessibility_nodes(
@@ -279,43 +272,21 @@ impl Widget for TextoraSettingsOverlay {
             };
         }
 
-        self.active_page_mut().on_accessibility_action(request)
+        self.dispatch_active_page_action(|page| page.on_accessibility_action(request))
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        if matches!(event, Event::PointerLeave | Event::InteractionCancel) {
-            return self.dispatch_interaction_lifecycle(event, ctx);
+        let capturing = self.active_page().is_capturing();
+        let route =
+            SettingsNavigationEvent::route(&mut self.category_buttons, capturing, event, ctx);
+        let category = route.category_action.and_then(|action| self.category_action(action));
+        if !route.send_to_page {
+            return category;
         }
-
-        if self.active_page().is_capturing()
-            && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
-        {
-            return self.dispatch_active_page_event(event, ctx);
+        if matches!(event, Event::MouseDown { .. }) {
+            self.category_buttons.set_keyboard_focus(None);
         }
-        if self.category_buttons.is_capturing()
-            && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
-        {
-            return self.dispatch_category_event(event, ctx);
-        }
-
-        match event {
-            Event::MouseDown { px, py, .. } => {
-                if self.category_buttons.index_at(*px, *py).is_some() {
-                    return self.dispatch_category_event(event, ctx);
-                }
-                self.category_buttons.set_keyboard_focus(None);
-                self.dispatch_active_page_event(event, ctx)
-            }
-            Event::MouseMove { .. } => {
-                let category_action = self.dispatch_category_event(event, ctx);
-                self.dispatch_active_page_event(event, ctx).or(category_action)
-            }
-            Event::KeyDown(..) => {
-                let category_action = self.dispatch_category_event(event, ctx);
-                category_action.or_else(|| self.dispatch_active_page_event(event, ctx))
-            }
-            _ => self.dispatch_active_page_event(event, ctx),
-        }
+        self.dispatch_active_page_event(event, ctx).or(category)
     }
 
     fn is_capturing(&self) -> bool {

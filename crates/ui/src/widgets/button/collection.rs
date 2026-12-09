@@ -29,6 +29,25 @@ impl ButtonCollection {
         &mut self.buttons
     }
 
+    /// Append a control with no hit area until its first layout.
+    pub fn push(&mut self, button: Button) {
+        self.buttons.push(button);
+        self.rects.push(Rect::ZERO);
+    }
+
+    /// Removing a trailing control leaves sibling focus and pointer captures intact.
+    pub fn pop(&mut self) -> Option<Button> {
+        let removed = self.buttons.pop()?;
+        let index = self.buttons.len();
+        self.rects.pop();
+        self.pressed_index = self.pressed_index.filter(|&pressed| pressed != index);
+        self.hovered_index = self.hovered_index.filter(|&hovered| hovered != index);
+        if self.focused_id == removed.id() {
+            self.focused_id = None;
+        }
+        Some(removed)
+    }
+
     pub fn rects(&self) -> &[Rect] {
         &self.rects
     }

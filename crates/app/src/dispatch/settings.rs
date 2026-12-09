@@ -174,14 +174,16 @@ impl App {
                     .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
                 self.finish_sync_controller_action(result)
             }
-            SyncSettingsAction::AcceptRemoteLibrary { pending_index } => {
-                let folder_id = self
-                    .sync_controller()
-                    .and_then(|controller| {
-                        controller.snapshot().pending_folders.get(pending_index).cloned()
-                    })
-                    .map(|pending| pending.folder_id);
-                let Some(folder_id) = folder_id else {
+            SyncSettingsAction::AcceptRemoteLibrary { folder_id, offered_by } => {
+                let invitation = self.sync_controller().and_then(|controller| {
+                    crate::sync_controller::find_invitation(
+                        &controller.snapshot().pending_folders,
+                        &folder_id,
+                        &offered_by,
+                    )
+                    .cloned()
+                });
+                let Some(invitation) = invitation else {
                     return self.report_sync_settings_error(SYNC_PENDING_FOLDER_NOT_FOUND_NOTICE);
                 };
                 let Some(empty_root) = pick_folder() else {
@@ -189,60 +191,56 @@ impl App {
                 };
                 let result = self
                     .sync_controller_mut()
-                    .map(|controller| controller.accept_remote_library(folder_id, empty_root))
+                    .map(|controller| controller.accept_remote_library(invitation, empty_root))
                     .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
                 self.finish_sync_controller_action(result)
             }
-            SyncSettingsAction::ScanLibrary { library_index } => self
-                .dispatch_library_controller_action(library_index, |controller, library_id| {
-                    controller.scan_library(library_id)
-                }),
-            SyncSettingsAction::SetLibraryPaused { library_index, paused } => self
+            SyncSettingsAction::ScanLibrary { library_id } => self
                 .dispatch_library_controller_action(
-                    library_index,
-                    move |controller, library_id| controller.pause_library(library_id, paused),
+                    library_id,
+                    crate::sync_controller::SyncController::scan_library,
                 ),
-            SyncSettingsAction::RepairLibrary { library_index } => self
-                .dispatch_library_controller_action(library_index, |controller, library_id| {
-                    controller.repair_library(library_id)
+            SyncSettingsAction::SetLibraryPaused { library_id, paused } => self
+                .dispatch_library_controller_action(library_id, |controller, id| {
+                    controller.pause_library(id, paused)
                 }),
-            SyncSettingsAction::RemoveLibraryMapping { library_index } => self
-                .dispatch_library_controller_action(library_index, |controller, library_id| {
-                    controller.remove_library_mapping(library_id)
-                }),
-            SyncSettingsAction::UnregisterLibrary { library_index } => self
-                .dispatch_library_controller_action(library_index, |controller, library_id| {
-                    controller.unregister_library(library_id)
-                }),
+            SyncSettingsAction::RepairLibrary { library_id } => self
+                .dispatch_library_controller_action(
+                    library_id,
+                    crate::sync_controller::SyncController::repair_library,
+                ),
+            SyncSettingsAction::RemoveLibraryMapping { library_id } => self
+                .dispatch_library_controller_action(
+                    library_id,
+                    crate::sync_controller::SyncController::remove_library_mapping,
+                ),
+            SyncSettingsAction::UnregisterLibrary { library_id } => self
+                .dispatch_library_controller_action(
+                    library_id,
+                    crate::sync_controller::SyncController::unregister_library,
+                ),
         }
     }
 
     #[cfg(feature = "sync")]
-    fn dispatch_library_controller_action<F>(
+    fn dispatch_library_controller_action(
         &mut self,
-        library_index: usize,
-        operation: F,
-    ) -> AppEffect
-    where
-        F: FnOnce(
+        library_id: String,
+        operation: impl FnOnce(
             &mut crate::sync_controller::SyncController,
             String,
         ) -> Result<
             crate::sync_controller::RequestId,
             crate::sync_controller::SyncControllerError,
         >,
-    {
-        let Some(library_id) = self
-            .sync_controller()
-            .and_then(|controller| controller.snapshot().libraries.get(library_index))
-            .map(|library| library.library_id.clone())
-        else {
+    ) -> AppEffect {
+        let Some(controller) = self.sync_controller_mut() else {
             return self.report_sync_settings_error(SYNC_LIBRARY_NOT_FOUND_NOTICE);
         };
-        let result = self
-            .sync_controller_mut()
-            .map(|controller| operation(controller, library_id))
-            .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
+        if !controller.snapshot().libraries.iter().any(|library| library.library_id == library_id) {
+            return self.report_sync_settings_error(SYNC_LIBRARY_NOT_FOUND_NOTICE);
+        }
+        let result = operation(controller, library_id);
         self.finish_sync_controller_action(result)
     }
 

@@ -27,6 +27,7 @@ pub enum LibrarySyncState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryView {
+    pub library_id: String,
     pub name: String,
     pub root_display: String,
     pub state: LibrarySyncState,
@@ -82,12 +83,12 @@ pub enum SyncSettingsAction {
     TestConnection { endpoint: String, api_key: SensitiveText },
     ConfigureConnection { endpoint: String, api_key: SensitiveText },
     PublishLibrary { remote_device_id: String, remote_name: String, remote_addresses: Vec<String> },
-    AcceptRemoteLibrary { pending_index: usize },
-    ScanLibrary { library_index: usize },
-    SetLibraryPaused { library_index: usize, paused: bool },
-    RepairLibrary { library_index: usize },
-    RemoveLibraryMapping { library_index: usize },
-    UnregisterLibrary { library_index: usize },
+    AcceptRemoteLibrary { folder_id: String, offered_by: String },
+    ScanLibrary { library_id: String },
+    SetLibraryPaused { library_id: String, paused: bool },
+    RepairLibrary { library_id: String },
+    RemoveLibraryMapping { library_id: String },
+    UnregisterLibrary { library_id: String },
 }
 
 #[cfg(test)]

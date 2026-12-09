@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,12 +13,9 @@ const MINIMUM_LINE_HEIGHT_RATIO: f32 = 1.0;
 const MAXIMUM_LINE_HEIGHT_RATIO: f32 = 3.0;
 const MINIMUM_TAB_WIDTH: usize = 1;
 const MAXIMUM_TAB_WIDTH: usize = 16;
-const MINIMUM_RUNTIME_TAB_LIMIT: usize = 1;
-const MAXIMUM_RUNTIME_TAB_LIMIT: usize = 128;
-const MINIMUM_AUTO_SAVE_DELAY_MILLIS: u64 = 100;
-const MAXIMUM_AUTO_SAVE_DELAY_MILLIS: u64 = 60_000;
-const MINIMUM_CATALOG_BACKUP_RETENTION: usize = 1;
-const MAXIMUM_CATALOG_BACKUP_RETENTION: usize = 100;
+pub(super) const RUNTIME_TAB_LIMIT_RANGE: RangeInclusive<usize> = 1..=128;
+pub(super) const AUTO_SAVE_DELAY_RANGE_MILLIS: RangeInclusive<u64> = 100..=60_000;
+pub(super) const CATALOG_BACKUP_RETENTION_RANGE: RangeInclusive<usize> = 1..=100;
 static SETTINGS_TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// notora 的持久化设置；不包含其他 textora 产品的兼容状态。
@@ -150,19 +148,13 @@ impl ProductSettings {
         if !(MINIMUM_TAB_WIDTH..=MAXIMUM_TAB_WIDTH).contains(&self.editor.tab_width) {
             return Err("tab width must be between 1 and 16");
         }
-        if !(MINIMUM_RUNTIME_TAB_LIMIT..=MAXIMUM_RUNTIME_TAB_LIMIT)
-            .contains(&self.interface.runtime_tab_limit)
-        {
+        if !RUNTIME_TAB_LIMIT_RANGE.contains(&self.interface.runtime_tab_limit) {
             return Err("runtime tab limit must be between 1 and 128");
         }
-        if !(MINIMUM_AUTO_SAVE_DELAY_MILLIS..=MAXIMUM_AUTO_SAVE_DELAY_MILLIS)
-            .contains(&self.workspace.auto_save_delay_millis)
-        {
+        if !AUTO_SAVE_DELAY_RANGE_MILLIS.contains(&self.workspace.auto_save_delay_millis) {
             return Err("auto-save delay must be between 100 and 60000 milliseconds");
         }
-        if !(MINIMUM_CATALOG_BACKUP_RETENTION..=MAXIMUM_CATALOG_BACKUP_RETENTION)
-            .contains(&self.workspace.catalog_backup_retention)
-        {
+        if !CATALOG_BACKUP_RETENTION_RANGE.contains(&self.workspace.catalog_backup_retention) {
             return Err("catalog backup retention must be between 1 and 100");
         }
         Ok(())

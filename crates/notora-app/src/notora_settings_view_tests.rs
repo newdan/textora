@@ -2,7 +2,7 @@ use super::*;
 use ui::core::measure::NoopMeasure;
 use ui::core::{KeyCode, Modifiers};
 
-fn layout(view: &mut NotoraSettingsView, width: f32, height: f32, dpi: f32) {
+pub(super) fn layout(view: &mut NotoraSettingsView, width: f32, height: f32, dpi: f32) {
     let theme = ui::theme::test_theme();
     let mut measure = NoopMeasure;
     view.set_rect(
@@ -11,12 +11,11 @@ fn layout(view: &mut NotoraSettingsView, width: f32, height: f32, dpi: f32) {
     );
 }
 
-fn editor_view(width: f32, height: f32) -> NotoraSettingsView {
+pub(super) fn editor_view(width: f32, height: f32) -> NotoraSettingsView {
     let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
-    view.active_category = NotoraSettingsCategory::Editor;
+    view.active_category = &CATEGORIES[1];
     layout(&mut view, width, height, 1.0);
-    view.focused_id = Some(FONT_FAMILY_ID);
-    view.form.set_keyboard_focus(view.focused_id);
+    view.form.set_keyboard_focus(Some(FONT_FAMILY_ID));
     view
 }
 
@@ -25,12 +24,10 @@ fn settings_text_inputs_align_with_the_right_edge_of_wide_rows() {
     let theme = ui::theme::test_theme();
     for dpi in [1.0, 1.5, 2.0] {
         let view = editor_view(720.0, 560.0);
-        let mut row = view.text_row(
-            FONT_FAMILY_ID,
-            "正文字体",
-            "输入字体名称；代码块仍使用等宽字体。",
-            "Menlo",
-            "字体名称",
+        let mut row = field_for_id(FONT_FAMILY_ID).expect("editor font field").row(
+            &view.schema(),
+            &view.input.product_settings,
+            None,
         );
         let mut measure = NoopMeasure;
         let width = 540.0 * dpi;
@@ -60,12 +57,7 @@ fn settings_text_inputs_align_with_the_right_edge_of_wide_rows() {
 fn all_settings_categories_keep_text_out_of_controls_at_each_width_and_scale() {
     let theme = ui::theme::test_theme();
     let mut shaper = shaping::Shaper::new().expect("settings regression needs system fonts");
-    for category in [
-        NotoraSettingsCategory::Appearance,
-        NotoraSettingsCategory::Editor,
-        NotoraSettingsCategory::Interface,
-        NotoraSettingsCategory::Workspace,
-    ] {
+    for category in &CATEGORIES {
         for width in [412.0, 660.0, 720.0, 1024.0] {
             for dpi in [1.0, 1.5, 2.0] {
                 let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
@@ -262,7 +254,11 @@ fn compact_theme_controls_fit_inside_the_form_at_each_scale() {
         layout(&mut view, 452.0, 352.0, dpi);
         let theme = ui::theme::test_theme();
         let mut measure = NoopMeasure;
-        let mut row = view.theme_mode_row();
+        let mut row = field_for_id(THEME_SYSTEM_ID).expect("appearance theme field").row(
+            &view.schema(),
+            &view.input.product_settings,
+            None,
+        );
         row.set_rect(
             Rect::new(0.0, 0.0, view.form_rect.w, 120.0 * dpi),
             &mut LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi },
@@ -302,7 +298,7 @@ fn responsive_layout_keeps_the_text_selection() {
 #[test]
 fn interface_font_commits_as_a_separate_update() {
     let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
-    view.active_category = NotoraSettingsCategory::Interface;
+    view.active_category = &CATEGORIES[2];
     layout(&mut view, 720.0, 560.0, 1.0);
 
     assert_eq!(
@@ -327,7 +323,16 @@ fn invalid_number_identifies_the_field_and_allowed_range() {
 #[test]
 fn displayed_float_preserves_the_stored_precision() {
     let ratio = 1.234_567_f32;
-    assert_eq!(format_float(ratio).parse::<f32>().expect("displayed ratio should parse"), ratio);
+    let mut settings = ProductSettings::default();
+    settings.editor.line_height_ratio = ratio;
+    let mut view = NotoraSettingsView::new(SettingsOverlayInput::from_product_settings(&settings));
+    view.active_category = &CATEGORIES[1];
+    layout(&mut view, 720.0, 1000.0, 1.0);
+    view.form.set_keyboard_focus(Some(LINE_HEIGHT_RATIO_ID));
+    assert_eq!(
+        commit(&mut view),
+        Some(SettingsOverlayAction::Update(Update::LineHeightRatio(ratio)))
+    );
 }
 
 #[test]

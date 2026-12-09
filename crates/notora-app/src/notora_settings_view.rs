@@ -4,19 +4,22 @@
 
 use std::collections::HashMap;
 
-use ui::ThemeMode;
-use ui::button::{Button, ButtonCollection, ButtonStyle};
+use ui::button::ButtonCollection;
 use ui::core::widget::{ControlAction, TextPayload, WidgetId};
 use ui::core::{Dock, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction};
-use ui::form::{FormRow, FormSection, FormView, FormViewStyle};
+use ui::form::{FormView, FormViewStyle};
 use ui::label::LabelStyle;
 use ui::modal_frame::SettingsPanelColumns;
 use ui::settings_schema::{
-    SettingsCategorySpec, SettingsFieldSpec, SettingsFormLayout, SettingsSectionSpec,
-    parse_font_family, parse_font_size, parse_line_height_ratio, parse_tab_width, theme_mode_field,
+    self as fields, BoundSetting, SettingsCategorySpec, SettingsFormLayout, SettingsSchema,
+    TextSetting, ValidationError, parse_font_family,
 };
 use ui::theme::SettingsTheme;
 
+use crate::settings::{
+    AUTO_SAVE_DELAY_RANGE_MILLIS, CATALOG_BACKUP_RETENTION_RANGE, ProductSettings,
+    RUNTIME_TAB_LIMIT_RANGE,
+};
 use crate::settings_overlay::{
     NotoraSettingsPersistenceView, PANEL_CORNER_RADIUS_LOGICAL, PANEL_HEADER_HEIGHT_LOGICAL,
     ProductSettingsUpdate, SettingsOverlayAction, SettingsOverlayInput,
@@ -34,7 +37,6 @@ const ROW_HEIGHT_LOGICAL: f32 = 64.0;
 const ROW_COLUMN_GAP_LOGICAL: f32 = 12.0;
 #[cfg(test)]
 const ROW_HORIZONTAL_INSET_LOGICAL: f32 = 16.0;
-const SIDEBAR_SEPARATOR_WIDTH_LOGICAL: f32 = 1.0;
 const MESSAGE_HEIGHT_LOGICAL: f32 = 40.0;
 const MESSAGE_GAP_LOGICAL: f32 = 10.0;
 const MESSAGE_BASELINE_OFFSET_LOGICAL: f32 = 4.0;
@@ -61,30 +63,119 @@ const STATUS_BAR_ID: WidgetId = WidgetId(0x6e6f_746f_7374_6174);
 const RUNTIME_TAB_LIMIT_ID: WidgetId = WidgetId(0x6e6f_746f_7274_6c69);
 const AUTO_SAVE_DELAY_ID: WidgetId = WidgetId(0x6e6f_746f_6175_746f);
 const CATALOG_BACKUP_RETENTION_ID: WidgetId = WidgetId(0x6e6f_746f_6261_636b);
+const RETRY: fields::SettingsActionButton =
+    fields::SettingsActionButton::new(RETRY_PERSISTENCE_ID, "重试", true);
 const RETRY_PERSISTENCE_ID: WidgetId = WidgetId(0x6e6f_746f_7265_7472);
 
-const MINIMUM_RUNTIME_TAB_LIMIT: usize = 1;
-const MAXIMUM_RUNTIME_TAB_LIMIT: usize = 128;
-const MINIMUM_AUTO_SAVE_DELAY_MILLIS: u64 = 100;
-const MAXIMUM_AUTO_SAVE_DELAY_MILLIS: u64 = 60_000;
-const MINIMUM_CATALOG_BACKUP_RETENTION: usize = 1;
-const MAXIMUM_CATALOG_BACKUP_RETENTION: usize = 100;
+type Update = ProductSettingsUpdate;
+type ProductField = dyn BoundSetting<ProductSettings, Update>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum NotoraSettingsCategory {
-    #[default]
-    Appearance,
-    Editor,
-    Interface,
-    Workspace,
+const FONT_FAMILY: TextSetting<String> = TextSetting::new(
+    "正文字体",
+    "输入字体名称；代码块仍使用等宽字体。",
+    "字体名称",
+    "字体名称不能为空",
+    parse_font_family,
+);
+const UI_FONT_FAMILY: TextSetting<String> = TextSetting::new(
+    "界面字体",
+    "控制侧栏、标题与按钮文字；不影响正文。",
+    "字体名称",
+    "界面字体名称不能为空",
+    parse_font_family,
+);
+const RUNTIME_TAB_LIMIT: TextSetting<usize> = TextSetting::new(
+    "驻留标签页上限",
+    "允许范围：1–128。",
+    "1–128",
+    "驻留标签页上限：请输入 1–128 的整数",
+    |text| parse_number(text, RUNTIME_TAB_LIMIT_RANGE),
+);
+const AUTO_SAVE_DELAY: TextSetting<u64> = TextSetting::new(
+    "自动保存延迟",
+    "100–60000 毫秒。",
+    "100–60000",
+    "自动保存延迟：请输入 100–60000 毫秒的整数",
+    |text| parse_number(text, AUTO_SAVE_DELAY_RANGE_MILLIS),
+);
+const CATALOG_RETENTION: TextSetting<usize> = TextSetting::new(
+    "目录索引备份数",
+    "允许范围：1–100。",
+    "1–100",
+    "目录索引备份数：请输入 1–100 的整数",
+    |text| parse_number(text, CATALOG_BACKUP_RETENTION_RANGE),
+);
+
+const THEME_IDS: [WidgetId; 3] = [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID];
+struct ProductCategory {
+    navigation: SettingsCategorySpec,
+    description: &'static str,
+    fields: &'static [&'static ProductField],
 }
 
-const CATEGORIES: [(NotoraSettingsCategory, SettingsCategorySpec); 4] = [
-    (NotoraSettingsCategory::Appearance, SettingsCategorySpec::new(APPEARANCE_CATEGORY_ID, "外观")),
-    (NotoraSettingsCategory::Editor, SettingsCategorySpec::new(EDITOR_CATEGORY_ID, "编辑器")),
-    (NotoraSettingsCategory::Interface, SettingsCategorySpec::new(INTERFACE_CATEGORY_ID, "界面")),
-    (NotoraSettingsCategory::Workspace, SettingsCategorySpec::new(WORKSPACE_CATEGORY_ID, "工作区")),
+// Bind each field's snapshot value and product update together in display order.
+macro_rules! product_fields {
+    ($($id:ident: $rule:path, $group:ident.$field:ident $(.$format:ident())? => $update:ident);+ $(;)?) => {
+        &[$(&$rule.bind($id, |settings: &ProductSettings| settings.$group.$field $(.$format())?, Update::$update)),+]
+    };
+}
+
+const CATEGORIES: [ProductCategory; 4] = [
+    ProductCategory {
+        navigation: SettingsCategorySpec::new(APPEARANCE_CATEGORY_ID, "外观"),
+        description: "选择外观，即时生效。",
+        fields: &[&fields::ThemeSetting::new(
+            THEME_IDS,
+            |s: &ProductSettings| s.appearance.theme_mode,
+            Update::ThemeMode,
+        )],
+    },
+    ProductCategory {
+        navigation: SettingsCategorySpec::new(EDITOR_CATEGORY_ID, "编辑器"),
+        description: "文本输入按 Enter 应用。",
+        fields: product_fields![
+            FONT_FAMILY_ID: FONT_FAMILY, editor.font_family.clone() => FontFamily;
+            FONT_SIZE_ID: fields::FONT_SIZE, editor.font_size.to_string() => FontSize;
+            LINE_HEIGHT_RATIO_ID: fields::LINE_HEIGHT, editor.line_height_ratio.to_string() => LineHeightRatio;
+            WORD_WRAP_ID: fields::WORD_WRAP, editor.word_wrap => WordWrap;
+            MARKDOWN_FIRST_LINE_INDENT_ID: fields::MARKDOWN_INDENT, editor.markdown_first_line_indent => MarkdownFirstLineIndent;
+            LINE_NUMBERS_ID: fields::LINE_NUMBERS, editor.show_line_numbers => ShowLineNumbers;
+            TAB_WIDTH_ID: fields::TAB_WIDTH, editor.tab_width.to_string() => TabWidth;
+        ],
+    },
+    ProductCategory {
+        navigation: SettingsCategorySpec::new(INTERFACE_CATEGORY_ID, "界面"),
+        description: "数值输入按 Enter 应用。",
+        fields: product_fields![
+            UI_FONT_FAMILY_ID: UI_FONT_FAMILY, interface.ui_font_family.clone() => UiFontFamily;
+            STATUS_BAR_ID: fields::STATUS_BAR, interface.show_status_bar => ShowStatusBar;
+            RUNTIME_TAB_LIMIT_ID: RUNTIME_TAB_LIMIT, interface.runtime_tab_limit.to_string() => RuntimeTabLimit;
+        ],
+    },
+    ProductCategory {
+        navigation: SettingsCategorySpec::new(WORKSPACE_CATEGORY_ID, "工作区"),
+        description: "数值输入按 Enter 应用。",
+        fields: product_fields![
+            AUTO_SAVE_DELAY_ID: AUTO_SAVE_DELAY, workspace.auto_save_delay_millis.to_string() => AutoSaveDelayMillis;
+            CATALOG_BACKUP_RETENTION_ID: CATALOG_RETENTION, workspace.catalog_backup_retention.to_string() => CatalogBackupRetention;
+        ],
+    },
 ];
+
+fn field_for_id(id: WidgetId) -> Option<&'static ProductField> {
+    CATEGORIES
+        .iter()
+        .flat_map(|category| category.fields.iter().copied())
+        .find(|field| field.contains(id))
+}
+
+fn parse_number<T: std::str::FromStr + PartialOrd>(
+    value: &str,
+    range: std::ops::RangeInclusive<T>,
+) -> Result<T, ValidationError> {
+    let number = value.trim().parse().map_err(|_| ValidationError::InvalidNumber)?;
+    range.contains(&number).then_some(number).ok_or(ValidationError::OutOfRange)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FieldValidation {
@@ -95,47 +186,43 @@ struct FieldValidation {
 pub(super) struct NotoraSettingsView {
     rect: Rect,
     dpi: f32,
-    sidebar_width: f32,
     input: SettingsOverlayInput,
-    active_category: NotoraSettingsCategory,
-    category_buttons: ButtonCollection,
-    retry_pointer_active: bool,
+    active_category: &'static ProductCategory,
+    panel_buttons: ButtonCollection,
     form: FormView,
     form_rect: Rect,
     form_needs_layout: bool,
-    focused_id: Option<WidgetId>,
     text_drafts: HashMap<WidgetId, String>,
     validation: Option<FieldValidation>,
     message_rect: Rect,
-    retry_button: Button,
     settings_theme: SettingsTheme,
 }
 
 impl NotoraSettingsView {
     pub(super) fn new(input: SettingsOverlayInput) -> Self {
-        let settings_theme = fallback_settings_theme();
-        let active_category = NotoraSettingsCategory::default();
-        let mut view = Self {
+        let settings_theme = ui::theme::test_theme().settings_theme();
+        let active_category = &CATEGORIES[0];
+        let retry = matches!(input.persistence, NotoraSettingsPersistenceView::SaveFailed { .. })
+            .then_some(&RETRY);
+        Self {
             rect: Rect::ZERO,
             dpi: 1.0,
-            sidebar_width: 0.0,
             input,
             active_category,
-            category_buttons: ButtonCollection::new(Vec::new()),
-            retry_pointer_active: false,
+            panel_buttons: SettingsCategorySpec::buttons(
+                CATEGORIES.iter().map(|category| category.navigation),
+                active_category.navigation.id,
+                settings_theme.application,
+                retry,
+            ),
             form: FormView::new(FormViewStyle::default()),
             form_rect: Rect::ZERO,
             form_needs_layout: true,
-            focused_id: None,
             text_drafts: HashMap::new(),
             validation: None,
             message_rect: Rect::ZERO,
-            retry_button: Button::new(RETRY_PERSISTENCE_ID, action_button_style(settings_theme)),
             settings_theme,
-        };
-        view.retry_button.set_text(Some("重试".to_owned()));
-        view.category_buttons = view.build_category_buttons();
-        view
+        }
     }
 
     pub(super) fn set_input(&mut self, input: SettingsOverlayInput) {
@@ -143,7 +230,15 @@ impl NotoraSettingsView {
             return;
         }
         self.form_needs_layout |= self.input.product_settings != input.product_settings;
+        let previously_failed = self.retry_is_visible();
         self.input = input;
+        match (previously_failed, self.retry_is_visible()) {
+            (true, false) => {
+                self.panel_buttons.pop();
+            }
+            (false, true) => self.panel_buttons.push(RETRY.build(self.settings_theme.application)),
+            _ => {}
+        }
     }
 
     pub(super) fn next_cursor_blink_at(&self) -> Option<std::time::Instant> {
@@ -165,50 +260,22 @@ impl NotoraSettingsView {
         let next_theme = context.theme.settings_theme();
         if self.settings_theme != next_theme {
             self.settings_theme = next_theme;
-            self.category_buttons = self.build_category_buttons();
-            self.retry_button.set_style(action_button_style(next_theme));
             self.form_needs_layout = true;
         }
         let columns = SettingsPanelColumns::new(self.rect.w, context.dpi);
-        self.sidebar_width = columns.sidebar_width;
-        SettingsCategorySpec::layout_buttons(
-            &mut self.category_buttons,
-            self.sidebar_width,
-            PANEL_HEADER_HEIGHT_LOGICAL,
-            context,
-        );
         self.layout_form_and_message(columns, context);
     }
 
     pub(super) fn paint(&self, context: &mut PaintCtx<'_>) {
-        self.paint_panel_background(context);
-        let separator_width = SIDEBAR_SEPARATOR_WIDTH_LOGICAL * context.dpi;
-        context.list.fill(
-            Rect::new(
-                (self.sidebar_width - separator_width).max(0.0),
-                0.0,
-                separator_width,
-                self.rect.h,
-            ),
-            self.settings_theme.separator,
+        SettingsPanelColumns::paint_panel(
+            self.rect,
+            context,
+            PANEL_CORNER_RADIUS_LOGICAL * context.dpi,
         );
-        self.category_buttons.paint(context);
+
         paint_widget_at(&self.form, self.form_rect, context);
         self.paint_message(context);
-    }
-
-    fn paint_panel_background(&self, context: &mut PaintCtx<'_>) {
-        let sidebar_rect = Rect::new(0.0, 0.0, self.sidebar_width, self.rect.h);
-        let content_rect =
-            Rect::new(self.sidebar_width, 0.0, self.rect.w - self.sidebar_width, self.rect.h);
-        for (clip_rect, surface) in [
-            (sidebar_rect, self.settings_theme.sidebar_surface),
-            (content_rect, self.settings_theme.modal_surface),
-        ] {
-            context.list.clip(clip_rect, |list| {
-                list.fill_rounded(self.rect, surface, PANEL_CORNER_RADIUS_LOGICAL * context.dpi);
-            });
-        }
+        self.panel_buttons.paint(context);
     }
 
     pub(super) fn route_event(
@@ -216,94 +283,19 @@ impl NotoraSettingsView {
         event: &Event,
         context: &mut EventCtx<'_>,
     ) -> Option<SettingsOverlayAction> {
-        if matches!(event, Event::PointerLeave) {
-            let category_action = self.dispatch_category_event(event, context);
-            let form_action = self.dispatch_form_event(event, context);
-            return form_action.or(category_action);
+        let route = fields::SettingsNavigationEvent::route(
+            &mut self.panel_buttons,
+            self.form.is_capturing(),
+            event,
+            context,
+        );
+        let panel = route.category_action.and_then(|action| self.panel_button_action(action));
+        if !route.send_to_page {
+            return panel;
         }
-        if matches!(event, Event::InteractionCancel) {
-            self.retry_pointer_active = false;
-            let _ = self.dispatch_category_event(event, context);
-            let _ = self.retry_button.on_event(event, context);
-            let _ = self.dispatch_form_event(event, context);
-            return Some(SettingsOverlayAction::ViewChanged);
-        }
-        if self.form.is_capturing()
-            && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
-        {
-            return self.dispatch_form_event(event, context);
-        }
-        if self.retry_pointer_active
-            && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
-        {
-            let action = self.dispatch_retry_event(event, context);
-            if matches!(event, Event::MouseUp { .. }) {
-                self.retry_pointer_active = false;
-            }
-            return action;
-        }
-        if self.category_buttons.is_capturing()
-            && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
-        {
-            return self.dispatch_category_event(event, context);
-        }
-
-        match event {
-            Event::MouseDown { px, py, .. } => {
-                if self.retry_is_visible() && self.retry_button_rect().contains(*px, *py) {
-                    self.retry_pointer_active = true;
-                    return self.dispatch_retry_event(event, context);
-                }
-                if self.category_index_at(*px, *py).is_some() {
-                    return self.dispatch_category_event(event, context);
-                }
-                self.dispatch_form_event(event, context)
-            }
-            Event::MouseMove { .. } => {
-                let category_action = self.dispatch_category_event(event, context);
-                if self.retry_is_visible() {
-                    let _ = self.dispatch_retry_event(event, context);
-                }
-                self.dispatch_form_event(event, context).or(category_action)
-            }
-            Event::KeyDown(..) => self
-                .dispatch_category_event(event, context)
-                .or_else(|| self.dispatch_form_event(event, context)),
-            _ => self.dispatch_form_event(event, context),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn active_category_name(&self) -> &'static str {
-        match self.active_category {
-            NotoraSettingsCategory::Appearance => "appearance",
-            NotoraSettingsCategory::Editor => "editor",
-            NotoraSettingsCategory::Interface => "interface",
-            NotoraSettingsCategory::Workspace => "workspace",
-        }
-    }
-
-    fn build_category_buttons(&self) -> ButtonCollection {
-        ButtonCollection::new(
-            CATEGORIES
-                .iter()
-                .map(|(category, spec)| {
-                    spec.button(*category == self.active_category, self.settings_theme.application)
-                })
-                .collect(),
-        )
-    }
-
-    fn category_for_id(id: WidgetId) -> Option<NotoraSettingsCategory> {
-        CATEGORIES.iter().find_map(|&(category, spec)| (spec.id == id).then_some(category))
-    }
-
-    fn sync_category_selection(&mut self) {
-        for button in self.category_buttons.buttons_mut() {
-            button.set_selected(
-                button.id().and_then(Self::category_for_id) == Some(self.active_category),
-            );
-        }
+        self.dispatch_form_event(event, context).or(panel).or_else(|| {
+            matches!(event, Event::InteractionCancel).then_some(SettingsOverlayAction::ViewChanged)
+        })
     }
 
     fn layout_form_and_message(
@@ -311,168 +303,61 @@ impl NotoraSettingsView {
         columns: SettingsPanelColumns,
         context: &mut LayoutCtx<'_>,
     ) {
-        let SettingsPanelColumns { form_inset, form_gap, .. } = columns;
-        let header_height = PANEL_HEADER_HEIGHT_LOGICAL * context.dpi;
-        let message_height =
-            if self.message_text().is_some() { MESSAGE_HEIGHT_LOGICAL * context.dpi } else { 0.0 };
-        let message_gap =
-            if message_height > 0.0 { MESSAGE_GAP_LOGICAL * context.dpi } else { 0.0 };
-        self.form_rect = Rect::new(
-            self.sidebar_width + form_gap + form_inset,
-            header_height + form_inset,
-            (self.rect.w - self.sidebar_width - form_gap - form_inset * 2.0).max(0.0),
-            (self.rect.h - header_height - form_inset * 2.0 - message_height - message_gap)
-                .max(0.0),
-        );
-        self.message_rect = Rect::new(
-            self.form_rect.x,
-            self.form_rect.bottom() + message_gap,
-            self.form_rect.w,
-            message_height,
+        let footer_height = if self.validation.is_some() || self.retry_is_visible() {
+            MESSAGE_HEIGHT_LOGICAL * context.dpi
+        } else {
+            0.0
+        };
+        [self.form_rect, self.message_rect] = columns.form_and_footer(
+            self.rect,
+            true,
+            PANEL_HEADER_HEIGHT_LOGICAL * context.dpi,
+            footer_height,
+            MESSAGE_GAP_LOGICAL * context.dpi,
         );
         if self.form_needs_layout {
             self.rebuild_form(context);
         }
         self.form.set_row_height_logical(self.row_height_logical());
         self.form.set_rect(Rect::new(0.0, 0.0, self.form_rect.w, self.form_rect.h), context);
-        let retry_rect = self.retry_button_rect();
-        self.retry_button.set_rect(Rect::new(0.0, 0.0, retry_rect.w, retry_rect.h), context);
+        let retry_rect = self.retry_is_visible().then(|| self.retry_button_rect());
+        SettingsCategorySpec::layout_with_footer(
+            &mut self.panel_buttons,
+            columns.sidebar_width,
+            PANEL_HEADER_HEIGHT_LOGICAL,
+            retry_rect,
+            context,
+        );
     }
 
     fn rebuild_form(&mut self, context: &mut LayoutCtx<'_>) {
-        let sections = match self.active_category {
-            NotoraSettingsCategory::Appearance => self.appearance_sections(),
-            NotoraSettingsCategory::Editor => self.editor_sections(),
-            NotoraSettingsCategory::Interface => self.interface_sections(),
-            NotoraSettingsCategory::Workspace => self.workspace_sections(),
-        };
-        self.form.replace_sections_preserving_state(sections, context);
-        self.form.set_keyboard_focus(self.focused_id);
+        let category = self.active_category;
+        let schema = self.schema();
+        let rows = category
+            .fields
+            .iter()
+            .map(|field| {
+                field.row(
+                    &schema,
+                    &self.input.product_settings,
+                    self.text_drafts.get(&field.id()).map(String::as_str),
+                )
+            })
+            .collect();
+        let section = schema.section(category.navigation.title, category.description, rows);
+        self.form.replace_sections_preserving_state(vec![section], context);
         self.form_needs_layout = false;
     }
 
-    fn appearance_sections(&self) -> Vec<FormSection> {
-        vec![self.settings_section("外观", "选择外观，即时生效。", vec![self.theme_mode_row()])]
-    }
-
-    fn editor_sections(&self) -> Vec<FormSection> {
-        let editor = &self.input.product_settings.editor;
-        vec![self.settings_section(
-            "编辑器",
-            "文本输入按 Enter 应用。",
-            vec![
-                self.text_row(
-                    FONT_FAMILY_ID,
-                    "正文字体",
-                    "输入字体名称；代码块仍使用等宽字体。",
-                    &editor.font_family,
-                    "字体名称",
-                ),
-                self.text_row(
-                    FONT_SIZE_ID,
-                    "字号",
-                    "允许范围：6–72。",
-                    &format_float(editor.font_size),
-                    "6–72",
-                ),
-                self.text_row(
-                    LINE_HEIGHT_RATIO_ID,
-                    "行高比例",
-                    "允许范围：1–3。",
-                    &format_float(editor.line_height_ratio),
-                    "1–3",
-                ),
-                self.switch_row(
-                    WORD_WRAP_ID,
-                    "自动换行",
-                    "根据编辑区域宽度折行。",
-                    editor.word_wrap,
-                ),
-                self.switch_row(
-                    MARKDOWN_FIRST_LINE_INDENT_ID,
-                    "Markdown 首行缩进",
-                    "缩进两字符，仅影响排版。",
-                    editor.markdown_first_line_indent,
-                ),
-                self.switch_row(
-                    LINE_NUMBERS_ID,
-                    "显示行号",
-                    "在左侧显示行号。",
-                    editor.show_line_numbers,
-                ),
-                self.text_row(
-                    TAB_WIDTH_ID,
-                    "制表符宽度",
-                    "允许范围：1–16 个空格。",
-                    &editor.tab_width.to_string(),
-                    "1–16",
-                ),
-            ],
-        )]
-    }
-
-    fn interface_sections(&self) -> Vec<FormSection> {
-        let interface = &self.input.product_settings.interface;
-        vec![self.settings_section(
-            "界面",
-            "数值输入按 Enter 应用。",
-            vec![
-                self.text_row(
-                    UI_FONT_FAMILY_ID,
-                    "界面字体",
-                    "控制侧栏、标题与按钮文字；不影响正文。",
-                    &interface.ui_font_family,
-                    "字体名称",
-                ),
-                self.switch_row(
-                    STATUS_BAR_ID,
-                    "显示状态栏",
-                    "在底部显示文档状态。",
-                    interface.show_status_bar,
-                ),
-                self.text_row(
-                    RUNTIME_TAB_LIMIT_ID,
-                    "驻留标签页上限",
-                    "允许范围：1–128。",
-                    &interface.runtime_tab_limit.to_string(),
-                    "1–128",
-                ),
-            ],
-        )]
-    }
-
-    fn workspace_sections(&self) -> Vec<FormSection> {
-        let workspace = &self.input.product_settings.workspace;
-        vec![self.settings_section(
-            "工作区",
-            "数值输入按 Enter 应用。",
-            vec![
-                self.text_row(
-                    AUTO_SAVE_DELAY_ID,
-                    "自动保存延迟",
-                    "100–60000 毫秒。",
-                    &workspace.auto_save_delay_millis.to_string(),
-                    "100–60000",
-                ),
-                self.text_row(
-                    CATALOG_BACKUP_RETENTION_ID,
-                    "目录索引备份数",
-                    "允许范围：1–100。",
-                    &workspace.catalog_backup_retention.to_string(),
-                    "1–100",
-                ),
-            ],
-        )]
-    }
-
-    fn theme_mode_row(&self) -> FormRow {
-        theme_mode_field(
-            [THEME_SYSTEM_ID, THEME_DARK_ID, THEME_LIGHT_ID],
-            self.input.product_settings.appearance.theme_mode,
-            SETTINGS_FORM_LAYOUT.row_style(),
+    fn schema(&self) -> SettingsSchema {
+        SettingsSchema::new(
+            SETTINGS_FORM_LAYOUT,
+            self.row_height_logical(),
             self.settings_theme.application,
         )
+        .with_description_style(LabelStyle::form_description())
     }
+
     fn dispatch_form_event(
         &mut self,
         event: &Event,
@@ -483,48 +368,33 @@ impl NotoraSettingsView {
         self.map_widget_action(action).or(Some(SettingsOverlayAction::ViewChanged))
     }
 
-    fn dispatch_category_event(
-        &mut self,
-        event: &Event,
-        context: &mut EventCtx<'_>,
-    ) -> Option<SettingsOverlayAction> {
-        let action = self.category_buttons.on_event(event, context)?;
+    fn panel_button_action(&mut self, action: WidgetAction) -> Option<SettingsOverlayAction> {
         match action {
+            WidgetAction::Control(ControlAction::Activated { id: RETRY_PERSISTENCE_ID }) => {
+                return Some(SettingsOverlayAction::RetryPersistence);
+            }
             WidgetAction::Control(ControlAction::Activated { id }) => {
-                let category = Self::category_for_id(id)?;
-                if self.active_category != category {
+                let category = CATEGORIES.iter().find(|category| category.navigation.id == id)?;
+                if self.active_category.navigation.id != id {
                     self.active_category = category;
-                    self.focused_id = None;
+                    self.form.set_keyboard_focus(None);
                     self.validation = None;
                     self.form_needs_layout = true;
                     self.form.reset_scroll();
-                    self.sync_category_selection();
+                    for button in self.panel_buttons.buttons_mut() {
+                        button.set_selected(button.id() == Some(id));
+                    }
                 }
             }
-            WidgetAction::Control(ControlAction::FocusRequested { id }) => {
-                self.category_buttons.set_keyboard_focus(Some(id));
+            WidgetAction::Control(ControlAction::FocusRequested { id })
+                if id != RETRY_PERSISTENCE_ID =>
+            {
+                self.panel_buttons.set_keyboard_focus(Some(id));
                 self.form.set_keyboard_focus(None);
-                self.focused_id = None;
             }
             _ => {}
         }
         Some(SettingsOverlayAction::ViewChanged)
-    }
-
-    fn dispatch_retry_event(
-        &mut self,
-        event: &Event,
-        context: &mut EventCtx<'_>,
-    ) -> Option<SettingsOverlayAction> {
-        let retry_rect = self.retry_button_rect();
-        let local_event = Dock::to_local(event, retry_rect.x, retry_rect.y);
-        match self.retry_button.on_event(local_event.as_ref(), context) {
-            Some(WidgetAction::Control(ControlAction::Activated { .. })) => {
-                Some(SettingsOverlayAction::RetryPersistence)
-            }
-            Some(_) => Some(SettingsOverlayAction::ViewChanged),
-            None => None,
-        }
     }
 
     fn map_widget_action(&mut self, action: WidgetAction) -> Option<SettingsOverlayAction> {
@@ -532,8 +402,12 @@ impl NotoraSettingsView {
             return None;
         };
         match control_action {
-            ControlAction::Activated { id } => self.map_activated_control(id),
-            ControlAction::Toggled { id, checked } => self.map_toggle(id, checked),
+            ControlAction::Activated { id } => {
+                field_for_id(id)?.activate(id).map(SettingsOverlayAction::Update)
+            }
+            ControlAction::Toggled { id, checked } => {
+                field_for_id(id)?.toggle(checked).map(SettingsOverlayAction::Update)
+            }
             ControlAction::TextCommitted { id, value: TextPayload::Plain(value) } => {
                 self.map_text_commit(id, &value)
             }
@@ -542,8 +416,7 @@ impl NotoraSettingsView {
                 None
             }
             ControlAction::FocusRequested { id } => {
-                self.focused_id = Some(id);
-                self.category_buttons.set_keyboard_focus(None);
+                self.panel_buttons.set_keyboard_focus(None);
                 self.form.set_keyboard_focus(Some(id));
                 Some(SettingsOverlayAction::ViewChanged)
             }
@@ -556,35 +429,13 @@ impl NotoraSettingsView {
         }
     }
 
-    fn map_activated_control(&mut self, id: WidgetId) -> Option<SettingsOverlayAction> {
-        let theme_mode = match id {
-            THEME_SYSTEM_ID => ThemeMode::System,
-            THEME_DARK_ID => ThemeMode::Dark,
-            THEME_LIGHT_ID => ThemeMode::Light,
-            _ => return None,
-        };
-        Some(SettingsOverlayAction::Update(ProductSettingsUpdate::ThemeMode(theme_mode)))
-    }
-
-    fn map_toggle(&mut self, id: WidgetId, checked: bool) -> Option<SettingsOverlayAction> {
-        let update = match id {
-            WORD_WRAP_ID => ProductSettingsUpdate::WordWrap(checked),
-            MARKDOWN_FIRST_LINE_INDENT_ID => {
-                ProductSettingsUpdate::MarkdownFirstLineIndent(checked)
-            }
-            LINE_NUMBERS_ID => ProductSettingsUpdate::ShowLineNumbers(checked),
-            STATUS_BAR_ID => ProductSettingsUpdate::ShowStatusBar(checked),
-            _ => return None,
-        };
-        Some(SettingsOverlayAction::Update(update))
-    }
-
     fn map_text_commit(&mut self, id: WidgetId, value: &str) -> Option<SettingsOverlayAction> {
-        let update = parse_text_update(id, value);
-        let Some(update) = update else {
-            self.validation = field_validation(id);
-            return None;
-        };
+        let update = field_for_id(id)?
+            .commit(value)?
+            .map_err(|error| {
+                self.validation = Some(FieldValidation { id, message: error.message });
+            })
+            .ok()?;
         self.text_drafts.remove(&id);
         self.clear_field_validation(id);
         Some(SettingsOverlayAction::Update(update))
@@ -598,10 +449,6 @@ impl NotoraSettingsView {
 
     fn row_height_logical(&self) -> f32 {
         SETTINGS_FORM_LAYOUT.row_height(self.form_rect.w / self.dpi)
-    }
-
-    fn category_index_at(&self, px: f32, py: f32) -> Option<usize> {
-        self.category_buttons.index_at(px, py)
     }
 
     fn retry_is_visible(&self) -> bool {
@@ -618,164 +465,57 @@ impl NotoraSettingsView {
         )
     }
 
-    fn message_text(&self) -> Option<&str> {
+    fn message_text(&self) -> Option<std::borrow::Cow<'_, str>> {
         if let Some(validation) = self.validation {
-            return Some(validation.message);
+            return Some(validation.message.into());
         }
         match &self.input.persistence {
             NotoraSettingsPersistenceView::Saved => None,
-            NotoraSettingsPersistenceView::SaveFailed { message } => Some(message),
+            NotoraSettingsPersistenceView::SaveFailed { message } => {
+                Some(format!("设置未保存：{message}").into())
+            }
         }
     }
 
     fn paint_message(&self, context: &mut PaintCtx<'_>) {
-        let Some(message) = self.message_text() else {
-            return;
-        };
-        let text_width = if self.retry_is_visible() {
-            (self.retry_button_rect().x - self.message_rect.x - MESSAGE_GAP_LOGICAL * self.dpi)
-                .max(0.0)
+        let Some(message) = self.message_text() else { return };
+        let rect = self.message_rect;
+        let width = if self.retry_is_visible() {
+            (self.retry_button_rect().x - rect.x - MESSAGE_GAP_LOGICAL * self.dpi).max(0.0)
         } else {
-            self.message_rect.w
+            rect.w
         };
-        let (offset_x, offset_y) = context.list.offset;
-        context.list.cmds.push(ui::core::paint::DrawCmd::PushClip(Rect::new(
-            self.message_rect.x + offset_x,
-            self.message_rect.y + offset_y,
-            text_width,
-            self.message_rect.h,
-        )));
-        self.paint_message_lines(message, text_width, context);
-        context.list.cmds.push(ui::core::paint::DrawCmd::PopClip);
-        if self.retry_is_visible() {
-            paint_widget_at(&self.retry_button, self.retry_button_rect(), context);
-        }
-    }
-
-    fn paint_message_lines(&self, message: &str, width: f32, context: &mut PaintCtx<'_>) {
-        let message = if self.validation.is_none() && self.retry_is_visible() {
-            std::borrow::Cow::Owned(format!("设置未保存：{message}"))
-        } else {
-            std::borrow::Cow::Borrowed(message)
-        };
-        let font_size = LabelStyle::form_description().font_size_logical * context.dpi;
+        let font_size = LabelStyle::form_description().font_size_logical * self.dpi;
         let lines = ui::core::text_layout::wrap_text_to_lines(
             &message,
             width,
             MESSAGE_MAXIMUM_LINES,
             |text| ui::core::text_util::estimate_text_width_px(text, font_size),
         );
-        let line_height = MESSAGE_LINE_HEIGHT_LOGICAL * context.dpi;
-        let text_top =
-            self.message_rect.y + (self.message_rect.h - line_height * lines.len() as f32) * 0.5;
-        for (index, line) in lines.iter().enumerate() {
-            context.text(
-                self.message_rect.x,
-                text_top
-                    + line_height * (index as f32 + 0.5)
-                    + MESSAGE_BASELINE_OFFSET_LOGICAL * context.dpi,
-                font_size,
-                self.settings_theme.application.text_secondary,
-                line,
-            );
-        }
+        let line_height = MESSAGE_LINE_HEIGHT_LOGICAL * self.dpi;
+        let first_baseline = rect.y
+            + (rect.h - line_height * lines.len() as f32) * 0.5
+            + line_height * 0.5
+            + MESSAGE_BASELINE_OFFSET_LOGICAL * self.dpi;
+        context.list.clip(Rect { w: width, ..rect }, |list| {
+            if let Some(shaper) = context.shaper.as_deref_mut() {
+                for (index, line) in lines.iter().enumerate() {
+                    list.text_shaped(
+                        rect.x,
+                        first_baseline + index as f32 * line_height,
+                        font_size,
+                        self.settings_theme.application.text_secondary,
+                        line,
+                        shaper,
+                    );
+                }
+            }
+        });
     }
-}
-
-impl NotoraSettingsView {
-    fn settings_section(&self, title: &str, description: &str, rows: Vec<FormRow>) -> FormSection {
-        SettingsSectionSpec::new(title, description)
-            .with_description_style(LabelStyle::form_description())
-            .build(rows, SettingsSectionSpec::standard_style(self.row_height_logical()))
-    }
-
-    fn text_row(
-        &self,
-        id: WidgetId,
-        title: &str,
-        description: &str,
-        value: &str,
-        placeholder: &str,
-    ) -> FormRow {
-        let display_value = self.text_drafts.get(&id).map(String::as_str).unwrap_or(value);
-        SettingsFieldSpec::text(id, title, description, display_value, placeholder)
-            .build(SETTINGS_FORM_LAYOUT.row_style(), self.settings_theme.application)
-    }
-
-    fn switch_row(&self, id: WidgetId, title: &str, description: &str, checked: bool) -> FormRow {
-        SettingsFieldSpec::toggle(id, title, description, checked)
-            .build(SETTINGS_FORM_LAYOUT.row_style(), self.settings_theme.application)
-    }
-}
-
-fn action_button_style(settings: SettingsTheme) -> ButtonStyle {
-    ButtonStyle::action(settings.application)
 }
 
 fn paint_widget_at(widget: &impl Widget, rect: Rect, context: &mut PaintCtx<'_>) {
-    let saved_offset = context.list.offset;
-    context.list.offset = (saved_offset.0 + rect.x, saved_offset.1 + rect.y);
-    widget.paint(context);
-    context.list.offset = saved_offset;
-}
-
-fn parse_number<T: std::str::FromStr + PartialOrd>(
-    value: &str,
-    minimum: T,
-    maximum: T,
-) -> Option<T> {
-    value.trim().parse().ok().filter(|number| (minimum..=maximum).contains(number))
-}
-
-fn parse_text_update(id: WidgetId, value: &str) -> Option<ProductSettingsUpdate> {
-    Some(match id {
-        FONT_FAMILY_ID => ProductSettingsUpdate::FontFamily(parse_font_family(value).ok()?),
-        UI_FONT_FAMILY_ID => ProductSettingsUpdate::UiFontFamily(parse_font_family(value).ok()?),
-        FONT_SIZE_ID => ProductSettingsUpdate::FontSize(parse_font_size(value).ok()?),
-        LINE_HEIGHT_RATIO_ID => {
-            ProductSettingsUpdate::LineHeightRatio(parse_line_height_ratio(value).ok()?)
-        }
-        TAB_WIDTH_ID => ProductSettingsUpdate::TabWidth(parse_tab_width(value).ok()?),
-        RUNTIME_TAB_LIMIT_ID => ProductSettingsUpdate::RuntimeTabLimit(parse_number(
-            value,
-            MINIMUM_RUNTIME_TAB_LIMIT,
-            MAXIMUM_RUNTIME_TAB_LIMIT,
-        )?),
-        AUTO_SAVE_DELAY_ID => ProductSettingsUpdate::AutoSaveDelayMillis(parse_number(
-            value,
-            MINIMUM_AUTO_SAVE_DELAY_MILLIS,
-            MAXIMUM_AUTO_SAVE_DELAY_MILLIS,
-        )?),
-        CATALOG_BACKUP_RETENTION_ID => ProductSettingsUpdate::CatalogBackupRetention(parse_number(
-            value,
-            MINIMUM_CATALOG_BACKUP_RETENTION,
-            MAXIMUM_CATALOG_BACKUP_RETENTION,
-        )?),
-        _ => return None,
-    })
-}
-
-fn field_validation(id: WidgetId) -> Option<FieldValidation> {
-    let message = match id {
-        FONT_FAMILY_ID => "字体名称不能为空",
-        UI_FONT_FAMILY_ID => "界面字体名称不能为空",
-        FONT_SIZE_ID => "字号：请输入 6–72 的数值",
-        LINE_HEIGHT_RATIO_ID => "行高比例：请输入 1–3 的数值",
-        TAB_WIDTH_ID => "制表符宽度：请输入 1–16 的整数",
-        RUNTIME_TAB_LIMIT_ID => "驻留标签页上限：请输入 1–128 的整数",
-        AUTO_SAVE_DELAY_ID => "自动保存延迟：请输入 100–60000 毫秒的整数",
-        CATALOG_BACKUP_RETENTION_ID => "目录索引备份数：请输入 1–100 的整数",
-        _ => return None,
-    };
-    Some(FieldValidation { id, message })
-}
-
-fn format_float(value: f32) -> String {
-    value.to_string()
-}
-
-fn fallback_settings_theme() -> SettingsTheme {
-    ui::theme::test_theme().settings_theme()
+    context.with_offset(rect.x, rect.y, |context| widget.paint(context));
 }
 
 #[cfg(test)]
@@ -784,8 +524,8 @@ mod regression_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::regression_tests::{editor_view, layout};
     use super::*;
-    use ui::core::measure::NoopMeasure;
     use ui::core::paint::{DrawCmd, DrawList};
     use ui::core::widget::MouseButton;
 
@@ -807,27 +547,17 @@ mod tests {
     }
 
     fn laid_out_view_with_input(input: SettingsOverlayInput) -> NotoraSettingsView {
-        let theme = ui::theme::test_theme();
-        let mut measure = NoopMeasure;
-        let mut context =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
         let mut view = NotoraSettingsView::new(input);
-        view.set_rect(Rect::new(0.0, 0.0, 720.0, 560.0), &mut context);
+        layout(&mut view, 720.0, 560.0, 1.0);
         view
     }
 
     #[test]
     fn settings_text_fields_receive_clipboard_shortcuts_after_form_rebuild() {
         let theme = ui::theme::test_theme();
-        let mut measure = NoopMeasure;
-        let mut layout_context =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
-        let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
-        view.active_category = NotoraSettingsCategory::Editor;
+        let mut view = editor_view(720.0, 560.0);
         view.form_needs_layout = true;
-        view.set_rect(Rect::new(0.0, 0.0, 720.0, 560.0), &mut layout_context);
-        view.focused_id = Some(FONT_FAMILY_ID);
-        view.form.set_keyboard_focus(Some(FONT_FAMILY_ID));
+        layout(&mut view, 720.0, 560.0, 1.0);
         let mut clipboard = TestClipboard("JetBrains Mono".to_owned());
         let mut event_context = EventCtx::with_clipboard(&theme, 1.0, &mut clipboard);
         let command = ui::core::Modifiers { cmd: true, ..ui::core::Modifiers::NONE };
@@ -851,16 +581,7 @@ mod tests {
 
     #[test]
     fn focused_settings_input_exposes_blink_deadline_and_ime_position() {
-        let theme = ui::theme::test_theme();
-        let mut measure = NoopMeasure;
-        let mut layout_context =
-            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
-        let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
-        view.active_category = NotoraSettingsCategory::Editor;
-        view.form_needs_layout = true;
-        view.set_rect(Rect::new(0.0, 0.0, 720.0, 560.0), &mut layout_context);
-        view.form.set_keyboard_focus(Some(FONT_FAMILY_ID));
-
+        let mut view = editor_view(720.0, 560.0);
         let deadline = view.next_cursor_blink_at().expect("focused settings input should blink");
         assert!(view.focused_ime_cursor_rect().is_some());
         assert!(view.advance_cursor_blink(deadline));
@@ -869,8 +590,8 @@ mod tests {
     #[test]
     fn notora_owns_four_product_categories() {
         let view = laid_out_view();
-        assert_eq!(view.category_buttons.buttons().len(), 4);
-        assert_eq!(view.active_category_name(), "appearance");
+        assert_eq!(view.panel_buttons.buttons().len(), 4);
+        assert_eq!(view.active_category.navigation.id, APPEARANCE_CATEGORY_ID);
     }
 
     #[test]
@@ -904,7 +625,7 @@ mod tests {
     #[test]
     fn notora_settings_view_does_not_import_the_textora_settings_page() {
         let production_source = include_str!("notora_settings_view.rs")
-            .split("#[cfg(test)]")
+            .split("#[path = \"notora_settings_view_tests.rs\"]")
             .next()
             .expect("production source should precede tests");
 
@@ -914,24 +635,14 @@ mod tests {
 
     #[test]
     fn category_switch_is_local_and_requests_a_redraw() {
-        let theme = ui::theme::test_theme();
-        let mut view = laid_out_view();
-        let category_rect = view.category_buttons.rects()[3];
-        let click_x = category_rect.x + category_rect.w * 0.5;
-        let click_y = category_rect.y + category_rect.h * 0.5;
-        let mut context = EventCtx::new(&theme, 1.0);
-
-        let _ = view.route_event(
-            &Event::MouseDown { px: click_x, py: click_y, button: MouseButton::Left },
-            &mut context,
-        );
-        let action = view.route_event(
-            &Event::MouseUp { px: click_x, py: click_y, button: MouseButton::Left },
-            &mut context,
-        );
-
-        assert_eq!(view.active_category_name(), "workspace");
+        let mut view = editor_view(720.0, 560.0);
+        assert_eq!(view.form.focused_id(), Some(FONT_FAMILY_ID));
+        let category_rect = view.panel_buttons.rects()[3];
+        let action = click(&mut view, category_rect);
+        assert_eq!(view.active_category.navigation.id, WORKSPACE_CATEGORY_ID);
         assert_eq!(action, Some(SettingsOverlayAction::ViewChanged));
+        layout(&mut view, 720.0, 560.0, 1.0);
+        assert!(view.form.focused_id().is_none());
     }
 
     #[test]
@@ -962,21 +673,28 @@ mod tests {
             Some(SettingsOverlayAction::ViewChanged),
         );
 
+        let retry = view.retry_button_rect();
+        assert_eq!(click(&mut view, retry), Some(SettingsOverlayAction::RetryPersistence));
+    }
+
+    #[test]
+    fn saved_snapshot_disables_retry_before_the_next_layout() {
+        let mut view = laid_out_view_with_input(SettingsOverlayInput {
+            persistence: NotoraSettingsPersistenceView::SaveFailed {
+                message: "access denied".into(),
+            },
+            ..Default::default()
+        });
+        let old_retry = view.retry_button_rect();
+        view.set_input(SettingsOverlayInput::default());
+        assert_ne!(click(&mut view, old_retry), Some(SettingsOverlayAction::RetryPersistence));
+    }
+
+    fn click(view: &mut NotoraSettingsView, rect: Rect) -> Option<SettingsOverlayAction> {
         let theme = ui::theme::test_theme();
-        let retry_rect = view.retry_button_rect();
-        let click_x = retry_rect.x + retry_rect.w * 0.5;
-        let click_y = retry_rect.y + retry_rect.h * 0.5;
         let mut context = EventCtx::new(&theme, 1.0);
-        let _ = view.route_event(
-            &Event::MouseDown { px: click_x, py: click_y, button: MouseButton::Left },
-            &mut context,
-        );
-        assert_eq!(
-            view.route_event(
-                &Event::MouseUp { px: click_x, py: click_y, button: MouseButton::Left },
-                &mut context,
-            ),
-            Some(SettingsOverlayAction::RetryPersistence),
-        );
+        let (px, py) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        view.route_event(&Event::MouseDown { px, py, button: MouseButton::Left }, &mut context);
+        view.route_event(&Event::MouseUp { px, py, button: MouseButton::Left }, &mut context)
     }
 }
