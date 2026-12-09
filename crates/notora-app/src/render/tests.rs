@@ -1804,6 +1804,74 @@ fn shell_reuses_route_projections_across_frames_and_refreshes_changed_navigation
 }
 
 #[test]
+fn keyboard_reveal_routes_the_selected_card_and_persistent_scroll_together() {
+    let mut model = NotoraRenderModel::from_state(&NotoraState::default());
+    model.cards = (0..12)
+        .map(|index| super::card_model::RenderCard {
+            identity: DocumentIdentity::Note(NoteId::generate()),
+            title: format!("Note {index}"),
+            excerpt: String::new(),
+            timestamp: String::new(),
+            icon: None,
+            tag_summary: String::new(),
+            closable: false,
+        })
+        .collect();
+    let mut shell = NotoraShell::new();
+    shell.update_model(&model);
+    let theme = ui::theme::test_theme();
+    let mut measure = ui::NoopMeasure;
+    let mut layout =
+        ui::LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
+    let rect = Rect::new(0.0, 0.0, 200.0, 90.0);
+    shell.card_list.set_rect(rect, &mut layout);
+    let route = shell.route_event(
+        &Event::KeyDown(ui::KeyCode::End, ui::Modifiers::NONE),
+        FocusTarget::CardList,
+        &theme,
+        1.0,
+    );
+    let offset_px = shell.card_list.input().scroll_offset_px;
+    assert!(offset_px > 0.0);
+    let identity = model.cards.last().expect("fixture has twelve cards").identity;
+    assert_eq!(
+        route.actions,
+        [
+            NotoraAction::CardSelected(identity),
+            NotoraAction::CardListScrolled { offset_px, near_end: true }
+        ]
+    );
+    model.selected_card = Some(identity);
+    model.card_scroll_offset_px = offset_px;
+    shell.update_model(&model);
+    shell.card_list.set_rect(rect, &mut layout);
+    assert!(shell.card_list.layout().visible_range.contains(&11));
+}
+
+#[test]
+fn refreshing_navigation_preserves_the_scrolled_tree_viewport() {
+    let mut state = NotoraState::default();
+    state.activate_workspace();
+    let mut model = NotoraRenderModel::from_state(&state);
+    let mut shell = NotoraShell::new();
+    shell.update_model(&model);
+    let theme = ui::theme::test_theme();
+    let mut measure = ui::NoopMeasure;
+    let mut layout =
+        ui::LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
+    shell.navigation_tree.set_rect(Rect::new(0.0, 0.0, 200.0, 30.0), &mut layout);
+    let mut context = EventCtx::new(&theme, 1.0);
+    shell
+        .navigation_tree
+        .on_event(&Event::Wheel { px: 10.0, py: 10.0, dx: 0.0, dy: -20.0 }, &mut context);
+    let offset = shell.navigation_tree.input().scroll_offset_px;
+    assert!(offset > 0.0);
+    model.navigation_rows = Arc::new(model.navigation_rows.as_ref().clone());
+    shell.update_model(&model);
+    assert_eq!(shell.navigation_tree.input().scroll_offset_px, offset);
+}
+
+#[test]
 fn virtual_cards_map_catalog_dtos_with_stable_keys_and_selection() {
     let note_id = NoteId::generate();
     let identity = DocumentIdentity::Note(note_id);

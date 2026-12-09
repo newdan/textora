@@ -231,8 +231,8 @@ mod tests {
         second.settings.word_wrap = true;
         widget.set_input(second);
 
-        assert_eq!(widget.tabs[0].title, "second");
-        assert_eq!(widget.active_index, None);
+        assert_eq!(widget.state.interaction.list.items()[0].label, "second");
+        assert_eq!(widget.state.interaction.list.active_index(), None);
         assert_eq!(
             widget.header_layout,
             SidebarHeaderLayout::TitleBar { toggle_left_logical: 24.0 }
@@ -670,7 +670,7 @@ mod tests {
         layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Verify list items have Dot indicator
-        let items = w.list.items();
+        let items = w.state.interaction.list.items();
         assert_eq!(items.len(), 1);
         assert!(matches!(items[0].indicator, ListItemIndicator::Dot));
     }
@@ -846,12 +846,14 @@ mod tests {
     }
 
     #[test]
-    fn widget_on_mouse_move_full_does_not_panic() {
+    fn widget_mouse_move_before_layout_is_ignored() {
         let cfg = SidebarConfig::new_default();
         let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_input(SidebarInputBuilder::new(Vec::new(), None).build());
         // Should not panic
-        w.on_mouse_move_full(10.0, 10.0, 1200.0, 800.0);
+        let theme = test_theme();
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        assert_eq!(WidgetDriver::new(&mut w, &mut ctx).hover((10.0, 10.0)), None);
     }
 
     // ── 设置菜单 ──
@@ -1043,7 +1045,7 @@ mod tests {
         let t = test_theme();
         layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
-        let items = w.list.items();
+        let items = w.state.interaction.list.items();
         assert_eq!(items.len(), 2);
         // Pinned tabs are sorted first
         assert!(items[0].pinned, "first item should be pinned (sorted first)");
@@ -1063,7 +1065,7 @@ mod tests {
 
         // Compute the list rect origin (where list items start)
         let dpi = 1.0f32;
-        let row_rect = w.list.item_rect(0, dpi);
+        let row_rect = w.state.interaction.list.item_rect(0, dpi);
 
         // Hover over the first list item to make close button visible
         let hover_x = row_rect.x + row_rect.w * 0.5;
@@ -1072,7 +1074,12 @@ mod tests {
         let _ = WidgetDriver::new(&mut w, &mut ec).hover((hover_x, hover_y));
 
         // Verify the list's hovered_index was set
-        assert_eq!(w.list.hovered_index(), Some(0), "List hover should be set to index 0");
+        assert_eq!(
+            w.state.interaction.list.hovered_index(),
+            Some(0),
+            "List hover should be set to index 0"
+        );
+        assert_eq!(w.hovered_index(), Some(0), "侧栏应报告指针实际悬停的行");
 
         // Compute close button center: right side of the row
         let pad_x = 12.0f32 * dpi;
@@ -1081,7 +1088,7 @@ mod tests {
         let btn_y = row_rect.y + row_rect.h * 0.5;
 
         // First verify the list's hit_close_btn works
-        let hit = w.list.hit_close_btn(btn_x, btn_y, dpi);
+        let hit = w.state.interaction.list.hit_close_btn(btn_x, btn_y, dpi);
         assert_eq!(hit, Some(0), "List hit_close_btn should return Some(0)");
 
         // Now click through the sidebar widget
@@ -1099,6 +1106,31 @@ mod tests {
         } else {
             panic!("Expected Sidebar CloseTab action, got {:?}", action);
         }
+    }
+
+    #[test]
+    fn pointer_leave_and_cancel_reach_the_pressed_close_button() {
+        let theme = test_theme();
+        let mut widget = new_document_widget();
+        widget.set_input(sidebar_widget_input(vec![make_tab("a.rs")], Some(0)).build());
+        layout_new_document_widget(&mut widget, &theme);
+        let row = widget.state.interaction.list.item_rect(0, 1.0);
+        let close = (
+            row.right() - theme.control_metrics().horizontal_padding_logical - 6.0,
+            row.y + row.h * 0.5,
+        );
+        let mut ctx = EventCtx::new(&theme, 1.0);
+        WidgetDriver::new(&mut widget, &mut ctx).hover(close);
+        assert_eq!(
+            WidgetDriver::new(&mut widget, &mut ctx).mouse_down(close),
+            Some(WidgetAction::Consumed)
+        );
+        widget.on_event(&Event::PointerLeave, &mut ctx);
+        assert_eq!(widget.hovered_index(), None);
+        assert!(widget.is_capturing());
+        widget.on_event(&Event::InteractionCancel, &mut ctx);
+        assert!(!widget.is_capturing());
+        assert_eq!(WidgetDriver::new(&mut widget, &mut ctx).mouse_up(close), None);
     }
 
     #[test]
@@ -1127,19 +1159,19 @@ mod tests {
         layout_widget(&mut w, Rect::new(0.0, 0.0, 220.0, 800.0), &t, 1.0);
 
         // Verify sort order: pinned first
-        let items = w.list.items();
+        let items = w.state.interaction.list.items();
         assert!(items[0].pinned, "sorted[0] should be pinned");
         assert!(!items[1].pinned, "sorted[1] should not be pinned");
         assert!(!items[2].pinned, "sorted[2] should not be pinned");
 
         let dpi = 1.0f32;
         // Hover sorted index 1 (unpinned_0, ws_idx=0)
-        let row1 = w.list.item_rect(1, dpi);
+        let row1 = w.state.interaction.list.item_rect(1, dpi);
         let hover_x = row1.x + row1.w * 0.5;
         let hover_y = row1.y + row1.h * 0.5;
         let mut ec = EventCtx::new(&t, 1.0);
         let _ = WidgetDriver::new(&mut w, &mut ec).hover((hover_x, hover_y));
-        assert_eq!(w.list.hovered_index(), Some(1));
+        assert_eq!(w.state.interaction.list.hovered_index(), Some(1));
 
         // Click close button on sorted index 1
         let btn_x = row1.x + row1.w - 12.0 - 12.0 + 6.0;
@@ -1165,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_flag_prevents_rebuild_on_set_rect() {
+    fn layout_and_active_tab_changes_reuse_list_items() {
         let cfg = SidebarConfig::new_default();
         let mut w = SidebarWidget::new(cfg, default_metrics(1.0));
         w.set_visibility(Visibility::Pinned);
@@ -1176,25 +1208,22 @@ mod tests {
         let mut m = NoopMeasure;
         let mut lc = layout_context(&t, &mut m, 1.0);
 
-        // First set_rect: dirty=true → rebuilds list items
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
-        let items_first = w.list.items().to_vec();
-        assert_eq!(items_first.len(), 2);
-        assert!(!w.list_items_dirty, "dirty should be cleared after set_rect");
+        let items = w.state.interaction.list.items();
+        assert_eq!(items.len(), 2);
+        let first_title = items[0].label.as_ptr();
 
-        // Second set_rect: dirty=false → should NOT rebuild list items
+        // 原地重排以及仅更改活动页时，继续复用已有行。
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
-        let items_second = w.list.items().to_vec();
-        assert_eq!(items_second.len(), 2, "items count should remain 2");
+        w.set_input(
+            SidebarInputBuilder::new(vec![make_tab("a.rs"), make_tab("b.rs")], Some(1)).build(),
+        );
+        assert_eq!(w.state.interaction.list.items()[0].label.as_ptr(), first_title);
+        assert_eq!(w.state.interaction.list.active_index(), Some(1));
 
-        // set_input should re-set dirty
-        let tabs2 = vec![make_tab("c.rs")];
-        w.set_input(SidebarInputBuilder::new(tabs2, Some(0)).build());
-        assert!(w.list_items_dirty, "dirty should be true after set_input");
-
-        // Third set_rect: dirty=true → rebuilds with new data
+        w.set_input(SidebarInputBuilder::new(vec![make_tab("c.rs")], Some(0)).build());
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
-        let items_third = w.list.items().to_vec();
+        let items_third = w.state.interaction.list.items();
         assert_eq!(items_third.len(), 1, "should have 1 tab after set_input with 1 tab");
         assert_eq!(items_third[0].label, "c.rs");
     }
@@ -1214,13 +1243,14 @@ mod tests {
 
         let dpi = 1.0f32;
         // 记录 item 0 滚动前位置
-        let r0_before = w.list.item_rect(0, dpi);
+        let r0_before = w.state.interaction.list.item_rect(0, dpi);
 
         // 向下滚动 100px
         w.on_scroll(100.0, 30);
+        assert_eq!(w.state.interaction.list.item_rect(0, dpi).y, r0_before.y - 100.0);
         w.set_rect(Rect::new(0.0, 0.0, 220.0, 800.0), &mut lc);
 
-        let r0_after = w.list.item_rect(0, dpi);
+        let r0_after = w.state.interaction.list.item_rect(0, dpi);
         // item 0 应向上移动 100px
         assert!(
             (r0_after.y - (r0_before.y - 100.0)).abs() < 0.1,
@@ -1240,7 +1270,7 @@ mod tests {
 
         // hit_row 在 item 0 的旧位置应命中 item 4（100px / 28px ≈ 3.57 → item 4）
         let hit_y = r0_before.y + r0_before.h * 0.5;
-        let hit = w.list.hit_row(110.0, hit_y, dpi);
+        let hit = w.state.interaction.list.hit_row(110.0, hit_y, dpi);
         assert!(hit.is_some(), "scrolling should not break hit detection");
     }
     #[test]
@@ -1297,26 +1327,10 @@ mod sidebar_integration_tests {
         NewDocumentKind, SidebarAction, SidebarConfig, SidebarHeaderLayout, SidebarKey,
         SidebarState, Visibility,
     };
-    use std::path::PathBuf;
 
-    fn tab_info(name: &str) -> crate::widgets::tab_bar::TabInfo {
-        crate::widgets::tab_bar::TabInfo {
-            title: name.to_string(),
-            file_path: Some(PathBuf::from(name)),
-            is_dirty: false,
-            pinned: false,
-            language: String::new(),
-        }
-    }
-
-    fn sidebar_input<'a>(
-        tabs: &'a [crate::widgets::tab_bar::TabInfo],
-        active: usize,
-    ) -> crate::widgets::sidebar::SidebarInput<'a> {
+    fn sidebar_input() -> crate::widgets::sidebar::SidebarInput {
         crate::widgets::sidebar::SidebarInput {
             content_top: 0.0,
-            tabs,
-            active_index: Some(active),
             screen_w: 800.0,
             screen_h: 600.0,
             header_layout: SidebarHeaderLayout::TitleBar { toggle_left_logical: 56.0 },
@@ -1481,8 +1495,7 @@ mod sidebar_integration_tests {
     fn settings_menu_has_four_items() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
-        let tabs = vec![tab_info("a.txt"), tab_info("b.txt")];
-        let input = sidebar_input(&tabs, 0);
+        let input = sidebar_input();
         state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,
@@ -1499,8 +1512,7 @@ mod sidebar_integration_tests {
     fn settings_menu_open_close() {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let mut state = SidebarState::new(&cfg);
-        let tabs = vec![tab_info("a.txt")];
-        let input = sidebar_input(&tabs, 0);
+        let input = sidebar_input();
         state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,
@@ -1532,13 +1544,12 @@ mod sidebar_integration_tests {
     fn mode_switch_resets_transient_state() {
         let cfg = SidebarConfig::new_default();
         let mut state = SidebarState::new(&cfg);
-        state.set_hovered_index(Some(3));
-        assert_eq!(state.hovered_index(), Some(3));
-        state.set_hovered_index(None);
-        assert_eq!(state.hovered_index(), None);
+        state.interaction.list.set_hovered_index(Some(3));
+        assert_eq!(state.interaction.list.hovered_index(), Some(3));
+        state.interaction.list.set_hovered_index(None);
+        assert_eq!(state.interaction.list.hovered_index(), None);
 
-        let tabs = vec![tab_info("a.txt")];
-        let input = sidebar_input(&tabs, 0);
+        let input = sidebar_input();
         state.update_layout(&input, &cfg, &default_metrics(1.0));
         state.open_settings_menu(
             800.0,

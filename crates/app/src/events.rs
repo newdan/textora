@@ -823,14 +823,20 @@ fn translate_sidebar_action(
     actions: &mut Vec<AppAction>,
 ) {
     use ui::sidebar::SidebarAction as S;
+    let rendered_tab = |index: usize| {
+        let id = app.ui_shell.rendered_sidebar_tab_id(index)?;
+        Some((id, app.editor_tab_index(id)?))
+    };
     match sa {
         S::SwitchTab(idx) => {
-            if let Some(id) = tab_id_for_index(app, *idx) {
+            if let Some((id, _)) = rendered_tab(*idx) {
                 actions.push(AppAction::SwitchTab(id));
             }
         }
         S::CloseTab(idx) => {
-            if let Some(id) = tab_id_for_index(app, *idx) {
+            if let Some((id, index)) = rendered_tab(*idx)
+                && !app.is_editor_tab_pinned_at(index)
+            {
                 actions.push(AppAction::CloseTab(id));
             }
         }
@@ -880,13 +886,13 @@ fn translate_sidebar_action(
         S::ToggleStatusBar => actions.push(AppAction::ToggleStatusBar),
         S::SetThemeMode(mode) => actions.push(AppAction::SetThemeMode(*mode)),
         S::ContextMenuPx { tab_index, anchor_px, screen_size } => {
-            let _ndc_x = anchor_px.0 / screen_size.0 * 2.0 - 1.0;
+            let Some((_, index)) = rendered_tab(*tab_index) else { return };
             let dpi = app.ui_metrics().dpi;
             let pm = ui::popup_menu::PopupMenu::context_px(
-                *tab_index,
+                index,
                 *anchor_px,
                 *screen_size,
-                false,
+                app.is_editor_tab_pinned_at(index),
                 dpi,
             );
             actions.push(AppAction::OpenPopupMenu(pm));
@@ -1907,6 +1913,33 @@ mod tests {
         }
     }
     #[test]
+    fn sidebar_close_uses_rendered_tab_identity_when_workspace_changes_before_redraw() {
+        let mut app = App::new(None);
+        for _ in 0..3 {
+            open_untitled_fixture(&mut app);
+        }
+        let ids = app.editor_tab_ids_in_order();
+        let first = ids[0];
+        let pressed = ids[1];
+        app.ui_shell.set_sidebar_tab_ids(ids);
+        app.discard_editor_tab(first).expect("prior tab closes before the next frame");
+
+        let close = ui::sidebar::SidebarAction::CloseTab(1);
+        let mut actions = Vec::new();
+        let switch = ui::sidebar::SidebarAction::SwitchTab(1);
+        translate_sidebar_action(&app, &switch, &mut actions);
+        assert!(matches!(actions.as_slice(), [AppAction::SwitchTab(id)] if *id == pressed));
+        actions.clear();
+        translate_sidebar_action(&app, &close, &mut actions);
+        assert!(matches!(actions.as_slice(), [AppAction::CloseTab(id)] if *id == pressed));
+
+        app.discard_editor_tab(pressed).expect("pressed tab was closed separately");
+        actions.clear();
+        translate_sidebar_action(&app, &close, &mut actions);
+        assert!(actions.is_empty());
+    }
+
+    #[test]
     fn test_sidebar_click_produces_switch_tab() {
         let mut app = App::new(None);
         app.editor_runtime
@@ -1934,12 +1967,11 @@ mod tests {
                 language: String::new(),
             },
         ];
-        app.ui_shell.set_sidebar_input(
-            ui::sidebar::SidebarConfig::new_default(),
-            tabs,
-            Some(0),
-            ui::sidebar::SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 },
-        );
+        app.ui_shell.set_sidebar_tab_ids(app.editor_tab_ids_in_order());
+        app.ui_shell.set_tabs_input(tabs, Some(0), false, false, None, 0.0);
+        app.ui_shell.set_sidebar_header_layout(ui::sidebar::SidebarHeaderLayout::TitleBar {
+            toggle_left_logical: 72.0,
+        });
 
         init_sidebar_widgets(&mut app);
 

@@ -5,15 +5,15 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::layout::*;
-use super::menu::build_new_document_menu;
+use super::menu::{SettingsMenuRows, build_new_document_menu, settings_menu};
 use super::persistent::SidebarInteraction;
 use super::types::*;
 use crate::constants;
-use crate::core::virtual_list::VirtualListCore;
 use crate::core::{PaintCtx, Rect};
+#[cfg(test)]
 use crate::view_mode::ViewMode;
 use crate::widgets::icon::{draw_icon, draw_sidebar_icon};
-use crate::widgets::popup_menu::{PopupMenu, PopupMenuAction as PMA, PopupMenuItem};
+use crate::widgets::popup_menu::{PopupMenu, PopupMenuAction as PMA};
 use crate::widgets::split_button::SPLIT_BUTTON_MENU_WIDTH_LOGICAL;
 
 const ACTION_ROW_GAP_LOGICAL: f32 = crate::button::ButtonMetrics::ACTION_GAP;
@@ -31,7 +31,6 @@ pub struct SidebarState {
     layout: Option<SidebarLayout>,
     open_menu: Option<PopupMenu>,
     menu_hovered_index: Option<usize>,
-    hovered_index: Option<usize>,
     pub(super) plain_text_only: bool,
     pub(crate) hovered_button: SidebarHoverButton,
 }
@@ -45,12 +44,7 @@ impl SidebarState {
         self.interaction.hover.visibility
     }
     pub fn set_visibility(&mut self, v: Visibility) {
-        self.interaction.hover.visibility = v;
-        // 离开 hover 态时清理动画状态
-        if !matches!(v, Visibility::HoverPeek | Visibility::HoverPeekFadingOut) {
-            self.interaction.hover.hover_peek_start = None;
-            self.interaction.hover.hover_peek_leave_start = None;
-        }
+        self.interaction.set_visibility(v);
     }
     pub fn current_layout(&self) -> Option<&SidebarLayout> {
         self.layout.as_ref()
@@ -63,21 +57,12 @@ impl SidebarState {
         self.menu_hovered_index = None;
     }
     pub fn update_menu_hover(&mut self, px: f32, py: f32) {
-        if let Some(ref menu) = self.open_menu {
-            self.menu_hovered_index = menu
-                .item_rects
-                .iter()
-                .enumerate()
-                .find(|(i, r)| r.contains(px, py) && menu.items[*i].is_selectable())
-                .map(|(i, _)| i);
-        }
+        self.menu_hovered_index =
+            self.open_menu.as_ref().and_then(|menu| menu.hit_index_px(px, py));
     }
     #[cfg(test)]
     fn menu_hovered_index(&self) -> Option<usize> {
         self.menu_hovered_index
-    }
-    pub fn hovered_index(&self) -> Option<usize> {
-        self.hovered_index
     }
     pub fn hover_peek_start(&self) -> Option<Instant> {
         self.interaction.hover.hover_peek_start
@@ -85,31 +70,6 @@ impl SidebarState {
 
     pub fn hover_peek_leave_start(&self) -> Option<Instant> {
         self.interaction.hover.hover_peek_leave_start
-    }
-
-    pub fn on_scroll(
-        &mut self,
-        delta_px: f32,
-        total_tabs: usize,
-        metrics: &crate::settings::UiMetrics,
-    ) {
-        let dpi = metrics.dpi;
-        let row_h = ROW_H * dpi;
-        let visible_h =
-            self.layout.as_ref().map(|l| l.list_clip.h).filter(|&h| h > 0.0).unwrap_or(400.0 * dpi);
-        self.interaction.list_scroll_offset += delta_px;
-        self.clamp_scroll(total_tabs, row_h, visible_h);
-    }
-    pub fn set_hovered_index(&mut self, idx: Option<usize>) {
-        self.hovered_index = idx;
-    }
-    pub fn list_scroll_offset(&self) -> f32 {
-        self.interaction.list_scroll_offset
-    }
-    /// Clamp scroll offset to valid range.
-    pub fn clamp_scroll(&mut self, total_items: usize, row_h: f32, visible_h: f32) {
-        let offset = &mut self.interaction.list_scroll_offset;
-        *offset = VirtualListCore::clamp_scroll(*offset, total_items as f32 * row_h, visible_h);
     }
 
     pub fn editor_left_offset(
@@ -145,75 +105,13 @@ impl SidebarState {
         metrics: &crate::settings::UiMetrics,
         input: &SidebarSettingsInput,
     ) {
-        let dpi = metrics.dpi;
-        let item_h = constants::ROW_HEIGHT * dpi;
-        let menu_w = 200.0 * dpi;
-
-        // Anchor (px): below the settings button, 水平居中于 sidebar
-        let settings_btn = self.layout.as_ref().map(|l| l.settings_btn_rect);
-        let (anchor_x, anchor_y) = if let Some(rect) = settings_btn {
-            (rect.x + rect.w / 2.0 - menu_w / 2.0, rect.bottom() + 2.0 * dpi)
-        } else {
-            (screen_w * 0.025, screen_h * 0.65)
-        };
-
-        let show_line_numbers = input.show_line_numbers;
-        let word_wrap = input.word_wrap;
-        let show_status_bar = input.show_status_bar;
-        let theme_mode = input.theme_mode;
-        let current_mode = input.view_mode;
-        let items = vec![
-            PopupMenuItem::action("显示行号", PMA::ToggleLineNumbers)
-                .with_active(show_line_numbers),
-            PopupMenuItem::action("自动换行", PMA::ToggleWordWrap).with_active(word_wrap),
-            PopupMenuItem::action("显示状态栏", PMA::ToggleStatusBar).with_active(show_status_bar),
-            PopupMenuItem::Separator,
-            PopupMenuItem::action(
-                "跟随系统",
-                PMA::SetThemeMode(crate::settings::ThemeMode::System),
-            )
-            .with_active(theme_mode == crate::settings::ThemeMode::System),
-            PopupMenuItem::action("深色模式", PMA::SetThemeMode(crate::settings::ThemeMode::Dark))
-                .with_active(theme_mode == crate::settings::ThemeMode::Dark),
-            PopupMenuItem::action("浅色模式", PMA::SetThemeMode(crate::settings::ThemeMode::Light))
-                .with_active(theme_mode == crate::settings::ThemeMode::Light),
-            PopupMenuItem::Separator,
-            PopupMenuItem::action("Sidebar 模式", PMA::SetViewMode(ViewMode::Sidebar))
-                .with_active(current_mode == ViewMode::Sidebar),
-            PopupMenuItem::action("Tabs 模式", PMA::SetViewMode(ViewMode::Tabs))
-                .with_active(current_mode == ViewMode::Tabs),
-            PopupMenuItem::Separator,
-            PopupMenuItem::action("打开Settings", PMA::OpenSettingsFile),
-        ];
-
-        let menu_left = anchor_x.min(screen_w - menu_w).max(0.0);
-        let menu_right = menu_left + menu_w;
-        let mut top_px = anchor_y;
-        let mut item_rects = Vec::with_capacity(items.len());
-        for item in &items {
-            let h = if item.is_separator() { 8.0 * dpi } else { item_h };
-            item_rects.push(Rect::new(menu_left, top_px, menu_right - menu_left, h));
-            top_px += h;
-        }
-        let menu_h = top_px - anchor_y;
-
-        // Overflow protection: flip menu upward if it extends below screen
-        let final_top = if anchor_y + menu_h > screen_h - 4.0 * dpi {
-            (anchor_y - menu_h - 4.0 * dpi).max(4.0 * dpi)
-        } else {
-            anchor_y
-        };
-        let offset = final_top - anchor_y;
-        let adjusted_rects: Vec<Rect> =
-            item_rects.iter().map(|r| Rect::new(r.x, r.y + offset, r.w, r.h)).collect();
-
-        self.open_menu = Some(PopupMenu {
-            items,
-            item_rects: adjusted_rects,
-            menu_rect: Rect::new(menu_left, final_top, menu_right - menu_left, menu_h),
-            screen_size: (screen_w, screen_h),
-            show_checkmarks: true,
-        });
+        self.set_open_menu(Some(settings_menu(
+            self.layout.as_ref().map(|layout| layout.settings_btn_rect),
+            input,
+            (screen_w, screen_h),
+            metrics.dpi,
+            SettingsMenuRows::FullWidth,
+        )));
     }
 
     pub fn open_new_document_menu(
@@ -227,9 +125,12 @@ impl SidebarState {
         }
         let new_button =
             self.layout.as_ref().map(|layout| layout.new_btn_rect).unwrap_or(Rect::ZERO);
-        self.open_menu =
-            Some(build_new_document_menu(new_button, (screen_w, screen_h), metrics, false));
-        self.menu_hovered_index = None;
+        self.set_open_menu(Some(build_new_document_menu(
+            new_button,
+            (screen_w, screen_h),
+            metrics,
+            false,
+        )));
     }
 
     pub(super) fn default_document_kind(&self) -> NewDocumentKind {
@@ -260,10 +161,10 @@ impl SidebarState {
 
     pub fn update_layout(
         &mut self,
-        input: &SidebarInput<'_>,
+        input: &SidebarInput,
         cfg: &SidebarConfig,
         metrics: &crate::settings::UiMetrics,
-    ) {
+    ) -> &SidebarLayout {
         self.interaction.hover.visibility = cfg.visibility_for_width(
             self.interaction.hover.visibility,
             input.screen_w,
@@ -280,20 +181,12 @@ impl SidebarState {
         let menu_btn_rect =
             Rect::new(input.header_layout.toggle_left_px(dpi), toggle_y, action_size, action_size);
         if matches!(self.interaction.hover.visibility, Visibility::Hidden) {
-            self.layout = Some(SidebarLayout {
+            return self.layout.insert(SidebarLayout {
                 bg_rect: menu_btn_rect,
                 header_rect: menu_btn_rect,
                 menu_btn_rect,
-                new_btn_rect: Rect::ZERO,
-                new_menu_btn_rect: Rect::ZERO,
-                open_btn_rect: Rect::ZERO,
-                items: Vec::new(),
-                files_header_rect: Rect::ZERO,
-                list_clip: Rect::ZERO,
-                settings_btn_rect: Rect::ZERO,
-                edge_resize_rect: Rect::ZERO,
+                ..SidebarLayout::default()
             });
-            return;
         }
         let row_h = ROW_H * dpi;
         let settings_h = SETTINGS_BTN_H * dpi;
@@ -362,7 +255,8 @@ impl SidebarState {
         let settings_y = sh - settings_h - 10.0 * dpi;
         let list_bottom_px = settings_y - pad;
         let visible_h = (list_bottom_px - list_top_px).max(0.0);
-        self.clamp_scroll(input.tabs.len(), row_h, visible_h);
+        let list = &mut self.interaction.list;
+        list.clamp_scroll(list.items().len() as f32 * row_h, visible_h);
         let list_clip = Rect::new(12.0 * dpi, list_top_px, (w - 24.0 * dpi).max(0.0), visible_h);
 
         // Settings button (settings_y defined above for list area calculation)
@@ -371,20 +265,18 @@ impl SidebarState {
         // Edge resize handle
         let edge_resize_rect = Rect::new(w - edge_w, top + header_h, edge_w * 2.0, sh - header_h);
 
-        self.layout = Some(SidebarLayout {
+        self.layout.insert(SidebarLayout {
             bg_rect,
             header_rect,
             menu_btn_rect,
             new_btn_rect,
             new_menu_btn_rect,
             open_btn_rect,
-            items: Vec::new(),
             files_header_rect,
             list_clip,
             settings_btn_rect,
             edge_resize_rect,
-        });
-        let _ = input.active_index; // 渲染时再用
+        })
     }
 }
 
@@ -403,29 +295,17 @@ impl SidebarState {
         metrics: &crate::settings::UiMetrics,
     ) -> bool {
         let prev = self.hovered_button;
-        let mut btn_hover = SidebarHoverButton::None;
-        if let Some(layout) = &self.layout {
-            if layout.menu_btn_rect.contains(px, py) {
-                btn_hover = SidebarHoverButton::Toggle;
-            } else if layout.new_btn_rect.contains(px, py)
-                || layout.new_menu_btn_rect.contains(px, py)
-            {
-                btn_hover = SidebarHoverButton::NewDoc;
-            } else if layout.open_btn_rect.contains(px, py) {
-                btn_hover = SidebarHoverButton::OpenFile;
-            } else if layout.settings_btn_rect.contains(px, py) {
-                btn_hover = SidebarHoverButton::Settings;
+        self.hovered_button = match self.hit_test_px(px, py, metrics) {
+            Some(SidebarAction::TogglePin) => SidebarHoverButton::Toggle,
+            Some(SidebarAction::NewDocument(_) | SidebarAction::OpenNewDocumentMenu) => {
+                SidebarHoverButton::NewDoc
             }
-        }
-        self.hovered_button = btn_hover;
-
-        let hot_band = HOT_BAND_LOGICAL * metrics.dpi;
-        let in_left_hot = px >= 0.0 && px <= hot_band;
-        // The sidebar toggle also triggers hover expansion
-        let on_toggle =
-            self.layout.as_ref().map(|l| l.menu_btn_rect.contains(px, py)).unwrap_or(false);
-        let in_hot_zone = in_left_hot || on_toggle;
-
+            Some(SidebarAction::OpenDocument) => SidebarHoverButton::OpenFile,
+            Some(SidebarAction::OpenSettingsMenu) => SidebarHoverButton::Settings,
+            _ => SidebarHoverButton::None,
+        };
+        let in_hot_zone = (0.0..=HOT_BAND_LOGICAL * metrics.dpi).contains(&px)
+            || self.hovered_button == SidebarHoverButton::Toggle;
         let in_sidebar = px >= 0.0 && px <= cfg.width_px(metrics.dpi) && px < screen_w;
         if self.interaction.hover.pointer_moved(in_hot_zone, in_sidebar, Instant::now()) {
             self.hovered_button = SidebarHoverButton::None;
@@ -444,33 +324,7 @@ impl SidebarState {
         self.interaction.hover.tick(now)
     }
     pub fn on_key(&mut self, key: SidebarKey, cfg: &mut SidebarConfig) -> Option<SidebarAction> {
-        match key {
-            SidebarKey::TogglePin => {
-                if self.interaction.hover.visibility == Visibility::Pinned {
-                    self.interaction.hover.visibility = Visibility::Hidden;
-                    cfg.pinned = false;
-                    self.interaction.hover.suppress_hover_enter = true;
-                } else {
-                    self.interaction.hover.visibility = Visibility::Pinned;
-                    cfg.pinned = true;
-                    self.interaction.hover.suppress_hover_enter = false;
-                }
-                Some(SidebarAction::TogglePin)
-            }
-            SidebarKey::Escape => {
-                if self.interaction.hover.visibility == Visibility::HoverPeek
-                    || self.interaction.hover.visibility == Visibility::HoverPeekFadingOut
-                {
-                    self.set_visibility(Visibility::Hidden);
-                    self.interaction.hover.hover_leave_at = None;
-                    self.interaction.hover.hover_peek_start = None;
-                    self.interaction.hover.hover_peek_leave_start = None;
-                    Some(SidebarAction::PersistConfig)
-                } else {
-                    None
-                }
-            }
-        }
+        self.interaction.on_key(key, cfg)
     }
 
     // ── Paint helpers ──
@@ -679,8 +533,6 @@ mod tests {
             crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), dpi);
         let mut state = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0 * dpi,
             screen_h: 800.0 * dpi,
             header_layout: SidebarHeaderLayout::Inline,
@@ -694,12 +546,19 @@ mod tests {
     fn high_dpi_sidebar_scroll_reaches_the_last_row() {
         const TAB_COUNT: usize = 80;
         let (mut state, metrics) = laid_out_sidebar_state(2.0);
-        let visible_height = state.current_layout().expect("sidebar layout").list_clip.h;
+        let clip = state.current_layout().expect("sidebar layout").list_clip;
+        crate::test_support::layout_widget(
+            &mut state.interaction.list,
+            clip,
+            &crate::test_support::default_theme(),
+            metrics.dpi,
+        );
+        let visible_height = clip.h;
 
-        state.on_scroll(10_000.0, TAB_COUNT, &metrics);
+        state.interaction.on_scroll(10_000.0, TAB_COUNT, metrics.dpi);
 
         assert_eq!(
-            state.list_scroll_offset(),
+            state.interaction.list_scroll_offset(),
             TAB_COUNT as f32 * ROW_H * metrics.dpi - visible_height,
         );
     }
@@ -886,8 +745,6 @@ mod tests {
         cfg.pinned = true;
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -899,7 +756,8 @@ mod tests {
             &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
         );
         let layout = s.current_layout().expect("layout populated");
-        assert!(layout.items.is_empty());
+        assert!(layout.list_clip.h > 0.0);
+        assert!(s.interaction.list.items().is_empty());
     }
 
     #[test]
@@ -911,8 +769,6 @@ mod tests {
             crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), dpi);
         let mut state = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: cfg.width_px(dpi) + 180.0,
             screen_h: 800.0 * dpi,
             header_layout: SidebarHeaderLayout::Inline,
@@ -930,8 +786,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Hidden);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -952,8 +806,6 @@ mod tests {
         cfg.pinned = true;
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -981,8 +833,6 @@ mod tests {
         cfg.pinned = true;
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1011,8 +861,6 @@ mod tests {
         cfg.pinned = true;
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1043,8 +891,6 @@ mod tests {
         let cfg = SidebarConfig::new_default();
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1071,8 +917,6 @@ mod tests {
         cfg.pinned = true;
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1083,19 +927,19 @@ mod tests {
             &cfg,
             &crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), 1.0),
         );
-        s.set_hovered_index(Some(0));
-        s.set_hovered_index(None);
-        assert_eq!(s.hovered_index(), None);
+        s.interaction.list.set_hovered_index(Some(0));
+        s.interaction.list.set_hovered_index(None);
+        assert_eq!(s.interaction.list.hovered_index(), None);
     }
 
     #[test]
     fn sidebar_scroll_clamps_to_zero() {
         let cfg = SidebarConfig::new_default();
         let mut s = SidebarState::new(&cfg);
-        s.interaction.list_scroll_offset = -50.0;
+        s.interaction.list.set_scroll_offset(-50.0);
         let dpi = 1.0;
-        s.clamp_scroll(5, 24.0 * dpi, 200.0 * dpi);
-        assert_eq!(s.list_scroll_offset(), 0.0);
+        s.interaction.list.clamp_scroll(5.0 * 24.0 * dpi, 200.0 * dpi);
+        assert_eq!(s.interaction.list_scroll_offset(), 0.0);
     }
 
     #[test]
@@ -1105,10 +949,10 @@ mod tests {
         let dpi = 1.0;
         let row_h = 24.0 * dpi;
         // 10 items at 24px row_h in 200px visible area: max = 10*24 - 200 = 40
-        s.interaction.list_scroll_offset = 999.0;
-        s.clamp_scroll(10, row_h, 200.0 * dpi);
+        s.interaction.list.set_scroll_offset(999.0);
+        s.interaction.list.clamp_scroll(10.0 * row_h, 200.0 * dpi);
         let expected_max = (10.0 * row_h - 200.0 * dpi).max(0.0);
-        assert_eq!(s.list_scroll_offset(), expected_max);
+        assert_eq!(s.interaction.list_scroll_offset(), expected_max);
     }
 
     // ── Hover state machine tests ──
@@ -1436,8 +1280,6 @@ mod tests {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 250.0,
             screen_h: 600.0, // 250 < 220+100
             header_layout: SidebarHeaderLayout::Inline,
@@ -1456,8 +1298,6 @@ mod tests {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let mut s = SidebarState::new(&cfg);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 500.0,
             screen_h: 600.0, // 500 >= 220+100
             header_layout: SidebarHeaderLayout::Inline,
@@ -1477,8 +1317,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::HoverPeek);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 250.0,
             screen_h: 600.0, // narrow window
             header_layout: SidebarHeaderLayout::Inline,
@@ -1501,8 +1339,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1541,8 +1377,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1580,8 +1414,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1619,8 +1451,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1653,8 +1483,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1695,7 +1523,7 @@ mod tests {
         let cfg = SidebarConfig { pinned: true, width: 220.0 };
         let p = SidebarInteraction::new(&cfg);
         assert_eq!(p.hover.visibility, Visibility::Pinned);
-        assert_eq!(p.list_scroll_offset, 0.0);
+        assert_eq!(p.list_scroll_offset(), 0.0);
         assert!(!p.hover.suppress_hover_enter);
     }
 
@@ -1765,8 +1593,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1800,8 +1626,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1833,8 +1657,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1868,8 +1690,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 400.0, // increased screen height to fit the menu
             header_layout: SidebarHeaderLayout::Inline,
@@ -1902,8 +1722,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -1970,8 +1788,6 @@ mod tests {
         let mut s = SidebarState::new(&cfg);
         s.set_visibility(Visibility::Pinned);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 1200.0,
             screen_h: 800.0,
             header_layout: SidebarHeaderLayout::Inline,
@@ -2011,8 +1827,6 @@ mod tests {
             let metrics =
                 crate::settings::UiMetrics::from_settings(&crate::settings::Settings::new(), dpi);
             let input = SidebarInput {
-                tabs: &[],
-                active_index: None,
                 screen_w: 1200.0 * dpi,
                 screen_h: 600.0 * dpi,
                 header_layout: SidebarHeaderLayout::Fullscreen,
@@ -2051,8 +1865,6 @@ mod tests {
                 let mut state = SidebarState::new(&cfg);
                 state.update_layout(
                     &SidebarInput {
-                        tabs: &[],
-                        active_index: None,
                         screen_w: 1200.0 * dpi,
                         screen_h: 600.0 * dpi,
                         header_layout: SidebarHeaderLayout::Inline,
@@ -2089,8 +1901,6 @@ mod tests {
                 );
                 let mut state = SidebarState::new(&cfg);
                 let input = SidebarInput {
-                    tabs: &[],
-                    active_index: None,
                     screen_w: 1200.0 * dpi,
                     screen_h: 600.0 * dpi,
                     header_layout: SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 },
@@ -2136,8 +1946,6 @@ mod tests {
         let cfg = SidebarConfig::new_default();
         let (mut state, metrics) = laid_out_sidebar_state(1.0);
         let mut input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 250.0,
             screen_h: 600.0,
             header_layout: SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 },
@@ -2156,8 +1964,6 @@ mod tests {
         let (mut state, metrics) = laid_out_sidebar_state(1.0);
         state.set_visibility(Visibility::HoverPeek);
         let input = SidebarInput {
-            tabs: &[],
-            active_index: None,
             screen_w: 250.0,
             screen_h: 600.0,
             header_layout: SidebarHeaderLayout::TitleBar { toggle_left_logical: 72.0 },

@@ -1,17 +1,82 @@
 //! Sidebar visibility, animation timing, and cross-frame scrolling.
 
-use super::types::{SidebarConfig, Visibility};
+use super::types::{SidebarAction, SidebarConfig, SidebarKey, Visibility};
+use crate::widgets::list::{ListStyle, ListWidget, Orientation};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SidebarInteraction {
     pub hover: SidebarHoverState,
-    pub list_scroll_offset: f32,
+    pub(super) list: ListWidget,
+    pub(super) tab_order: Vec<usize>,
+}
+
+impl Default for SidebarInteraction {
+    fn default() -> Self {
+        Self {
+            hover: SidebarHoverState::default(),
+            tab_order: Vec::new(),
+            list: ListWidget::new(ListStyle::default(), Orientation::Vertical).select_on_press(),
+        }
+    }
 }
 
 impl SidebarInteraction {
     pub fn new(cfg: &SidebarConfig) -> Self {
-        Self { hover: SidebarHoverState::new(cfg), list_scroll_offset: 0.0 }
+        Self { hover: SidebarHoverState::new(cfg), ..Self::default() }
+    }
+
+    pub fn on_scroll(&mut self, delta: f32, total_tabs: usize, dpi: f32) {
+        const INITIAL_VIEWPORT_HEIGHT: f32 = 400.0;
+        let list_height = self.list.rect().h;
+        let visible = if list_height > 0.0 { list_height } else { INITIAL_VIEWPORT_HEIGHT * dpi };
+        self.list.scroll_by(delta, total_tabs as f32 * crate::constants::ROW_HEIGHT * dpi, visible);
+    }
+
+    pub fn pressed_workspace_index(&self) -> Option<usize> {
+        self.tab_order.get(self.list.pressed_close_index()?).copied()
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.list.cancel_press();
+    }
+
+    pub fn set_visibility(&mut self, visibility: Visibility) {
+        self.hover.visibility = visibility;
+        if matches!(visibility, Visibility::Hidden | Visibility::Pinned) {
+            self.hover.hover_peek_start = None;
+            self.hover.hover_peek_leave_start = None;
+        }
+    }
+
+    pub fn on_key(&mut self, key: SidebarKey, config: &mut SidebarConfig) -> Option<SidebarAction> {
+        match key {
+            SidebarKey::TogglePin => {
+                config.pinned = !config.pinned;
+                self.set_visibility(if config.pinned {
+                    Visibility::Pinned
+                } else {
+                    Visibility::Hidden
+                });
+                self.hover.suppress_hover_enter = !config.pinned;
+                Some(SidebarAction::TogglePin)
+            }
+            SidebarKey::Escape
+                if matches!(
+                    self.hover.visibility,
+                    Visibility::HoverPeek | Visibility::HoverPeekFadingOut
+                ) =>
+            {
+                self.set_visibility(Visibility::Hidden);
+                self.hover.hover_leave_at = None;
+                Some(SidebarAction::PersistConfig)
+            }
+            SidebarKey::Escape => None,
+        }
+    }
+
+    pub fn list_scroll_offset(&self) -> f32 {
+        self.list.scroll_offset()
     }
 
     pub fn current_width(&self, cfg: &SidebarConfig, dpi: f32) -> f32 {

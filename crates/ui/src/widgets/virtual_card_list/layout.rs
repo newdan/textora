@@ -1,11 +1,9 @@
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 
 use crate::core::Rect;
-use crate::core::text_layout::wrap_text_to_lines;
-use crate::core::text_util::estimate_text_width_px;
 use crate::core::virtual_list::VirtualListCore;
 
-use super::CardInput;
+use super::{CARD_EXCERPT, CARD_TITLE, CardInput};
 
 pub const CARD_VERTICAL_GAP_LOGICAL: f32 = 4.0;
 pub const CARD_HORIZONTAL_PADDING_LOGICAL: f32 = 8.0;
@@ -13,13 +11,7 @@ pub const CARD_VERTICAL_PADDING_LOGICAL: f32 = 10.0;
 pub const CARD_ICON_SLOT_SIZE_LOGICAL: f32 = 18.0;
 pub const CARD_ICON_GLYPH_SIZE_LOGICAL: f32 = 14.0;
 pub const CARD_ICON_GAP_LOGICAL: f32 = 6.0;
-pub const CARD_TITLE_FONT_SIZE_LOGICAL: f32 = 15.0;
-pub const CARD_EXCERPT_FONT_SIZE_LOGICAL: f32 = 13.0;
 pub const CARD_METADATA_FONT_SIZE_LOGICAL: f32 = 12.0;
-pub const CARD_TITLE_LINE_HEIGHT_LOGICAL: f32 = 20.0;
-pub const CARD_EXCERPT_LINE_HEIGHT_LOGICAL: f32 = 18.0;
-pub const CARD_TITLE_MAX_LINES: usize = 2;
-pub const CARD_EXCERPT_MAX_LINES: usize = 2;
 pub const CARD_CORNER_RADIUS_LOGICAL: f32 = 8.0;
 pub const CARD_METADATA_GAP_LOGICAL: f32 = 8.0;
 pub const VIRTUAL_CARD_OVERSCAN_COUNT: usize = 2;
@@ -56,30 +48,35 @@ pub struct CardGeometry {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VirtualCardListLayout {
-    pub viewport_rect: Rect,
     pub card_count: usize,
-    pub visible_range: Range<usize>,
-    pub content_height_px: f32,
+    viewport: VirtualListCore,
     card_placements: Vec<CardPlacement>,
-    scroll_offset_px: f32,
     dpi: f32,
+}
+
+impl Deref for VirtualCardListLayout {
+    type Target = VirtualListCore;
+    fn deref(&self) -> &VirtualListCore {
+        &self.viewport
+    }
+}
+
+impl DerefMut for VirtualCardListLayout {
+    fn deref_mut(&mut self) -> &mut VirtualListCore {
+        &mut self.viewport
+    }
 }
 
 impl VirtualCardListLayout {
     pub fn card_geometry(&self, index: usize) -> CardGeometry {
         debug_assert!(index < self.card_count, "card geometry requires an in-range card index");
         let placement = self.card_placements[index];
-        let card_rect = Rect::new(
-            self.viewport_rect.x,
-            self.viewport_rect.y + placement.top_px - self.scroll_offset_px,
-            self.viewport_rect.w,
-            placement.height_px,
-        );
+        let card_rect = self.viewport.row_rect(placement.span());
         let horizontal_padding = CARD_HORIZONTAL_PADDING_LOGICAL * self.dpi;
         let vertical_padding = CARD_VERTICAL_PADDING_LOGICAL * self.dpi;
         let icon_size = CARD_ICON_SLOT_SIZE_LOGICAL * self.dpi;
-        let title_line_height = CARD_TITLE_LINE_HEIGHT_LOGICAL * self.dpi;
-        let title_font_size = CARD_TITLE_FONT_SIZE_LOGICAL * self.dpi;
+        let title_line_height = CARD_TITLE.line_height * self.dpi;
+        let title_font_size = CARD_TITLE.font_size * self.dpi;
         let title_y = card_rect.y + vertical_padding;
         let title_glyph_center_y = title_y + title_font_size * 0.5;
         let icon_rect = Rect::new(
@@ -100,9 +97,9 @@ impl VirtualCardListLayout {
         } else {
             Rect::ZERO
         };
-        let excerpt_font_size = CARD_EXCERPT_FONT_SIZE_LOGICAL * self.dpi;
+        let excerpt_font_size = CARD_EXCERPT.font_size * self.dpi;
         let metadata_font_size = CARD_METADATA_FONT_SIZE_LOGICAL * self.dpi;
-        let excerpt_line_height = CARD_EXCERPT_LINE_HEIGHT_LOGICAL * self.dpi;
+        let excerpt_line_height = CARD_EXCERPT.line_height * self.dpi;
         let title_height = title_line_height * placement.title_line_count as f32;
         let excerpt_height = excerpt_line_height * placement.excerpt_line_count as f32;
         let excerpt_y = title_y
@@ -153,42 +150,39 @@ impl CardPlacement {
 }
 
 impl VirtualCardListLayout {
-    fn viewport(&self) -> VirtualListCore {
-        VirtualListCore::new(self.scroll_offset_px..self.scroll_offset_px + self.viewport_rect.h)
-    }
-
     pub(super) fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.viewport_rect.contains(x, y) {
-            return None;
-        }
-        self.viewport().row_at(
-            &self.card_placements,
-            CardPlacement::span,
-            y - self.viewport_rect.y + self.scroll_offset_px,
-        )
+        self.viewport.hit(x, y, &self.card_placements, CardPlacement::span)
     }
 
-    pub(super) fn update_viewport(&mut self, rect: Rect, offset: f32) {
-        self.viewport_rect = rect;
-        self.scroll_offset_px =
-            VirtualListCore::clamp_scroll(offset, self.content_height_px, rect.h);
-        self.visible_range = self.viewport().intersecting_rows(
+    pub(super) fn reveal(&mut self, index: usize) -> Option<f32> {
+        let span = self.card_placements.get(index)?.span();
+        if let Some(offset) = self.viewport.revealed(span) {
+            self.update_viewport(self.viewport_rect, offset);
+        }
+        Some(self.viewport.offset())
+    }
+
+    pub(super) fn update_viewport(&mut self, rect: Rect, offset: f32) -> f32 {
+        self.viewport.update(
+            rect,
+            offset,
+            self.card_placements.last().map_or(0.0, |last| last.span().end),
             &self.card_placements,
             CardPlacement::span,
             VIRTUAL_CARD_OVERSCAN_COUNT,
         );
+        self.viewport.offset()
     }
 
     pub(super) fn layout(&mut self, cards: &[CardInput], rect: Rect, offset: f32, dpi: f32) -> f32 {
         if self.card_count != cards.len() || self.viewport_rect.w != rect.w || self.dpi != dpi {
             self.card_placements = build_card_placements(cards, rect.w, dpi);
-            self.content_height_px =
-                self.card_placements.last().map_or(0.0, |last| last.span().end);
             self.card_count = cards.len();
             self.dpi = dpi;
+        } else if rect == self.viewport_rect && offset == self.offset() {
+            return offset;
         }
-        self.update_viewport(rect, offset);
-        self.scroll_offset_px
+        self.update_viewport(rect, offset)
     }
 }
 
@@ -212,21 +206,10 @@ fn build_card_placements(cards: &[CardInput], card_width_px: f32, dpi: f32) -> V
     cards
         .iter()
         .map(|card| {
-            let title_line_count = card_text_lines(
-                &card.title,
-                card_title_width_px(card_width_px, card.closable, dpi),
-                CARD_TITLE_FONT_SIZE_LOGICAL * dpi,
-                CARD_TITLE_MAX_LINES,
-            )
-            .len()
-            .max(1);
-            let excerpt_line_count = card_text_lines(
-                &card.excerpt,
-                secondary_text_width_px,
-                CARD_EXCERPT_FONT_SIZE_LOGICAL * dpi,
-                CARD_EXCERPT_MAX_LINES,
-            )
-            .len();
+            let title_width = card_title_width_px(card_width_px, card.closable, dpi);
+            let title_line_count = CARD_TITLE.lines(&card.title, title_width, dpi).len().max(1);
+            let excerpt_line_count =
+                CARD_EXCERPT.lines(&card.excerpt, secondary_text_width_px, dpi).len();
             let height_px = card_height_px(title_line_count, excerpt_line_count, dpi);
             let placement = CardPlacement {
                 top_px: next_card_top_px,
@@ -252,8 +235,8 @@ fn card_title_width_px(card_width_px: f32, closable: bool, dpi: f32) -> f32 {
 }
 
 fn card_height_px(title_line_count: usize, excerpt_line_count: usize, dpi: f32) -> f32 {
-    let title_height_px = title_line_count as f32 * CARD_TITLE_LINE_HEIGHT_LOGICAL * dpi;
-    let excerpt_height_px = excerpt_line_count as f32 * CARD_EXCERPT_LINE_HEIGHT_LOGICAL * dpi;
+    let title_height_px = title_line_count as f32 * CARD_TITLE.line_height * dpi;
+    let excerpt_height_px = excerpt_line_count as f32 * CARD_EXCERPT.line_height * dpi;
     let text_section_gap_px =
         usize::from(excerpt_line_count > 0) as f32 * CARD_TEXT_SECTION_GAP_LOGICAL * dpi;
 
@@ -263,17 +246,6 @@ fn card_height_px(title_line_count: usize, excerpt_line_count: usize, dpi: f32) 
         + excerpt_height_px
         + CARD_CONTENT_METADATA_GAP_LOGICAL * dpi
         + CARD_METADATA_FONT_SIZE_LOGICAL * dpi
-}
-
-pub(super) fn card_text_lines(
-    text: &str,
-    max_width_px: f32,
-    font_size_px: f32,
-    max_lines: usize,
-) -> Vec<String> {
-    wrap_text_to_lines(text, max_width_px, max_lines, |candidate| {
-        estimate_text_width_px(candidate, font_size_px)
-    })
 }
 
 #[cfg(test)]
@@ -308,16 +280,10 @@ mod tests {
                     Rect::new(0.0, 0.0, CARD_WIDTH_LOGICAL * dpi, VIEWPORT_HEIGHT_LOGICAL * dpi);
                 let layout = build_virtual_card_layout(&[input], viewport, 0.0, dpi);
                 let geometry = layout.card_geometry(0);
-                let title_lines = card_text_lines(
-                    title,
-                    geometry.title_rect.w,
-                    CARD_TITLE_FONT_SIZE_LOGICAL * dpi,
-                    CARD_TITLE_MAX_LINES,
-                );
+                let title_lines = CARD_TITLE.lines(title, geometry.title_rect.w, dpi);
                 let expected_line_count = if closable { 2 } else { 1 };
                 assert_eq!(title_lines.len(), expected_line_count);
-                let painted_title_height =
-                    title_lines.len() as f32 * CARD_TITLE_LINE_HEIGHT_LOGICAL * dpi;
+                let painted_title_height = title_lines.len() as f32 * CARD_TITLE.line_height * dpi;
 
                 assert_eq!(geometry.title_rect.h, painted_title_height);
                 assert!(
@@ -336,8 +302,8 @@ mod tests {
         let geometry = layout.card_geometry(0);
 
         assert_eq!(geometry.card_rect.h, card_height_px(1, 1, 1.0));
-        assert_eq!(geometry.title_rect.h, CARD_TITLE_LINE_HEIGHT_LOGICAL);
-        assert_eq!(geometry.excerpt_rect.h, CARD_EXCERPT_LINE_HEIGHT_LOGICAL);
+        assert_eq!(geometry.title_rect.h, CARD_TITLE.line_height);
+        assert_eq!(geometry.excerpt_rect.h, CARD_EXCERPT.line_height);
         assert!(geometry.excerpt_rect.bottom() < geometry.metadata_rect.top());
     }
 
@@ -360,7 +326,7 @@ mod tests {
             build_virtual_card_layout(&cards, Rect::new(20.0, 30.0, 300.0, 500.0), 0.0, 1.0);
         let geometry = layout.card_geometry(0);
         let icon_center_y = geometry.icon_rect.y + geometry.icon_rect.h * 0.5;
-        let title_glyph_center_y = geometry.title_rect.y + CARD_TITLE_FONT_SIZE_LOGICAL * 0.5;
+        let title_glyph_center_y = geometry.title_rect.y + CARD_TITLE.font_size * 0.5;
 
         assert_eq!(icon_center_y, title_glyph_center_y);
     }

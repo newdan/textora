@@ -97,9 +97,7 @@ impl SidebarHeaderLayout {
     }
 }
 
-pub(crate) struct SidebarInput<'a> {
-    pub tabs: &'a [TabInfo],
-    pub active_index: Option<usize>,
+pub(crate) struct SidebarInput {
     pub screen_w: f32,
     pub screen_h: f32,
     pub header_layout: SidebarHeaderLayout,

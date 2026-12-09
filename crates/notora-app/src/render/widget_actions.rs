@@ -26,6 +26,15 @@ use super::{
 const CARD_LOAD_MORE_THRESHOLD_LOGICAL: f32 = 160.0;
 
 impl NotoraShell {
+    pub(super) fn card_scroll_action(&self, offset_px: f32) -> NotoraAction {
+        let layout = self.card_list.layout();
+        let remaining_px = layout.content_height_px - offset_px - layout.viewport_rect.h;
+        NotoraAction::CardListScrolled {
+            offset_px,
+            near_end: remaining_px <= CARD_LOAD_MORE_THRESHOLD_LOGICAL,
+        }
+    }
+
     pub fn translate_widget_action(&self, action: &WidgetAction) -> Option<NotoraAction> {
         match action {
             WidgetAction::Control(ControlAction::TextCommitted {
@@ -134,14 +143,7 @@ impl NotoraShell {
             }
             WidgetAction::VirtualCardList(VirtualCardListAction::ScrollOffsetChanged(
                 offset_px,
-            )) => {
-                let layout = self.card_list.layout();
-                let remaining_px = layout.content_height_px - (*offset_px + layout.viewport_rect.h);
-                Some(NotoraAction::CardListScrolled {
-                    offset_px: *offset_px,
-                    near_end: remaining_px <= CARD_LOAD_MORE_THRESHOLD_LOGICAL,
-                })
-            }
+            )) => Some(self.card_scroll_action(*offset_px)),
             WidgetAction::Control(ui::core::widget::ControlAction::Activated { id })
                 if *id == SETTINGS_BUTTON_ID =>
             {

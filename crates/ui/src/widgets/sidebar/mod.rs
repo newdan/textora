@@ -10,7 +10,7 @@ pub mod types;
 pub use menu::{build_new_document_menu, build_settings_menu};
 pub use persistent::{SidebarHoverState, SidebarInteraction};
 pub(crate) use state::SidebarState;
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use types::SidebarInput;
 pub use types::{
     NewDocumentKind, SidebarAction, SidebarConfig, SidebarHeaderLayout, SidebarHoverButton,
@@ -24,9 +24,7 @@ use std::any::Any;
 
 use crate::core::widget::{ControlAction, WidgetAction, WidgetId};
 use crate::core::{Event, EventCtx, KeyCode, LayoutCtx, MouseButton, PaintCtx, Rect, Widget};
-use crate::widgets::list::{
-    ListAction, ListItem, ListItemIndicator, ListItemKind, ListStyle, ListWidget, Orientation,
-};
+use crate::widgets::list::{ListAction, ListItem, ListItemIndicator, ListStyle};
 use crate::widgets::split_button::{SplitButtonInput, SplitButtonWidget};
 
 const SIDEBAR_SLIDE_DURATION_SECONDS: f32 = 0.15;
@@ -41,47 +39,29 @@ pub enum SidebarPopupKind {
 }
 
 pub struct SidebarWidget {
-    pub(crate) rect: Rect,
     pub(crate) state: SidebarState,
     pub(crate) cfg: SidebarConfig,
 
     // ── 子 widget ──
-    pub(crate) list: ListWidget,
     new_document_button: SplitButtonWidget,
 
     // ── 外部注入数据 ──
-    pub(crate) tabs: Vec<crate::tab_bar::TabInfo>,
-    pub(crate) active_index: Option<usize>,
-    /// sorted_index → original_workspace_index mapping (for SwitchTab after pin sort)
-    tab_index_map: Vec<usize>,
     pub(crate) header_layout: SidebarHeaderLayout,
     pub(crate) screen_w: f32,
     pub(crate) screen_h: f32,
     pub metrics: crate::settings::UiMetrics,
 
-    // ── 脏检查缓存 ──
-    pub(crate) list_items: Vec<ListItem>,
-    pub(crate) list_items_dirty: bool,
     pub(crate) settings_input: types::SidebarSettingsInput,
 }
 
 fn make_style_from_theme(theme: &crate::theme::Theme) -> ListStyle {
-    let application = theme.application_theme();
     ListStyle {
         row_h_logical: crate::constants::ROW_HEIGHT,
-        item_w_logical: 0.0,
-        pad_x_logical: theme.control_metrics().horizontal_padding_logical,
-        pad_y_logical: 0.0,
         font_size_logical: crate::constants::TITLE_FONT_SIZE,
-        bg: [0.0, 0.0, 0.0, 0.0], // 透明：sidebar 主背景已铺好
-        item_active_bg: application.navigation_selected_surface,
-        item_hover_bg: application.navigation_hover_surface,
-        item_fg: application.text_primary,
-        item_active_fg: application.navigation_selected_text,
-        item_hover_fg: application.text_primary,
-        item_accent: application.accent,
-        separator: application.strong_border,
+        bg: [0.0; 4], // 侧栏已绘制背景。
+        separator: theme.application_theme().strong_border,
         indicator_color: theme.editor.foreground,
+        ..ListStyle::from_theme(theme)
     }
 }
 
@@ -90,25 +70,6 @@ impl SidebarWidget {
         let mut cfg = cfg;
         cfg.clamp_width();
         let state = SidebarState::new(&cfg);
-        let list = ListWidget::new(
-            ListStyle {
-                row_h_logical: crate::constants::ROW_HEIGHT,
-                item_w_logical: 0.0,
-                pad_x_logical: 12.0,
-                pad_y_logical: 0.0,
-                font_size_logical: crate::constants::TITLE_FONT_SIZE,
-                bg: [0.0; 4],
-                item_active_bg: [0.0; 4],
-                item_hover_bg: [0.0; 4],
-                item_fg: [0.0; 4],
-                item_active_fg: [0.0; 4],
-                item_hover_fg: [0.0; 4],
-                item_accent: [0.0; 4],
-                separator: [0.0; 4],
-                indicator_color: [0.0; 4],
-            },
-            Orientation::Vertical,
-        );
         let mut new_document_button = SplitButtonWidget::new();
         new_document_button.set_presentation(crate::split_button::SplitButtonPresentation::Toolbar);
         new_document_button.set_action_ids(NEW_DOCUMENT_BUTTON_ID, NEW_DOCUMENT_MENU_BUTTON_ID);
@@ -116,19 +77,12 @@ impl SidebarWidget {
         new_document_button
             .set_input(SplitButtonInput { label: "新建".to_owned(), enabled: true });
         Self {
-            rect: Rect::ZERO,
             state,
             cfg,
-            list,
             new_document_button,
-            tabs: Vec::new(),
-            active_index: None,
-            tab_index_map: Vec::new(),
             header_layout: SidebarHeaderLayout::Inline,
             screen_w: 800.0,
             screen_h: 600.0,
-            list_items: Vec::new(),
-            list_items_dirty: true,
             metrics,
             settings_input: types::SidebarSettingsInput::default(),
         }
@@ -136,41 +90,61 @@ impl SidebarWidget {
 
     /// 唯一输入入口：从 `SidebarWidgetInput` 更新所有 per-frame 数据。
     pub fn set_input(&mut self, input: types::SidebarWidgetInput) {
-        let types::SidebarWidgetInput {
-            tabs,
-            active_index,
-            header_layout,
-            screen_size_px,
-            metrics,
-            settings,
-        } = input;
+        self.set_tabs(input.tabs, input.active_index);
+        self.header_layout = input.header_layout;
+        (self.screen_w, self.screen_h) = input.screen_size_px;
+        self.metrics = input.metrics;
+        self.settings_input = input.settings;
+    }
 
-        let mut indexed: Vec<(usize, crate::tab_bar::TabInfo)> =
-            tabs.into_iter().enumerate().collect();
-        indexed.sort_by_key(|(_, tab)| !tab.pinned);
-        let new_active = active_index
-            .and_then(|active| indexed.iter().position(|(original, _)| *original == active));
-        let new_tab_index_map: Vec<usize> = indexed.iter().map(|(original, _)| *original).collect();
-        let new_tabs: Vec<crate::tab_bar::TabInfo> =
-            indexed.into_iter().map(|(_, tab)| tab).collect();
-
-        let tabs_changed = new_tabs.len() != self.tabs.len()
-            || new_active != self.active_index
-            || new_tabs.iter().zip(self.tabs.iter()).any(|(a, b)| {
-                a.title != b.title || a.is_dirty != b.is_dirty || a.pinned != b.pinned
-            });
-        if tabs_changed {
-            self.list_items_dirty = true;
+    fn set_tabs(&mut self, mut tabs: Vec<crate::tab_bar::TabInfo>, active_index: Option<usize>) {
+        let interaction = &mut self.state.interaction;
+        let order = &mut interaction.tab_order;
+        let list = &mut interaction.list;
+        let pressed = list
+            .pressed_close_index()
+            .and_then(|i| order.get(i).copied().map(|workspace| (i, workspace)));
+        order.clear();
+        for pinned in [true, false] {
+            order.extend(
+                tabs.iter().enumerate().filter_map(|(i, tab)| (tab.pinned == pinned).then_some(i)),
+            );
         }
-
-        self.active_index = new_active;
-        self.tab_index_map = new_tab_index_map;
-        self.tabs = new_tabs;
-        self.header_layout = header_layout;
-        self.screen_w = screen_size_px.0;
-        self.screen_h = screen_size_px.1;
-        self.metrics = metrics;
-        self.settings_input = settings;
+        if let Some((i, previous)) = pressed
+            && (order.get(i) != Some(&previous) || tabs[previous].pinned)
+        {
+            list.cancel_press();
+        }
+        list.set_active(active_index.and_then(|active| order.iter().position(|&i| i == active)));
+        let items = list.items();
+        if tabs.len() != items.len()
+            || order.iter().zip(items).any(|(index, item)| {
+                let tab = &tabs[*index];
+                tab.title != item.label
+                    || tab.pinned != item.pinned
+                    || tab.is_dirty != (item.indicator == ListItemIndicator::Dot)
+            })
+        {
+            list.set_items(
+                order
+                    .iter()
+                    .map(|index| {
+                        let tab = &mut tabs[*index];
+                        ListItem {
+                            label: std::mem::take(&mut tab.title),
+                            indicator: if tab.is_dirty {
+                                ListItemIndicator::Dot
+                            } else {
+                                ListItemIndicator::None
+                            },
+                            pinned: tab.pinned,
+                            closeable: !tab.pinned,
+                            ..ListItem::default()
+                        }
+                    })
+                    .collect(),
+            );
+        }
     }
 
     pub fn interaction(&self) -> &SidebarInteraction {
@@ -183,6 +157,7 @@ impl SidebarWidget {
 
     /// Move only the cross-frame state. The Dock recreates local hit geometry.
     pub fn take_interaction(&mut self) -> SidebarInteraction {
+        self.state.interaction.list.detach_layout();
         std::mem::take(&mut self.state.interaction)
     }
 
@@ -218,16 +193,12 @@ impl SidebarWidget {
         self.state.tick(now, &self.cfg, &self.metrics)
     }
 
-    pub fn on_mouse_move_for_hover(&mut self, px: f32, py: f32) {
-        self.state.on_mouse_move(px, py, self.screen_w, self.screen_h, &self.cfg, &self.metrics);
-    }
-
     pub fn on_key(&mut self, key: types::SidebarKey) -> Option<SidebarAction> {
         self.state.on_key(key, &mut self.cfg)
     }
 
     fn workspace_index(&self, sorted_index: usize) -> usize {
-        self.tab_index_map.get(sorted_index).copied().unwrap_or(sorted_index)
+        self.state.interaction.tab_order.get(sorted_index).copied().unwrap_or(sorted_index)
     }
 
     fn translate_list_action(&self, action: WidgetAction) -> Option<WidgetAction> {
@@ -293,7 +264,7 @@ impl SidebarWidget {
 
     /// 委托：滚动
     pub fn on_scroll(&mut self, delta_px: f32, total_tabs: usize) {
-        self.state.on_scroll(delta_px, total_tabs, &self.metrics);
+        self.state.interaction.on_scroll(delta_px, total_tabs, self.metrics.dpi);
     }
 
     /// 委托：是否可见
@@ -303,17 +274,17 @@ impl SidebarWidget {
 
     /// 委托：hover 索引
     pub fn hovered_index(&self) -> Option<usize> {
-        self.state.hovered_index()
+        self.state.interaction.list.hovered_index()
     }
 
     /// 委托：设置 hover 索引
     pub fn set_hovered_index(&mut self, idx: Option<usize>) {
-        self.state.set_hovered_index(idx);
+        self.state.interaction.list.set_hovered_index(idx);
     }
 
     /// 委托：列表滚动偏移
     pub fn list_scroll_offset(&self) -> f32 {
-        self.state.list_scroll_offset()
+        self.state.interaction.list_scroll_offset()
     }
 
     /// 委托：命中测试（公开）
@@ -357,72 +328,29 @@ impl SidebarWidget {
         );
         self.new_document_button.set_menu_open(false);
     }
-
-    /// on_mouse_move（完整签名，兼容 events.rs）
-    pub fn on_mouse_move_full(&mut self, px: f32, py: f32, screen_w: f32, screen_h: f32) {
-        self.state.on_mouse_move(px, py, screen_w, screen_h, &self.cfg, &self.metrics);
-    }
 }
 
 impl Widget for SidebarWidget {
-    fn set_rect(&mut self, rect: Rect, ctx: &mut LayoutCtx) {
-        self.rect = Rect::new(0.0, 0.0, rect.w, rect.h);
+    fn set_rect(&mut self, _rect: Rect, ctx: &mut LayoutCtx) {
         self.cfg.clamp_width();
         let input = types::SidebarInput {
-            tabs: &self.tabs,
-            active_index: self.active_index,
             screen_w: self.screen_w,
             screen_h: self.screen_h,
             header_layout: self.header_layout,
             content_top: 0.0,
         };
         // 动画只改变绘制位置与透明度，保持按钮和列表内容的布局宽度。
-        self.state.update_layout(&input, &self.cfg, &self.metrics);
-
-        // list 子 widget 的矩形 = list_clip
-        let list_rect = self.state.current_layout().map(|l| l.list_clip).unwrap_or(Rect::ZERO);
-        let new_document_rect = self
-            .state
-            .current_layout()
-            .map(|layout| {
-                Rect::new(
-                    layout.new_btn_rect.x,
-                    layout.new_btn_rect.y,
-                    (layout.new_menu_btn_rect.right() - layout.new_btn_rect.x).max(0.0),
-                    layout.new_btn_rect.h,
-                )
-            })
-            .unwrap_or(Rect::ZERO);
-
-        // 把 theme 颜色灌进 list style
-        self.list.set_style(make_style_from_theme(ctx.theme));
-
-        // items：tab → ListItem（脏检查：仅在 tabs 变化时重建并推入 list widget）
-        if self.list_items_dirty {
-            self.list_items = self
-                .tabs
-                .iter()
-                .map(|t| ListItem {
-                    label: t.title.clone(),
-                    kind: ListItemKind::Normal,
-                    icon: None,
-                    indicator: if t.is_dirty {
-                        ListItemIndicator::Dot
-                    } else {
-                        ListItemIndicator::None
-                    },
-                    pinned: t.pinned,
-                    extra_label: None,
-                    is_active: false,
-                    closeable: !t.pinned,
-                })
-                .collect();
-            self.list_items_dirty = false;
-            self.list.set_items(self.list_items.clone());
-        }
-        self.list.set_active(self.active_index);
-        self.list.set_scroll_offset(self.list_scroll_offset());
-        self.list.set_rect(list_rect, ctx);
+        let layout = self.state.update_layout(&input, &self.cfg, &self.metrics);
+        let list_rect = layout.list_clip;
+        let new_document_rect = Rect::new(
+            layout.new_btn_rect.x,
+            layout.new_btn_rect.y,
+            (layout.new_menu_btn_rect.right() - layout.new_btn_rect.x).max(0.0),
+            layout.new_btn_rect.h,
+        );
+        let list = &mut self.state.interaction.list;
+        list.set_style(make_style_from_theme(ctx.theme));
+        list.set_rect(list_rect, ctx);
         self.new_document_button.set_rect(new_document_rect, ctx);
     }
 
@@ -453,7 +381,7 @@ impl Widget for SidebarWidget {
                 panel_ctx.global_alpha *= alpha;
                 self.state.paint_panel(panel_ctx);
                 self.new_document_button.paint(panel_ctx);
-                self.list.paint(panel_ctx);
+                self.state.interaction.list.paint(panel_ctx);
             });
         }
 
@@ -488,11 +416,15 @@ impl Widget for SidebarWidget {
     fn is_capturing(&self) -> bool {
         self.state.open_menu().is_some()
             || self.new_document_button.is_capturing()
-            || self.list.is_capturing()
+            || self.state.interaction.list.is_capturing()
     }
 
     fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
         match ev {
+            Event::PointerLeave | Event::InteractionCancel => {
+                let button = self.new_document_button.on_event(ev, ctx);
+                self.state.interaction.list.on_event(ev, ctx).or(button)
+            }
             // MouseMove: dragging, hover, and prevent editor fallthrough
             Event::MouseMove { px, py } => {
                 // Track menu hover when popup menu is open
@@ -511,12 +443,7 @@ impl Widget for SidebarWidget {
                 );
                 let new_document_action = self.new_document_button.on_event(ev, ctx);
                 // Delegate hover to list widget; capture whether list hover changed
-                let list_hover_changed = if let Some(_layout) = self.state.current_layout() {
-                    self.list.set_scroll_offset(self.list_scroll_offset());
-                    self.list.on_event(ev, ctx).is_some()
-                } else {
-                    false
-                };
+                let list_hover_changed = self.state.interaction.list.on_event(ev, ctx).is_some();
 
                 // Cursor hint: Pointer for interactive elements, Default elsewhere.
                 // Guard: only set when mouse is inside this widget.
@@ -526,8 +453,8 @@ impl Widget for SidebarWidget {
                     .map(|l| l.bg_rect.contains(*px, *py) || l.menu_btn_rect.contains(*px, *py))
                     .unwrap_or(false);
                 if inside_sidebar {
-                    if self.state.hit_test_px(*px, *py, &self.metrics).is_some()
-                        || self.list.hit_close_btn(*px, *py, ctx.dpi).is_some()
+                    if self.state.hovered_button != SidebarHoverButton::None
+                        || self.state.interaction.list.hit_close_btn(*px, *py, ctx.dpi).is_some()
                     {
                         ctx.cursor_hint = Some(winit::window::CursorIcon::Pointer);
                     } else {
@@ -557,18 +484,14 @@ impl Widget for SidebarWidget {
             }
             Event::MouseDown { px, py, button } if *button == MouseButton::Right => {
                 // Right-click: hit test for context menu
-                if self.state.open_menu().is_some() {
-                    self.state.set_open_menu(None);
-                }
+                self.set_open_menu(None);
 
-                if self.state.current_layout().is_some()
-                    && let Some(action) = self.list.on_event(ev, ctx)
-                {
+                if let Some(action) = self.state.interaction.list.on_event(ev, ctx) {
                     return self.translate_list_action(action);
                 }
 
                 // Check the sidebar toggle
-                if let Some(action) = self.state.hit_test_px(*px, *py, &self.metrics)
+                if let Some(action) = self.hit_test_px(*px, *py)
                     && action == SidebarAction::TogglePin
                 {
                     return Some(WidgetAction::Sidebar(SidebarAction::TogglePin));
@@ -581,13 +504,11 @@ impl Widget for SidebarWidget {
 
                 // 0) If settings menu is open, dispatch clicks to it
                 if self.state.open_menu().is_some() {
-                    if let Some(action) = self.state.dispatch_menu_click(px, py, &self.metrics) {
-                        self.new_document_button.set_menu_open(false);
+                    if let Some(action) = self.dispatch_menu_click(px, py) {
                         return Some(WidgetAction::Sidebar(action));
                     }
                     // Click outside menu: dismiss
-                    self.state.set_open_menu(None);
-                    self.new_document_button.set_menu_open(false);
+                    self.set_open_menu(None);
                     return None;
                 }
 
@@ -596,34 +517,22 @@ impl Widget for SidebarWidget {
                 }
 
                 // 1) Hit test sidebar framework buttons (header/new/settings)
-                if let Some(action) = self.state.hit_test_px(px, py, &self.metrics) {
+                if let Some(action) = self.hit_test_px(px, py) {
                     return Some(WidgetAction::Sidebar(action));
                 }
 
-                if self.state.current_layout().is_some() {
-                    if self.list.hit_close_btn(px, py, ctx.dpi).is_some() {
-                        let action = self.list.on_event(ev, ctx)?;
-                        return self.translate_list_action(action);
-                    }
-                    if let Some(sorted_index) = self.list.hit_row(px, py, ctx.dpi) {
-                        return Some(WidgetAction::Sidebar(SidebarAction::SwitchTab(
-                            self.workspace_index(sorted_index),
-                        )));
-                    }
-                }
-
-                None
+                let action = self.state.interaction.list.on_event(ev, ctx)?;
+                self.translate_list_action(action)
             }
 
             Event::KeyDown(KeyCode::Escape, _) if self.state.open_menu().is_some() => {
-                self.state.set_open_menu(None);
-                self.new_document_button.set_menu_open(false);
+                self.set_open_menu(None);
                 Some(WidgetAction::Sidebar(SidebarAction::Hovered))
             }
 
             Event::MouseUp { .. } => {
-                if self.list.is_capturing() {
-                    let action = self.list.on_event(ev, ctx)?;
+                if self.state.interaction.list.is_capturing() {
+                    let action = self.state.interaction.list.on_event(ev, ctx)?;
                     return self.translate_list_action(action);
                 }
                 let action = self.new_document_button.on_event(ev, ctx)?;

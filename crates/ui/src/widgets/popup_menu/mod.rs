@@ -179,18 +179,7 @@ impl Widget for PopupMenuWidget {
                 if inside {
                     ctx.cursor_hint = Some(CursorIcon::Default);
                 }
-                self.hovered = if inside {
-                    self.menu
-                        .item_rects
-                        .iter()
-                        .enumerate()
-                        .find(|(index, r)| {
-                            r.contains(*px, *py) && self.menu.items[*index].is_selectable()
-                        })
-                        .map(|(i, _)| i)
-                } else {
-                    None
-                };
+                self.hovered = if inside { self.menu.hit_index_px(*px, *py) } else { None };
                 None
             }
             Event::PointerLeave | Event::InteractionCancel => {

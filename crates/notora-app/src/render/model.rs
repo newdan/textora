@@ -655,11 +655,7 @@ fn push_navigation_row(
         icon: Some(icon.to_owned()),
         depth,
         expansion: TreeRowExpansion::Leaf,
-        selection: if scope == *selected_scope {
-            TreeRowSelection::Selected
-        } else {
-            TreeRowSelection::Unselected
-        },
+        selection: TreeRowSelection::from(scope == *selected_scope),
         badge,
         tooltip: None,
         trailing_actions: Vec::new(),
@@ -686,11 +682,7 @@ fn push_workspace_navigation_row(
             (true, true) => TreeRowExpansion::Expanded,
             (true, false) => TreeRowExpansion::Collapsed,
         },
-        selection: if *selected_scope == NavigationScope::WorkspaceRoot {
-            TreeRowSelection::Selected
-        } else {
-            TreeRowSelection::Unselected
-        },
+        selection: TreeRowSelection::from(*selected_scope == NavigationScope::WorkspaceRoot),
         badge: None,
         tooltip: workspace_root.map(|root| root.display().to_string()),
         trailing_actions: Vec::new(),
@@ -748,11 +740,7 @@ fn push_navigation_directory_row(
             (true, true) => TreeRowExpansion::Expanded,
             (true, false) => TreeRowExpansion::Collapsed,
         },
-        selection: if scope == *selected_scope {
-            TreeRowSelection::Selected
-        } else {
-            TreeRowSelection::Unselected
-        },
+        selection: TreeRowSelection::from(scope == *selected_scope),
         badge,
         tooltip: None,
         trailing_actions: Vec::new(),

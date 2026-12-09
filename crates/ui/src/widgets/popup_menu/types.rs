@@ -349,16 +349,16 @@ impl PopupMenu {
         }
     }
 
+    pub(crate) fn hit_index_px(&self, px: f32, py: f32) -> Option<usize> {
+        self.item_rects
+            .iter()
+            .zip(&self.items)
+            .position(|(rect, item)| rect.contains(px, py) && item.is_selectable())
+    }
+
     /// Hit-test in px coordinates.
     pub fn hit_test_px(&self, px: f32, py: f32) -> Option<&PopupMenuAction> {
-        for (i, rect) in self.item_rects.iter().enumerate() {
-            if rect.contains(px, py)
-                && let Some(action) = self.items[i].selected_action()
-            {
-                return Some(action);
-            }
-        }
-        None
+        self.items[self.hit_index_px(px, py)?].command()
     }
 
     /// Paint the menu (called by PopupMenuWidget::paint).

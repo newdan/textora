@@ -260,11 +260,7 @@ impl NotoraShell {
                     timestamp: card.timestamp.clone(),
                     icon: card.icon.clone(),
                     tag_summary: card.tag_summary.clone(),
-                    selection: if model.selected_card == Some(card.identity) {
-                        CardSelection::Selected
-                    } else {
-                        CardSelection::Unselected
-                    },
+                    selection: CardSelection::from(model.selected_card == Some(card.identity)),
                     closable: card.closable,
                 }
             })
@@ -332,7 +328,7 @@ impl NotoraShell {
         self.navigation_tree.set_input(TreeListInput {
             rows: model.navigation_rows.as_ref().clone(),
             editor: model.navigation_editor.clone(),
-            scroll_offset_px: 0.0,
+            scroll_offset_px: self.navigation_tree.input().scroll_offset_px,
         });
     }
 

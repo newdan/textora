@@ -120,8 +120,7 @@ pub struct UiShell {
     dragging_sidebar: bool,
     sidebar_animating: bool,
     frames_rendered: u32,
-    sidebar_tabs: Vec<ui::tab_bar::TabInfo>,
-    sidebar_active_index: Option<usize>,
+    sidebar_tab_ids: Vec<TabId>,
     sidebar_header_layout: ui::sidebar::SidebarHeaderLayout,
     /// Phase 6: Tab bar 输入数据缓存。
     tab_input_tabs: Vec<ui::tab_bar::TabInfo>,
@@ -187,8 +186,7 @@ impl UiShell {
             dragging_sidebar: false,
             sidebar_animating: false,
             frames_rendered: 0,
-            sidebar_tabs: Vec::new(),
-            sidebar_active_index: None,
+            sidebar_tab_ids: Vec::new(),
             sidebar_header_layout: ui::sidebar::SidebarHeaderLayout::Inline,
             tab_input_tabs: Vec::new(),
             tab_input_active_index: None,
@@ -387,7 +385,8 @@ impl UiShell {
     }
 
     /// Phase 9：sidebar config 只读引用。
-    pub fn sidebar_cfg(&self) -> &ui::sidebar::SidebarConfig {
+    #[cfg(test)]
+    pub(crate) fn sidebar_cfg(&self) -> &ui::sidebar::SidebarConfig {
         &self.sidebar_config
     }
 
@@ -423,19 +422,25 @@ impl UiShell {
     }
 
     fn sidebar_interaction_mut(&mut self) -> &mut ui::sidebar::SidebarInteraction {
-        if let Some(interaction) = &mut self.detached_sidebar {
-            return interaction;
-        }
-        self.dock
-            .children
-            .iter_mut()
-            .find_map(|child| child.widget.as_any_mut().downcast_mut::<SidebarWidget>())
-            .expect("mounted sidebar must live in the Dock")
-            .interaction_mut()
+        self.sidebar_state_and_config().0
+    }
+
+    fn sidebar_state_and_config(
+        &mut self,
+    ) -> (&mut ui::sidebar::SidebarInteraction, &mut ui::sidebar::SidebarConfig) {
+        let interaction = self.detached_sidebar.as_mut().unwrap_or_else(|| {
+            self.dock
+                .children
+                .iter_mut()
+                .find_map(|child| child.widget.as_any_mut().downcast_mut::<SidebarWidget>())
+                .expect("mounted sidebar must live in the Dock")
+                .interaction_mut()
+        });
+        (interaction, &mut self.sidebar_config)
     }
 
     pub fn set_sidebar_visibility(&mut self, visibility: ui::sidebar::Visibility) {
-        self.sidebar_interaction_mut().hover.visibility = visibility;
+        self.sidebar_interaction_mut().set_visibility(visibility);
     }
     fn sidebar_visibility(&self) -> ui::sidebar::Visibility {
         self.sidebar_interaction().hover.visibility
@@ -449,8 +454,9 @@ impl UiShell {
     pub fn sidebar_editor_left_offset(&self, dpi: f32) -> f32 {
         self.sidebar_interaction().editor_left_offset(&self.sidebar_config, dpi)
     }
-    pub fn sidebar_on_scroll(&mut self, delta_px: f32, _total_tabs: usize) {
-        self.sidebar_interaction_mut().list_scroll_offset += delta_px;
+    pub fn sidebar_on_scroll(&mut self, delta_px: f32, total_tabs: usize) {
+        let dpi = self.last_dpi;
+        self.sidebar_interaction_mut().on_scroll(delta_px, total_tabs, dpi);
     }
     pub fn sidebar_clear_menu(&mut self) -> bool {
         let Some(widget) = self.sidebar_widget_mut() else {
@@ -483,42 +489,11 @@ impl UiShell {
         &mut self,
         key: ui::sidebar::SidebarKey,
     ) -> Option<ui::sidebar::SidebarAction> {
-        match key {
-            ui::sidebar::SidebarKey::TogglePin => {
-                let new_pinned = !self.sidebar_config.pinned;
-                self.sidebar_config.pinned = new_pinned;
-                self.sidebar_interaction_mut().hover.visibility = if new_pinned {
-                    ui::sidebar::Visibility::Pinned
-                } else {
-                    ui::sidebar::Visibility::Hidden
-                };
-                if !new_pinned {
-                    self.sidebar_interaction_mut().hover.suppress_hover_enter = true;
-                }
-                Some(ui::sidebar::SidebarAction::TogglePin)
-            }
-            ui::sidebar::SidebarKey::Escape => {
-                // Dismiss popup menu first
-                if let Some(widget) = self.sidebar_widget_mut()
-                    && widget.open_menu().is_some()
-                {
-                    widget.set_open_menu(None);
-                    return Some(ui::sidebar::SidebarAction::Hovered);
-                }
-                if self.sidebar_visibility() == ui::sidebar::Visibility::HoverPeek
-                    || self.sidebar_visibility() == ui::sidebar::Visibility::HoverPeekFadingOut
-                {
-                    self.sidebar_interaction_mut().hover.hover_peek_start = None;
-                    self.sidebar_interaction_mut().hover.hover_peek_leave_start = None;
-                    self.sidebar_interaction_mut().hover.visibility =
-                        ui::sidebar::Visibility::Hidden;
-                    self.sidebar_interaction_mut().hover.hover_leave_at = None;
-                    Some(ui::sidebar::SidebarAction::PersistConfig)
-                } else {
-                    None
-                }
-            }
+        if key == ui::sidebar::SidebarKey::Escape && self.sidebar_clear_menu() {
+            return Some(ui::sidebar::SidebarAction::Hovered);
         }
+        let (interaction, config) = self.sidebar_state_and_config();
+        interaction.on_key(key, config)
     }
 
     /// Phase 9：sidebar dragging flag.
@@ -622,18 +597,21 @@ impl UiShell {
         self.popup_tab_ids.get(index).copied()
     }
 
-    /// Phase 7：app 每帧调用，注入 sidebar 配置和标签页数据。
-    pub fn set_sidebar_input(
-        &mut self,
-        cfg: ui::sidebar::SidebarConfig,
-        tabs: Vec<ui::tab_bar::TabInfo>,
-        active_index: Option<usize>,
-        header_layout: ui::sidebar::SidebarHeaderLayout,
-    ) {
-        self.sidebar_config = cfg;
-        self.sidebar_tabs = tabs;
-        self.sidebar_active_index = active_index;
-        self.sidebar_header_layout = header_layout;
+    pub(crate) fn set_sidebar_tab_ids(&mut self, ids: Vec<TabId>) {
+        if let Some(index) = self.sidebar_interaction().pressed_workspace_index()
+            && self.sidebar_tab_ids.get(index) != ids.get(index)
+        {
+            self.sidebar_interaction_mut().cancel_press();
+        }
+        self.sidebar_tab_ids = ids;
+    }
+
+    pub(crate) fn rendered_sidebar_tab_id(&self, index: usize) -> Option<TabId> {
+        self.sidebar_tab_ids.get(index).copied()
+    }
+
+    pub(crate) fn set_sidebar_header_layout(&mut self, header: ui::sidebar::SidebarHeaderLayout) {
+        self.sidebar_header_layout = header;
     }
 
     /// Phase 6：app 每帧调用，注入 tab bar 数据。
@@ -679,8 +657,8 @@ impl UiShell {
         inputs: &ShellInputs,
     ) -> ui::sidebar::SidebarWidgetInput {
         ui::sidebar::SidebarWidgetInput {
-            tabs: self.sidebar_tabs.clone(),
-            active_index: self.sidebar_active_index,
+            tabs: self.tab_input_tabs.clone(),
+            active_index: self.tab_input_active_index,
             header_layout: self.sidebar_header_layout,
             screen_size_px: (screen.w, screen.h),
             metrics: inputs.metrics,
@@ -751,7 +729,7 @@ impl UiShell {
         if visibility == self.sidebar_visibility() {
             return None;
         }
-        self.sidebar_interaction_mut().hover.visibility = visibility;
+        self.sidebar_interaction_mut().set_visibility(visibility);
         let mut resolved = inputs.clone();
         resolved.sidebar_thickness =
             self.sidebar_editor_left_offset(inputs.metrics.dpi).max(SIDEBAR_OVERLAY_DOCK_THICKNESS);
@@ -943,8 +921,13 @@ impl UiShell {
     }
 
     fn rebuild_dock_children(&mut self, inputs: &ShellInputs, screen: Screen) {
+        let mount_sidebar =
+            inputs.sidebar_visible && inputs.sidebar_thickness > 0.0 && self.frames_rendered > 0;
         if let Some(widget) = self.sidebar_widget_mut() {
-            let interaction = widget.take_interaction();
+            let mut interaction = widget.take_interaction();
+            if !mount_sidebar {
+                interaction.cancel_press();
+            }
             self.detached_sidebar = Some(interaction);
         }
         self.dock.children.clear();
@@ -981,14 +964,14 @@ impl UiShell {
         }
 
         // Sidebar: left (skip frame 0 for macOS init-time stability)
-        if inputs.sidebar_visible && inputs.sidebar_thickness > 0.0 && self.frames_rendered > 0 {
+        if mount_sidebar {
             let t = inputs.sidebar_thickness;
             let mut sw = SidebarWidget::new(self.sidebar_config.clone(), inputs.metrics);
             sw.set_plain_text_only(self.plain_text_only);
             let sidebar_input = self.sidebar_widget_input(screen, inputs);
-            sw.set_input(sidebar_input);
             *sw.interaction_mut() =
                 self.detached_sidebar.take().expect("only a detached sidebar can be mounted");
+            sw.set_input(sidebar_input);
             self.dock.children.push(DockChild {
                 widget: Box::new(sw),
                 side: Side::Left,
@@ -2701,14 +2684,10 @@ mod tests {
                 language: "rust".into(),
             },
         ];
-        shell.set_sidebar_input(
-            ui::sidebar::SidebarConfig::new_default(),
-            tabs,
-            Some(1),
-            ui::sidebar::SidebarHeaderLayout::Inline,
-        );
-        assert_eq!(shell.sidebar_tabs.len(), 3, "sidebar_tabs count");
-        assert_eq!(shell.sidebar_active_index, Some(1));
+        shell.set_tabs_input(tabs, Some(1), false, false, None, 0.0);
+        shell.set_sidebar_header_layout(ui::sidebar::SidebarHeaderLayout::Inline);
+        assert_eq!(shell.tab_input_tabs.len(), 3, "sidebar_tabs count");
+        assert_eq!(shell.tab_input_active_index, Some(1));
     }
 
     #[test]
@@ -2880,18 +2859,23 @@ mod tests {
         let mut shell = UiShell::new();
 
         // Set sidebar visible and inject tabs
-        shell.set_sidebar_input(
-            ui::sidebar::SidebarConfig::new_default(),
-            vec![ui::tab_bar::TabInfo {
-                title: "test.rs".into(),
-                file_path: None,
-                is_dirty: false,
-                pinned: false,
-                language: String::new(),
-            }],
+        shell.set_tabs_input(
+            (0..40)
+                .map(|index| ui::tab_bar::TabInfo {
+                    title: format!("test-{index}.rs"),
+                    file_path: None,
+                    is_dirty: false,
+                    pinned: false,
+                    language: String::new(),
+                })
+                .collect(),
             Some(0),
-            ui::sidebar::SidebarHeaderLayout::Inline,
+            false,
+            false,
+            None,
+            0.0,
         );
+        shell.set_sidebar_header_layout(ui::sidebar::SidebarHeaderLayout::Inline);
         shell.set_sidebar_pinned(true);
         shell.frames_rendered = 2;
 
@@ -2916,7 +2900,7 @@ mod tests {
             let widget = shell.sidebar_widget_mut().expect("sidebar is mounted");
             widget.interaction_mut().hover.visibility = ui::sidebar::Visibility::HoverPeek;
             widget.interaction_mut().hover.hover_peek_start = Some(now);
-            widget.interaction_mut().list_scroll_offset = 42.0;
+            widget.on_scroll(42.0, 40);
             widget.set_hovered_index(Some(0));
             widget.open_settings_menu();
             assert!(widget.open_menu().is_some());
@@ -2936,9 +2920,79 @@ mod tests {
         without_sidebar.sidebar_visible = false;
         shell.rebuild_dock_children(&without_sidebar, Screen::new(1200.0, 800.0));
         assert!(shell.sidebar_widget().is_none());
-        assert_eq!(shell.sidebar_interaction().list_scroll_offset, 42.0);
+        assert_eq!(shell.sidebar_interaction().list_scroll_offset(), 42.0);
         shell.rebuild_dock_children(&inputs, Screen::new(1200.0, 800.0));
         assert_eq!(shell.sidebar_widget().expect("sidebar remounted").list_scroll_offset(), 42.0);
+    }
+
+    #[test]
+    fn sidebar_close_press_survives_relayout_only_for_the_same_mounted_tab() {
+        let theme = test_theme();
+        let mut measure = NoopMeasure;
+        for (replaced, detached) in [(false, false), (true, false), (false, true)] {
+            let mut shell = UiShell::new();
+            shell.frames_rendered = 2;
+            let mut allocator = appkit_core::tab_set::types::TabIdAllocator::new();
+            let tab_id = allocator.allocate();
+            shell.set_sidebar_tab_ids(vec![tab_id]);
+            let tab = ui::tab_bar::TabInfo {
+                title: "main.rs".into(),
+                file_path: None,
+                is_dirty: false,
+                pinned: false,
+                language: "rust".into(),
+            };
+            shell.set_tabs_input(vec![tab.clone()], Some(0), false, false, None, 0.0);
+            shell.set_sidebar_header_layout(ui::sidebar::SidebarHeaderLayout::Inline);
+            let mut inputs =
+                ShellInputs { sidebar_visible: true, sidebar_thickness: 220.0, ..shell_inputs() };
+            let screen = Screen::new(1200.0, 800.0);
+            shell.update_frame(screen, &theme, &mut measure, &inputs);
+            let child = shell
+                .dock
+                .children
+                .iter()
+                .find(|child| child.widget.as_any().is::<SidebarWidget>())
+                .expect("mounted");
+            let list =
+                shell.sidebar_widget().and_then(|w| w.current_layout()).expect("layout").list_clip;
+            let px = child.layout_rect.x + list.right()
+                - theme.control_metrics().horizontal_padding_logical
+                - 6.0;
+            let py = child.layout_rect.y + list.y + ui::constants::ROW_HEIGHT * 0.5;
+            let mut ctx = EventCtx::new(&theme, 1.0);
+            shell.dispatch(&Event::MouseMove { px, py }, &mut ctx);
+            assert_eq!(
+                shell.dispatch(
+                    &Event::MouseDown { px, py, button: ui::MouseButton::Left },
+                    &mut ctx
+                ),
+                Some(WidgetAction::Consumed)
+            );
+            assert!(shell.sidebar_widget().expect("pressed sidebar").is_capturing());
+            shell.set_sidebar_tab_ids(vec![if replaced { allocator.allocate() } else { tab_id }]);
+            if detached {
+                inputs.sidebar_visible = false;
+                shell.update_frame(screen, &theme, &mut measure, &inputs);
+                inputs.sidebar_visible = true;
+            }
+            shell.mark_dock_dirty();
+            shell.update_frame(screen, &theme, &mut measure, &inputs);
+            assert_eq!(
+                shell.sidebar_widget().expect("remounted").is_capturing(),
+                !replaced && !detached
+            );
+            let released =
+                shell.dispatch(&Event::MouseUp { px, py, button: ui::MouseButton::Left }, &mut ctx);
+            assert_eq!(
+                released.filter(|action| matches!(
+                    action,
+                    WidgetAction::Sidebar(ui::sidebar::SidebarAction::CloseTab(_))
+                )),
+                (!replaced && !detached)
+                    .then_some(WidgetAction::Sidebar(ui::sidebar::SidebarAction::CloseTab(0)))
+            );
+        }
     }
 
     #[test]
@@ -3290,14 +3344,14 @@ mod tests {
     #[test]
     fn shell_builds_sidebar_input_from_one_frame_snapshot() {
         let mut shell = UiShell::new();
-        shell.sidebar_tabs = vec![ui::tab_bar::TabInfo {
+        shell.tab_input_tabs = vec![ui::tab_bar::TabInfo {
             title: "one".into(),
             file_path: None,
             is_dirty: false,
             pinned: false,
             language: String::new(),
         }];
-        shell.sidebar_active_index = Some(0);
+        shell.tab_input_active_index = Some(0);
         shell.sidebar_header_layout = ui::sidebar::SidebarHeaderLayout::Fullscreen;
         let mut inputs = ShellInputs {
             tabs_visible: false,

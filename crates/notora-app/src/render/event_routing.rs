@@ -391,12 +391,17 @@ impl NotoraShell {
             let action = self.translate_widget_action(&widget_action);
             return NotoraEventRoute::consumed(action);
         }
-        let widget_action = self.route_focused_widget_event(event, focus_target, event_context);
-        let action = widget_action
-            .as_ref()
-            .and_then(|widget_action| self.translate_widget_action(widget_action));
-        if action.is_some() || widget_action.is_some() {
-            return NotoraEventRoute::consumed(action);
+        let previous_offset = self.card_list.input().scroll_offset_px;
+        if let Some(widget_action) =
+            self.route_focused_widget_event(event, focus_target, event_context)
+        {
+            let mut route =
+                NotoraEventRoute::consumed(self.translate_widget_action(&widget_action));
+            let offset = self.card_list.input().scroll_offset_px;
+            if focus_target == FocusTarget::CardList && offset != previous_offset {
+                route.actions.push(self.card_scroll_action(offset));
+            }
+            return route;
         }
         if matches!(focus_target, FocusTarget::EditorTag | FocusTarget::Overlay) {
             return NotoraEventRoute::consumed(None);

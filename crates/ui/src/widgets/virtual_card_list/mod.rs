@@ -5,9 +5,9 @@ mod layout;
 use std::any::Any;
 
 use crate::core::virtual_list::{
-    ListEvent, RowHit, SelectionPolicy, VirtualListCore, VirtualListState,
+    ListEvent, RowHit, SelectionPolicy, VirtualListCore, VirtualListState, action_node,
 };
-use crate::core::widget::{ControlAction, WidgetId};
+use crate::core::widget::WidgetId;
 use crate::core::{
     AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
     AccessibilityNode, AccessibilityRole, DrawCmd, Event, EventCtx, LayoutCtx, PaintCtx, Rect,
@@ -18,19 +18,16 @@ use crate::widgets::tooltip::TooltipHint;
 
 pub use layout::{CardGeometry, VirtualCardListLayout};
 
-use self::layout::card_text_lines;
+use crate::core::text_layout::wrap_text_to_lines;
+use crate::core::text_util::estimate_text_width_px;
 
-/// 仅在单帧 UI 输入中有效的卡片键。
+const CARD_CLOSE_ACTION_KEY: u64 = 1;
+
+/// 调用方用于跨帧识别同一张卡片的稳定键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CardKey(pub u64);
 
-/// 卡片的选择状态，由调用方基于稳定键持有。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CardSelection {
-    #[default]
-    Unselected,
-    Selected,
-}
+pub use crate::core::virtual_list::RowSelection as CardSelection;
 
 /// 一张卡片的纯展示输入。字符串均由调用方预先准备。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,15 +85,12 @@ impl VirtualCardListWidget {
 
     /// 更新当前帧输入，同时按稳定键保留仍存在的选择和悬停状态。
     pub fn set_input(&mut self, mut input: VirtualCardListInput) {
-        debug_assert!(has_unique_keys(&input.cards), "card keys must be unique per frame");
-        let index_of = |key| input.cards.iter().position(|card| card.key == key);
-        let hover = self.state.hovered().map(|i| self.input.cards[i].key);
-        self.state.active = input
-            .cards
-            .iter()
-            .position(|card| card.selection == CardSelection::Selected)
-            .or_else(|| self.selected_key().and_then(index_of));
-        self.state.hover = hover.and_then(index_of).map(RowHit::Row);
+        self.state.sync_keyed_rows(
+            &self.input.cards,
+            &mut input.cards,
+            |card| card.key,
+            |card| &mut card.selection,
+        );
         // Position depends on wrapping, but not on selection, tags or scroll offset.
         if self.input.cards.len() != input.cards.len()
             || self.input.cards.iter().zip(&input.cards).any(|(a, b)| {
@@ -104,13 +98,8 @@ impl VirtualCardListWidget {
             })
         {
             self.layout = VirtualCardListLayout::default();
-        }
-        for (i, card) in input.cards.iter_mut().enumerate() {
-            card.selection = if Some(i) == self.state.active {
-                CardSelection::Selected
-            } else {
-                CardSelection::Unselected
-            };
+        } else if self.layout.card_count > 0 && self.layout.offset() != input.scroll_offset_px {
+            self.layout.update_viewport(self.rect, input.scroll_offset_px);
         }
         self.input = input;
     }
@@ -128,18 +117,14 @@ impl VirtualCardListWidget {
     }
 
     fn target(&self, x: f32, y: f32) -> Option<RowHit> {
-        let i = self.layout.row_at(x, y)?;
-        let card = self.input.cards.get(i)?;
-        Some(
-            if card.closable
-                && self.state.hovered() == Some(i)
-                && self.layout.card_geometry(i).close_rect.contains(x, y)
-            {
-                RowHit::Close(i)
-            } else {
-                RowHit::Row(i)
-            },
-        )
+        let index = self.layout.row_at(x, y)?;
+        if self.input.cards[index].closable
+            && self.state.hovered() == Some(index)
+            && self.layout.card_geometry(index).close_rect.contains(x, y)
+        {
+            return Some(RowHit::Close(index));
+        }
+        Some(RowHit::Row(index))
     }
 }
 
@@ -157,9 +142,7 @@ impl Widget for VirtualCardListWidget {
 
         ctx.list.push_clip(self.rect);
         for index in self.layout.visible_range.clone() {
-            let Some(card) = self.input.cards.get(index) else {
-                continue;
-            };
+            let card = &self.input.cards[index];
             let geometry = self.layout.card_geometry(index);
             let is_selected = card.selection == CardSelection::Selected;
             let is_hovered = self.state.hovered() == Some(index);
@@ -194,41 +177,19 @@ impl Widget for VirtualCardListWidget {
             } else {
                 ctx.theme.palette.text_main
             };
-            paint_card_text(
-                ctx,
-                &card.title,
-                geometry.title_rect,
-                layout::CARD_TITLE_FONT_SIZE_LOGICAL * ctx.dpi,
-                shaping::Weight::SEMIBOLD,
-                layout::CARD_TITLE_LINE_HEIGHT_LOGICAL * ctx.dpi,
-                layout::CARD_TITLE_MAX_LINES,
-                title_color,
-            );
-            paint_card_text(
+            CARD_TITLE.paint(ctx, &card.title, geometry.title_rect, title_color);
+            CARD_EXCERPT.paint(
                 ctx,
                 &card.excerpt,
                 geometry.excerpt_rect,
-                layout::CARD_EXCERPT_FONT_SIZE_LOGICAL * ctx.dpi,
-                shaping::Weight::NORMAL,
-                layout::CARD_EXCERPT_LINE_HEIGHT_LOGICAL * ctx.dpi,
-                layout::CARD_EXCERPT_MAX_LINES,
                 ctx.theme.palette.text_muted,
             );
-            ctx.text(
-                geometry.metadata_rect.x,
-                geometry.metadata_baseline,
-                layout::CARD_METADATA_FONT_SIZE_LOGICAL * ctx.dpi,
-                ctx.theme.palette.text_muted,
-                &card.timestamp,
-            );
-            if !card.tag_summary.is_empty() {
-                ctx.text(
-                    geometry.tag_rect.x,
-                    geometry.metadata_baseline,
-                    layout::CARD_METADATA_FONT_SIZE_LOGICAL * ctx.dpi,
-                    ctx.theme.palette.accent_text,
-                    &card.tag_summary,
-                );
+            let metadata_size = layout::CARD_METADATA_FONT_SIZE_LOGICAL * ctx.dpi;
+            for (text, rect, color) in [
+                (&card.timestamp, geometry.metadata_rect, ctx.theme.palette.text_muted),
+                (&card.tag_summary, geometry.tag_rect, ctx.theme.palette.accent_text),
+            ] {
+                ctx.text(rect.x, geometry.metadata_baseline, metadata_size, color, text);
             }
             if card.closable && is_hovered {
                 let close_rect = geometry.close_rect;
@@ -263,53 +224,40 @@ impl Widget for VirtualCardListWidget {
     }
 
     fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let id = self.state.id?;
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
-            return None;
-        }
-        let root_id = AccessibilityId::from(id);
-        let mut root =
-            AccessibilityNode::new(root_id, AccessibilityRole::List, ctx.screen_bounds(self.rect))
-                .with_name(self.accessibility_label.as_deref().unwrap_or("卡片列表"))
-                .with_focused(self.state.focused)
-                .with_action(AccessibilityAction::Focus);
-        for index in self.layout.visible_range.clone() {
-            let Some(card) = self.input.cards.get(index) else {
-                continue;
-            };
+        let mut root = self.state.accessibility_root(
+            ctx,
+            self.rect,
+            AccessibilityRole::List,
+            self.accessibility_label.as_deref().unwrap_or("卡片列表"),
+        )?;
+        for index in self.layout.intersecting_range() {
+            let card = &self.input.cards[index];
             let geometry = self.layout.card_geometry(index);
-            if geometry.card_rect.bottom() <= self.rect.top()
-                || geometry.card_rect.top() >= self.rect.bottom()
-            {
-                continue;
-            }
             let description =
                 [card.excerpt.as_str(), card.timestamp.as_str(), card.tag_summary.as_str()]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join("，");
-            let mut child = AccessibilityNode::new(
-                root_id.child(card.key.0),
+            let mut child = action_node(
+                ctx,
+                root.id.child(card.key.0),
                 AccessibilityRole::ListItem,
-                ctx.screen_bounds(geometry.card_rect),
+                geometry.card_rect,
+                &card.title,
             )
-            .with_name(card.title.clone())
-            .with_selected(card.selection == CardSelection::Selected)
-            .with_action(AccessibilityAction::Activate);
+            .with_selected(card.selection == CardSelection::Selected);
             if !description.is_empty() {
                 child = child.with_description(description);
             }
             if card.closable {
-                child.children.push(
-                    AccessibilityNode::new(
-                        root_id.child(card.key.0).child(1),
-                        AccessibilityRole::Button,
-                        ctx.screen_bounds(geometry.close_rect),
-                    )
-                    .with_name(format!("关闭 {}", card.title))
-                    .with_action(AccessibilityAction::Activate),
-                );
+                child.children.push(action_node(
+                    ctx,
+                    child.id.child(CARD_CLOSE_ACTION_KEY),
+                    AccessibilityRole::Button,
+                    geometry.close_rect,
+                    format!("关闭 {}", card.title),
+                ));
             }
             root.children.push(child);
         }
@@ -320,29 +268,21 @@ impl Widget for VirtualCardListWidget {
         &mut self,
         request: &AccessibilityActionRequest,
     ) -> Option<WidgetAction> {
-        let id = self.state.id?;
-        let root_id = AccessibilityId::from(id);
-        if request.target == root_id && request.action == AccessibilityAction::Focus {
-            return Some(WidgetAction::Control(ControlAction::FocusRequested { id }));
+        if request.action != AccessibilityAction::Activate {
+            return self.state.focus_action(request);
         }
-        if request.action == AccessibilityAction::Activate
-            && let Some(card) =
-                self.input.cards.iter().find(|card| {
-                    card.closable && request.target == root_id.child(card.key.0).child(1)
-                })
-        {
-            return Some(WidgetAction::VirtualCardList(VirtualCardListAction::CloseRequested(
-                card.key,
-            )));
-        }
-        let card =
-            self.input.cards.iter().find(|card| root_id.child(card.key.0) == request.target)?;
-        match request.action {
-            AccessibilityAction::Activate => {
-                Some(WidgetAction::VirtualCardList(VirtualCardListAction::Activated(card.key)))
-            }
-            _ => None,
-        }
+        let root_id = AccessibilityId::from(self.state.id?);
+        self.input.cards.iter().find_map(|card| {
+            let id = root_id.child(card.key.0);
+            let action = if request.target == id {
+                VirtualCardListAction::Activated(card.key)
+            } else if card.closable && request.target == id.child(CARD_CLOSE_ACTION_KEY) {
+                VirtualCardListAction::CloseRequested(card.key)
+            } else {
+                return None;
+            };
+            Some(WidgetAction::VirtualCardList(action))
+        })
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
@@ -352,6 +292,7 @@ impl Widget for VirtualCardListWidget {
             return None;
         }
         let target = VirtualListCore::target(event, |x, y| self.target(x, y));
+        self.state.page_size = self.layout.page_size();
         let cards = &mut self.input.cards;
         let action = match VirtualListCore::dispatch(
             &mut self.state,
@@ -363,23 +304,21 @@ impl Widget for VirtualCardListWidget {
             |_| true,
         )? {
             ListEvent::Select(i) => {
-                if let Some(old) = self.state.active.replace(i) {
-                    cards[old].selection = CardSelection::Unselected;
+                self.state.select(i, cards, |card| &mut card.selection);
+                let key = cards[i].key;
+                if matches!(event, Event::KeyDown(..))
+                    && let Some(offset) = self.layout.reveal(i)
+                {
+                    self.input.scroll_offset_px = offset;
                 }
-                cards[i].selection = CardSelection::Selected;
-                VirtualCardListAction::Selected(cards[i].key)
+                VirtualCardListAction::Selected(key)
             }
             ListEvent::Hover(i) => VirtualCardListAction::HoverChanged(i.map(|i| cards[i].key)),
             ListEvent::Close(i) => VirtualCardListAction::CloseRequested(cards[i].key),
             ListEvent::Activate(i) => VirtualCardListAction::Activated(cards[i].key),
             ListEvent::Scroll(delta) => {
-                let offset = VirtualListCore::scroll_by(
-                    &mut self.input.scroll_offset_px,
-                    delta,
-                    self.layout.content_height_px,
-                    self.rect.h,
-                )?;
-                self.layout.update_viewport(self.rect, offset);
+                let offset = self.layout.scrolled_from(self.input.scroll_offset_px, delta)?;
+                self.input.scroll_offset_px = self.layout.update_viewport(self.rect, offset);
                 VirtualCardListAction::ScrollOffsetChanged(offset)
             }
             _ => return None,
@@ -401,38 +340,50 @@ impl Widget for VirtualCardListWidget {
     }
 }
 
-fn has_unique_keys(cards: &[CardInput]) -> bool {
-    let mut keys = std::collections::HashSet::with_capacity(cards.len());
-    cards.iter().all(|card| keys.insert(card.key))
+struct CardTextStyle {
+    font_size: f32,
+    line_height: f32,
+    max_lines: usize,
+    weight: shaping::Weight,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "card text painting keeps its geometry and typography constraints explicit"
-)]
-fn paint_card_text(
-    ctx: &mut PaintCtx<'_>,
-    text: &str,
-    rect: Rect,
-    font_size_px: f32,
-    font_weight: shaping::Weight,
-    line_height_px: f32,
-    max_lines: usize,
-    color: [f32; 4],
-) {
-    let lines = card_text_lines(text, rect.w, font_size_px, max_lines);
-    for (line_index, line) in lines.iter().enumerate() {
-        let baseline = rect.y + font_size_px * 0.8 + line_index as f32 * line_height_px;
-        ctx.text_with_font(
-            rect.x,
-            baseline,
-            font_size_px,
-            color,
-            line,
-            None,
-            font_weight,
-            shaping::Style::Normal,
-        );
+const CARD_TITLE: CardTextStyle = CardTextStyle {
+    font_size: 15.0,
+    line_height: 20.0,
+    max_lines: 2,
+    weight: shaping::Weight::SEMIBOLD,
+};
+const CARD_EXCERPT: CardTextStyle = CardTextStyle {
+    font_size: 13.0,
+    line_height: 18.0,
+    max_lines: 2,
+    weight: shaping::Weight::NORMAL,
+};
+
+impl CardTextStyle {
+    fn lines(&self, text: &str, width: f32, dpi: f32) -> Vec<String> {
+        let font_size = self.font_size * dpi;
+        wrap_text_to_lines(text, width, self.max_lines, |candidate| {
+            estimate_text_width_px(candidate, font_size)
+        })
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx, text: &str, rect: Rect, color: [f32; 4]) {
+        let size = self.font_size * ctx.dpi;
+        let line_height = self.line_height * ctx.dpi;
+        for (index, line) in self.lines(text, rect.w, ctx.dpi).iter().enumerate() {
+            let baseline = rect.y + size * 0.8 + index as f32 * line_height;
+            ctx.text_with_font(
+                rect.x,
+                baseline,
+                size,
+                color,
+                line,
+                None,
+                self.weight,
+                shaping::Style::Normal,
+            );
+        }
     }
 }
 
@@ -453,21 +404,11 @@ mod tests {
             build_virtual_card_layout(&[input], Rect::new(0.0, 0.0, 180.0, 500.0), 0.0, 1.0)
                 .card_geometry(0);
 
-        let title_lines = card_text_lines(
-            title,
-            geometry.title_rect.w,
-            layout::CARD_TITLE_FONT_SIZE_LOGICAL,
-            layout::CARD_TITLE_MAX_LINES,
-        );
-        let excerpt_lines = card_text_lines(
-            excerpt,
-            geometry.excerpt_rect.w,
-            layout::CARD_EXCERPT_FONT_SIZE_LOGICAL,
-            layout::CARD_EXCERPT_MAX_LINES,
-        );
+        let title_lines = CARD_TITLE.lines(title, geometry.title_rect.w, 1.0);
+        let excerpt_lines = CARD_EXCERPT.lines(excerpt, geometry.excerpt_rect.w, 1.0);
 
-        assert_eq!(title_lines.len(), layout::CARD_TITLE_MAX_LINES);
-        assert_eq!(excerpt_lines.len(), layout::CARD_EXCERPT_MAX_LINES);
+        assert_eq!(title_lines.len(), CARD_TITLE.max_lines);
+        assert_eq!(excerpt_lines.len(), CARD_EXCERPT.max_lines);
         assert!(title_lines.last().is_some_and(|line| line.ends_with('…')));
         assert!(excerpt_lines.last().is_some_and(|line| line.ends_with('…')));
     }
@@ -522,6 +463,7 @@ mod tests {
         widget.set_accessibility_label(Some("笔记卡片".into()));
         let mut selected = card(2);
         selected.selection = CardSelection::Selected;
+        selected.closable = true;
         widget.set_input(VirtualCardListInput {
             cards: vec![card(1), selected],
             scroll_offset_px: 0.0,
@@ -544,6 +486,13 @@ mod tests {
         assert_eq!(node.children.len(), 2);
         assert_eq!(node.children[0].name.as_deref(), Some("Card 1"));
         assert_eq!(node.children[1].state.selected, Some(true));
+        assert_eq!(
+            widget.on_accessibility_action(&AccessibilityActionRequest::new(
+                node.children[1].children[0].id,
+                AccessibilityAction::Activate,
+            )),
+            Some(WidgetAction::VirtualCardList(VirtualCardListAction::CloseRequested(CardKey(2))))
+        );
         assert_eq!(
             widget.on_accessibility_action(&crate::core::AccessibilityActionRequest::new(
                 node.children[0].id,
@@ -636,7 +585,7 @@ mod tests {
             scroll_offset_px: 0.0,
         });
         widget.set_input(VirtualCardListInput {
-            cards: vec![card(9), card(7)],
+            cards: vec![card(7), card(9)],
             scroll_offset_px: 80.0,
         });
 
@@ -651,6 +600,60 @@ mod tests {
                 .map(|card| card.selection),
             Some(CardSelection::Selected)
         );
+    }
+
+    #[test]
+    fn wheel_and_keyboard_continue_from_a_new_input_offset_before_relayout() {
+        let theme = crate::theme::test_theme();
+        let mut widget = VirtualCardListWidget::new();
+        let mut input =
+            VirtualCardListInput { cards: (0..9).map(card).collect(), scroll_offset_px: 0.0 };
+        widget.set_input(input.clone());
+        layout(&mut widget, Rect::new(0.0, 0.0, 360.0, 200.0), 1.0);
+        input.scroll_offset_px = 100.0;
+        widget.set_input(input);
+
+        let wheel = Event::Wheel { px: 10.0, py: 10.0, dx: 0.0, dy: -30.0 };
+        assert_eq!(
+            widget.on_event(&wheel, &mut EventCtx::new(&theme, 1.0)),
+            Some(WidgetAction::VirtualCardList(VirtualCardListAction::ScrollOffsetChanged(130.0)))
+        );
+        assert_eq!(widget.input().scroll_offset_px, 130.0);
+        assert_eq!(widget.layout().offset(), 130.0);
+
+        let mut pending = widget.input().clone();
+        pending.scroll_offset_px = 0.0;
+        widget.set_input(pending);
+        let key = Event::KeyDown(KeyCode::Down, Modifiers::NONE);
+        widget.on_event(&key, &mut EventCtx::new(&theme, 1.0));
+        assert_eq!(widget.selected_key(), Some(CardKey(1)));
+        assert_eq!(widget.input().scroll_offset_px, 0.0);
+    }
+
+    #[test]
+    fn page_navigation_uses_visible_cards_without_overscan() {
+        let mut widget = VirtualCardListWidget::new();
+        let mut cards: Vec<_> = (0..9).map(card).collect();
+        cards[0].selection = CardSelection::Selected;
+        widget.set_input(VirtualCardListInput { cards, scroll_offset_px: 0.0 });
+        let rect = Rect::new(20.0, 10.0, 360.0, 300.0);
+        layout(&mut widget, rect, 1.0);
+        let second_bottom = widget.layout().card_geometry(1).card_rect.bottom();
+        let rect = Rect { h: second_bottom - rect.y, ..rect };
+        layout(&mut widget, rect, 1.0);
+        let theme = crate::theme::test_theme();
+        let mut context = EventCtx::new(&theme, 1.0);
+
+        for (key, expected) in [(KeyCode::PageDown, CardKey(2)), (KeyCode::PageUp, CardKey(0))] {
+            assert_eq!(
+                widget.on_event(&Event::KeyDown(key, Modifiers::NONE), &mut context),
+                Some(WidgetAction::VirtualCardList(VirtualCardListAction::Selected(expected)))
+            );
+            assert_eq!(widget.selected_key(), Some(expected));
+            assert_eq!(widget.input().scroll_offset_px, widget.layout().offset());
+            let selected = widget.layout().card_geometry(expected.0 as usize).card_rect;
+            assert!(selected.y >= rect.y && selected.bottom() <= rect.bottom());
+        }
     }
 
     #[test]

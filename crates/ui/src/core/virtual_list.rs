@@ -1,4 +1,9 @@
-use super::{Event, EventCtx, KeyCode, Modifiers, MouseButton, Rect, WidgetId};
+use super::widget::ControlAction;
+use super::{
+    AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
+    AccessibilityNode, AccessibilityRole, Event, EventCtx, KeyCode, Modifiers, MouseButton, Rect,
+    WidgetAction, WidgetId,
+};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +30,13 @@ impl UniformRows {
     }
 
     pub fn visible(&self, count: usize) -> Range<usize> {
-        VirtualListCore::new(self.offset..self.offset + self.span()).fully_visible_uniform_rows(
-            self.padding,
-            self.extent,
-            count,
-        )
+        if self.extent <= 0.0 {
+            return 0..count;
+        }
+        let start = self.offset - self.padding;
+        let first = ((start / self.extent).ceil() as usize).min(count);
+        let end = (((start + self.span()) / self.extent).floor() as usize).min(count);
+        first..end.max(first)
     }
 
     pub fn intersecting(&self, count: usize) -> Range<usize> {
@@ -95,25 +102,71 @@ pub(crate) enum ListEvent {
     Scroll(f32),
 }
 
+/// Shared by keyed tree and card rows, including their product input projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowSelection {
+    #[default]
+    Unselected,
+    Selected,
+}
+impl From<bool> for RowSelection {
+    fn from(selected: bool) -> Self {
+        if selected { Self::Selected } else { Self::Unselected }
+    }
+}
+
 /// Immediate lists select on press and follow the keyboard. Deferred lists
 /// move keyboard focus separately and commit only a matching press/release.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum SelectionPolicy {
     Immediate,
     Deferred(Orientation),
+    RowOnPress(Orientation),
 }
 
-#[derive(Default)]
+impl SelectionPolicy {
+    pub(crate) fn orientation(self) -> Orientation {
+        match self {
+            Self::Immediate => Orientation::Vertical,
+            Self::Deferred(axis) | Self::RowOnPress(axis) => axis,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
 pub(crate) struct VirtualListState {
     pub id: Option<WidgetId>,
     pub focused: bool,
     pub active: Option<usize>,
     pub focus: Option<usize>,
     pub hover: Option<RowHit>,
-    pressed: Option<RowHit>,
+    pub(crate) pressed: Option<RowHit>,
+    pub page_size: usize,
 }
 
 impl VirtualListState {
+    pub fn accessibility_root(
+        &self,
+        ctx: &AccessibilityContext,
+        rect: Rect,
+        role: AccessibilityRole,
+        label: &str,
+    ) -> Option<AccessibilityNode> {
+        let id = self.id?;
+        (rect.w > 0.0 && rect.h > 0.0).then(|| {
+            AccessibilityNode::new(id.into(), role, ctx.screen_bounds(rect))
+                .with_name(label)
+                .with_focused(self.focused)
+                .with_action(AccessibilityAction::Focus)
+        })
+    }
+
+    pub fn focus_action(&self, request: &AccessibilityActionRequest) -> Option<WidgetAction> {
+        let id = self.id?;
+        (request.target == id.into() && request.action == AccessibilityAction::Focus)
+            .then_some(WidgetAction::Control(ControlAction::FocusRequested { id }))
+    }
+
     pub fn capturing(&self) -> bool {
         self.pressed.is_some()
     }
@@ -127,6 +180,54 @@ impl VirtualListState {
         self.focus = self.focus.filter(valid).or_else(|| (0..count).find(valid));
     }
 
+    /// Replace a keyed model without letting a reordered row inherit another row's state.
+    pub fn sync_keyed_rows<R, K: Eq + std::hash::Hash>(
+        &mut self,
+        old: &[R],
+        new: &mut [R],
+        key: impl Fn(&R) -> K,
+        selection: impl Fn(&mut R) -> &mut RowSelection,
+    ) {
+        debug_assert!(
+            {
+                let mut seen = std::collections::HashSet::new();
+                new.iter().all(|row| seen.insert(key(row)))
+            },
+            "row keys must be unique"
+        );
+        let explicit = new.iter_mut().position(|row| *selection(row) == RowSelection::Selected);
+        let remap = |index: usize| {
+            let previous = key(old.get(index)?);
+            new.iter().position(|row| key(row) == previous)
+        };
+        let remap_hit = |target: RowHit| {
+            let i = remap(target.index())?;
+            Some(match target {
+                RowHit::Close(_) => RowHit::Close(i),
+                RowHit::Row(_) => RowHit::Row(i),
+            })
+        };
+        self.active = explicit.or_else(|| self.active.and_then(remap));
+        self.focus = self.focus.and_then(remap);
+        self.hover = self.hover.and_then(remap_hit);
+        self.pressed = self.pressed.and_then(remap_hit);
+        for (index, row) in new.iter_mut().enumerate() {
+            *selection(row) = RowSelection::from(self.active == Some(index));
+        }
+    }
+
+    pub fn select<R>(
+        &mut self,
+        index: usize,
+        rows: &mut [R],
+        selection: impl Fn(&mut R) -> &mut RowSelection,
+    ) {
+        if let Some(previous) = self.active.replace(index).and_then(|i| rows.get_mut(i)) {
+            *selection(previous) = RowSelection::Unselected;
+        }
+        *selection(&mut rows[index]) = RowSelection::Selected;
+    }
+
     fn keyboard(
         &mut self,
         policy: SelectionPolicy,
@@ -136,20 +237,38 @@ impl VirtualListState {
         selectable: impl Fn(usize) -> bool,
     ) -> Option<ListEvent> {
         use KeyCode::*;
-        let (axis, current) = match policy {
-            SelectionPolicy::Immediate if self.id.is_none() || self.focused => {
-                (Orientation::Vertical, self.active)
-            }
-            SelectionPolicy::Deferred(axis) if self.focused && modifiers == Modifiers::NONE => {
-                (axis, self.focus)
+        let current = match policy {
+            SelectionPolicy::Immediate if self.id.is_none() || self.focused => self.active,
+            SelectionPolicy::Deferred(_) | SelectionPolicy::RowOnPress(_)
+                if self.focused && modifiers == Modifiers::NONE =>
+            {
+                self.focus
             }
             _ => return None,
         };
         let at = current.unwrap_or(0);
-        let next = match (axis, key) {
+        let next = match (policy.orientation(), key) {
             (_, Enter) => return current.map(ListEvent::Activate),
-            (_, Char(' ')) if matches!(policy, SelectionPolicy::Deferred(_)) => {
+            (_, Char(' ')) if !matches!(policy, SelectionPolicy::Immediate) => {
                 return current.map(ListEvent::Activate);
+            }
+            (_, PageUp | PageDown) if matches!(policy, SelectionPolicy::Immediate) => {
+                let step = self.page_size.max(1);
+                let target = if key == PageDown {
+                    at.saturating_add(step).min(count.saturating_sub(1))
+                } else {
+                    at.saturating_sub(step)
+                };
+                if key == PageDown {
+                    (target..count)
+                        .find(|&i| selectable(i))
+                        .or_else(|| (at..target).rfind(|&i| selectable(i)))
+                } else {
+                    (0..=target)
+                        .rev()
+                        .find(|&i| i < count && selectable(i))
+                        .or_else(|| (target..at.min(count)).find(|&i| selectable(i)))
+                }
             }
             (_, Home) => (0..count).find(|&i| selectable(i)),
             (_, End) => (0..count).rfind(|&i| selectable(i)),
@@ -163,7 +282,7 @@ impl VirtualListState {
         };
         match policy {
             SelectionPolicy::Immediate => next.map(ListEvent::Select),
-            SelectionPolicy::Deferred(_) => {
+            SelectionPolicy::Deferred(_) | SelectionPolicy::RowOnPress(_) => {
                 self.focus = next;
                 Some(ListEvent::Consumed)
             }
@@ -179,18 +298,25 @@ impl VirtualListState {
         match policy {
             SelectionPolicy::Immediate => (previous.map(RowHit::index) != self.hovered())
                 .then(|| ListEvent::Hover(self.hovered())),
-            SelectionPolicy::Deferred(_) => (previous != target).then_some(ListEvent::Consumed),
+            SelectionPolicy::Deferred(_) | SelectionPolicy::RowOnPress(_) => {
+                (previous != target).then_some(ListEvent::Consumed)
+            }
         }
     }
 }
 
-/// One-dimensional viewport in the same pixel coordinates as the item bounds.
-pub(crate) struct VirtualListCore {
-    viewport: Range<f32>,
+/// Vertical viewport shared by variable-height lists. Row spans use content coordinates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VirtualListCore {
+    pub viewport_rect: Rect,
+    pub content_height_px: f32,
+    pub visible_range: Range<usize>,
+    intersecting: Range<usize>,
+    offset: f32,
 }
 
 impl VirtualListCore {
-    pub fn target(event: &Event, hit: impl FnOnce(f32, f32) -> Option<RowHit>) -> Option<RowHit> {
+    pub(crate) fn target<T>(event: &Event, hit: impl FnOnce(f32, f32) -> Option<T>) -> Option<T> {
         match *event {
             Event::MouseDown { px, py, .. }
             | Event::MouseUp { px, py, .. }
@@ -199,7 +325,7 @@ impl VirtualListCore {
         }
     }
 
-    pub fn dispatch(
+    pub(crate) fn dispatch(
         state: &mut VirtualListState,
         policy: SelectionPolicy,
         event: &Event,
@@ -209,7 +335,7 @@ impl VirtualListCore {
         selectable: impl Fn(usize) -> bool,
     ) -> Option<ListEvent> {
         use MouseButton::{Left, Right};
-        let deferred = matches!(policy, SelectionPolicy::Deferred(_));
+        let deferred = !matches!(policy, SelectionPolicy::Immediate);
         match *event {
             Event::KeyDown(key, modifiers) => {
                 state.keyboard(policy, key, modifiers, count, selectable)
@@ -227,6 +353,13 @@ impl VirtualListCore {
             }
             Event::MouseDown { button: Right, px, py } if deferred => {
                 Some(ListEvent::Context(target?.index(), (px, py)))
+            }
+            Event::MouseDown { button: Left, .. }
+                if matches!(policy, SelectionPolicy::RowOnPress(_))
+                    && matches!(target, Some(RowHit::Row(_))) =>
+            {
+                state.pressed = None;
+                Some(target?.action())
             }
             Event::MouseDown { button: Left, .. } if !deferred => Some(target?.action()),
             Event::MouseDown { button: Left, .. } => {
@@ -266,69 +399,84 @@ impl VirtualListCore {
         Some(next)
     }
 
-    pub(crate) fn new(viewport: Range<f32>) -> Self {
-        Self { viewport }
-    }
-
-    pub(crate) fn fully_visible_uniform_rows(
-        &self,
-        first_start: f32,
-        row_extent: f32,
-        count: usize,
-    ) -> Range<usize> {
-        if row_extent > 0.0 {
-            let first = ((self.viewport.start - first_start) / row_extent).ceil().max(0.0) as usize;
-            let end = ((self.viewport.end - first_start) / row_extent).floor() as usize;
-            first.min(count)..end.min(count).max(first.min(count))
-        } else {
-            0..count
-        }
-    }
-
-    /// The tested position must lie in the viewport and inside a row, excluding
-    /// the row's trailing edge and any gaps between rows.
-    pub(crate) fn row_at<R>(
-        &self,
+    pub(crate) fn update<R>(
+        &mut self,
+        rect: Rect,
+        offset: f32,
+        content_height: f32,
         rows: &[R],
-        bounds: impl Fn(&R) -> Range<f32>,
-        position: f32,
-    ) -> Option<usize> {
-        if !self.viewport.contains(&position) {
+        span: impl Fn(&R) -> Range<f32>,
+        overscan: usize,
+    ) {
+        let offset = Self::clamp_scroll(offset, content_height, rect.h);
+        self.viewport_rect = rect;
+        self.content_height_px = content_height;
+        self.offset = offset;
+        let first = rows.partition_point(|row| span(row).end <= offset);
+        let end = rows.partition_point(|row| span(row).start - offset < rect.h);
+        self.intersecting = first..end.max(first);
+        self.visible_range = self.intersecting.start.saturating_sub(overscan)
+            ..self.intersecting.end.saturating_add(overscan).min(rows.len());
+    }
+    pub(crate) fn offset(&self) -> f32 {
+        self.offset
+    }
+    pub(crate) fn intersecting_range(&self) -> Range<usize> {
+        self.intersecting.clone()
+    }
+    pub(crate) fn page_size(&self) -> usize {
+        self.intersecting.len().max(1)
+    }
+    pub(crate) fn scrolled(&self, delta: f32) -> Option<f32> {
+        self.scrolled_from(self.offset, delta)
+    }
+    pub(crate) fn scrolled_from(&self, mut offset: f32, delta: f32) -> Option<f32> {
+        VirtualListCore::scroll_by(&mut offset, delta, self.content_height_px, self.viewport_rect.h)
+    }
+    pub(crate) fn revealed(&self, span: Range<f32>) -> Option<f32> {
+        let extent = self.viewport_rect.h;
+        if extent <= 0.0 {
             return None;
         }
-
-        let index = rows.partition_point(|row| bounds(row).end <= position);
-        let row = rows.get(index)?;
-        bounds(row).contains(&position).then_some(index)
+        let desired = if span.end - span.start >= extent || span.start < self.offset {
+            span.start
+        } else {
+            (span.end - extent).max(self.offset)
+        };
+        self.scrolled(desired - self.offset)
     }
-
-    /// Item starts and ends must each be ordered. Touching either viewport edge
-    /// does not count as visible. Overscan extends the result by item count.
-    pub(crate) fn intersecting_rows<R>(
+    pub(crate) fn row_rect(&self, span: Range<f32>) -> Rect {
+        let rect = self.viewport_rect;
+        Rect::new(rect.x, rect.y + (span.start - self.offset), rect.w, span.end - span.start)
+    }
+    pub(crate) fn hit<R>(
         &self,
+        x: f32,
+        y: f32,
         rows: &[R],
-        bounds: impl Fn(&R) -> Range<f32>,
-        overscan: usize,
-    ) -> Range<usize> {
-        let first = rows.partition_point(|row| bounds(row).end <= self.viewport.start);
-        let end = rows.partition_point(|row| bounds(row).start < self.viewport.end);
-        let start = first.saturating_sub(overscan);
-        start..end.saturating_add(overscan).min(rows.len()).max(start)
+        span: impl Fn(&R) -> Range<f32>,
+    ) -> Option<usize> {
+        if !self.viewport_rect.contains(x, y) {
+            return None;
+        }
+        let visible = &rows[self.intersecting.clone()];
+        let position = y - self.viewport_rect.y;
+        let index = visible.partition_point(|row| span(row).end - self.offset <= position);
+        let row = visible.get(index)?;
+        (span(row).start - self.offset <= position).then_some(self.intersecting.start + index)
     }
 }
 
-pub(crate) fn adjacent_row<R>(
-    rows: &[R],
-    forward: bool,
-    is_selected: impl FnMut(&R) -> bool,
-) -> Option<&R> {
-    let current = rows.iter().position(is_selected).unwrap_or(0);
-    let next = if forward {
-        (current + 1).min(rows.len().saturating_sub(1))
-    } else {
-        current.saturating_sub(1)
-    };
-    rows.get(next)
+pub(crate) fn action_node(
+    ctx: &AccessibilityContext,
+    id: AccessibilityId,
+    role: AccessibilityRole,
+    rect: Rect,
+    name: impl Into<String>,
+) -> AccessibilityNode {
+    AccessibilityNode::new(id, role, ctx.screen_bounds(rect))
+        .with_name(name)
+        .with_action(AccessibilityAction::Activate)
 }
 
 #[cfg(test)]
@@ -338,15 +486,22 @@ mod tests {
     #[test]
     fn intersecting_rows_exclude_touching_edges_and_keep_overscan() {
         let rows = [0.0..10.0, 12.0..32.0, 35.0..45.0, 48.0..52.0, 55.0..65.0];
-        let viewport = VirtualListCore::new(10.0..48.0);
-
-        assert_eq!(viewport.intersecting_rows(&rows, Clone::clone, 0), 1..3);
-        assert_eq!(viewport.intersecting_rows(&rows, Clone::clone, 2), 0..5);
-        assert_eq!(
-            VirtualListCore::new(100.0..150.0).intersecting_rows(&rows, Clone::clone, 2),
-            3..5
-        );
-        assert_eq!(viewport.intersecting_rows(&rows[..0], Clone::clone, 2), 0..0);
+        let range = |start, end, rows: &[Range<f32>], overscan| {
+            let mut viewport = VirtualListCore::default();
+            viewport.update(
+                Rect::new(0.0, 0.0, 40.0, end - start),
+                start,
+                150.0,
+                rows,
+                Clone::clone,
+                overscan,
+            );
+            viewport.visible_range
+        };
+        assert_eq!(range(10.0, 48.0, &rows, 0), 1..3);
+        assert_eq!(range(10.0, 48.0, &rows, 2), 0..5);
+        assert_eq!(range(100.0, 150.0, &rows, 2), 3..5);
+        assert_eq!(range(10.0, 48.0, &rows[..0], 2), 0..0);
     }
 
     #[test]
@@ -362,34 +517,91 @@ mod tests {
     }
 
     #[test]
+    fn refresh_moves_capture_and_focus_by_key_and_clears_removed_targets() {
+        use RowSelection::{Selected, Unselected};
+        let old = [(10, Selected), (20, Unselected)];
+        let mut reordered = [(20, Unselected), (10, Unselected)];
+        let mut state = VirtualListState {
+            active: Some(0),
+            focus: Some(1),
+            pressed: Some(RowHit::Close(0)),
+            hover: Some(RowHit::Row(1)),
+            ..Default::default()
+        };
+        state.sync_keyed_rows(&old, &mut reordered, |r| r.0, |r| &mut r.1);
+        assert_eq!(reordered, [(20, Unselected), (10, Selected)]);
+        assert_eq!((state.active, state.focus), (Some(1), Some(0)));
+        assert_eq!((state.pressed, state.hover), (Some(RowHit::Close(1)), Some(RowHit::Row(0))));
+        let mut replaced = [(30, Selected), (40, Selected)];
+        state.sync_keyed_rows(&reordered, &mut replaced, |r| r.0, |r| &mut r.1);
+        assert_eq!(replaced, [(30, Selected), (40, Unselected)]);
+        assert_eq!(
+            (state.active, state.focus, state.hover, state.pressed),
+            (Some(0), None, None, None)
+        );
+    }
+
+    #[test]
     fn adjacent_selection_preserves_defaults_and_clamped_endpoints() {
-        let rows = [4, 6, 9];
-        assert_eq!(adjacent_row(&rows[..0], true, |_| false), None);
-        assert_eq!(adjacent_row(&rows, false, |_| false), Some(&4));
-        assert_eq!(adjacent_row(&rows, true, |_| false), Some(&6));
-        assert_eq!(adjacent_row(&rows, false, |row| *row == 4), Some(&4));
-        assert_eq!(adjacent_row(&rows, true, |row| *row == 9), Some(&9));
+        let adjacent = |count, active, key| {
+            let mut state = VirtualListState { active, ..Default::default() };
+            match state.keyboard(SelectionPolicy::Immediate, key, Modifiers::NONE, count, |_| true)
+            {
+                Some(ListEvent::Select(i)) => Some(i),
+                _ => None,
+            }
+        };
+        use KeyCode::{Down, Up};
+        assert_eq!(adjacent(0, None, Down), None);
+        assert_eq!(adjacent(3, None, Up), Some(0));
+        assert_eq!(adjacent(3, None, Down), Some(1));
+        assert_eq!(adjacent(3, Some(0), Up), Some(0));
+        assert_eq!(adjacent(3, Some(2), Down), Some(2));
     }
 
     #[test]
     fn fully_visible_uniform_rows_filter_both_partial_ends() {
-        let viewport = VirtualListCore::new(6.0..33.0);
-        assert_eq!(viewport.fully_visible_uniform_rows(4.0, 10.0, 5), 1..2);
+        let visible = |start, end, extent| {
+            UniformRows {
+                rect: Rect::new(0.0, 0.0, 90.0, end - start),
+                offset: start,
+                orientation: Orientation::Vertical,
+                padding: 4.0,
+                extent,
+            }
+            .visible(5)
+        };
+        assert_eq!(visible(6.0, 33.0, 10.0), 1..2);
+        assert_eq!(visible(14.0, 34.0, 10.0), 1..3);
+        assert_eq!(visible(14.0, 34.0, 0.0), 0..5);
+    }
 
-        let viewport = VirtualListCore::new(14.0..34.0);
-        assert_eq!(viewport.fully_visible_uniform_rows(4.0, 10.0, 5), 1..3);
-        assert_eq!(viewport.fully_visible_uniform_rows(4.0, 0.0, 5), 0..5);
+    #[test]
+    fn fractional_pointer_at_deep_scroll_hits_the_last_visible_row() {
+        let rows: Vec<_> = (0..4096).map(|i| (28 * i) as f32..(28 * (i + 1)) as f32).collect();
+        let mut viewport = VirtualListCore::default();
+        viewport.update(
+            Rect::new(0.0, 0.0, 200.0, 56.0),
+            84_000.0,
+            114_688.0,
+            &rows,
+            Clone::clone,
+            0,
+        );
+        assert_eq!(viewport.visible_range, 3000..3002);
+        assert_eq!(viewport.hit(10.0, 55.999, &rows, Clone::clone), Some(3001));
     }
 
     #[test]
     fn row_hit_leaves_section_gaps_empty() {
         let rows = [0.0..10.0, 15.0..30.0];
-        let viewport = VirtualListCore::new(5.0..25.0);
+        let mut viewport = VirtualListCore::default();
+        viewport.update(Rect::new(0.0, 5.0, 25.0, 20.0), 5.0, 30.0, &rows, Clone::clone, 0);
 
         for (position, expected) in
             [(4.0, None), (5.0, Some(0)), (10.0, None), (15.0, Some(1)), (25.0, None)]
         {
-            assert_eq!(viewport.row_at(&rows, Clone::clone, position), expected);
+            assert_eq!(viewport.hit(1.0, position, &rows, Clone::clone), expected);
         }
     }
 }

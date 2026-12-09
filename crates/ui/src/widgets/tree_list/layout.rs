@@ -1,6 +1,11 @@
-use crate::core::Rect;
+use std::cell::OnceCell;
+use std::collections::HashSet;
+use std::ops::Range;
 
-use super::{TreeRowEditorInput, TreeRowInput, TreeRowKey};
+use crate::core::Rect;
+use crate::core::virtual_list::VirtualListCore;
+
+use super::{TreeListInput, TreeRowInput, TreeRowKey};
 
 pub const TREE_ROW_HEIGHT_LOGICAL: f32 = 28.0;
 pub const TREE_ROW_FONT_SIZE_LOGICAL: f32 = 13.0;
@@ -40,163 +45,167 @@ pub struct TreeRowEditorLayout {
     pub text_box_rect: Rect,
 }
 
-pub(super) fn build_tree_layout(
-    rows: &[TreeRowInput],
-    editor: Option<&TreeRowEditorInput>,
-    section_starts: &[TreeRowKey],
-    rect: Rect,
-    scroll_offset_px: f32,
-    dpi: f32,
-) -> TreeListLayout {
-    let row_height = TREE_ROW_HEIGHT_LOGICAL * dpi;
-    let horizontal_padding = TREE_ROW_HORIZONTAL_PADDING_LOGICAL * dpi;
-    let expander_size = TREE_EXPANDER_SIZE_LOGICAL * dpi;
-    let icon_size = TREE_ICON_SIZE_LOGICAL * dpi;
-    let icon_gap = TREE_ICON_GAP_LOGICAL * dpi;
-    let badge_height = (TREE_ROW_FONT_SIZE_LOGICAL + 6.0) * dpi;
-    let badge_padding = TREE_BADGE_HORIZONTAL_PADDING_LOGICAL * dpi;
-    let requested_action_size = TREE_ACTION_SIZE_LOGICAL * dpi;
-    let action_gap = TREE_ACTION_GAP_LOGICAL * dpi;
-    let section_gap = TREE_SECTION_GAP_LOGICAL * dpi;
-    let editor_insert_index = editor.and_then(|editor| {
-        rows.iter().position(|row| row.key == editor.parent_key).map(|index| index + 1)
-    });
-    let mut accumulated_section_gap = 0.0;
-    let mut editor_content_y = None;
+#[derive(Default)]
+pub(super) struct TreeGeometry {
+    spans: Vec<Range<f32>>,
+    editor_span: Option<Range<f32>>,
+    pub viewport: VirtualListCore,
+    pub editor: Option<TreeRowEditorLayout>,
+    visible: Vec<TreeRowLayout>,
+    snapshot: OnceCell<TreeListLayout>,
+    pub dpi: f32,
+}
 
-    let row_layouts = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            if editor_insert_index == Some(index) {
-                editor_content_y = Some(index as f32 * row_height + accumulated_section_gap);
+impl TreeGeometry {
+    pub fn measure(&mut self, input: &TreeListInput, sections: &HashSet<TreeRowKey>, dpi: f32) {
+        self.spans.clear();
+        self.editor_span = None;
+        let height = TREE_ROW_HEIGHT_LOGICAL * dpi;
+        let section_gap = TREE_SECTION_GAP_LOGICAL * dpi;
+        let mut section_count = 0;
+        for row in &input.rows {
+            section_count += usize::from(sections.contains(&row.key));
+            let index = self.spans.len() + usize::from(self.editor_span.is_some());
+            let top = index as f32 * height + section_count as f32 * section_gap;
+            self.spans.push(top..top + height);
+            if input.editor.as_ref().is_some_and(|editor| editor.parent_key == row.key) {
+                self.editor_span = Some(top + height..top + 2.0 * height);
             }
-            if section_starts.contains(&row.key) {
-                accumulated_section_gap += section_gap;
-            }
-            let visual_index = index
-                + usize::from(
-                    editor_insert_index.is_some_and(|insert_index| index >= insert_index),
-                );
-            let row_rect = Rect::new(
-                rect.x,
-                rect.y + visual_index as f32 * row_height + accumulated_section_gap
-                    - scroll_offset_px,
-                rect.w,
-                row_height,
-            );
-            let mut cursor_x =
-                rect.x + horizontal_padding + row.depth as f32 * TREE_ROW_INDENT_LOGICAL * dpi;
-            let expander_rect = Rect::new(
-                cursor_x,
-                row_rect.y + (row_height - expander_size) * 0.5,
-                expander_size,
-                expander_size,
-            );
-            cursor_x += expander_size + icon_gap;
-
-            let icon_rect = row.icon.as_ref().map(|_| {
-                let icon_rect = Rect::new(
-                    cursor_x,
-                    row_rect.y + (row_height - icon_size) * 0.5,
-                    icon_size,
-                    icon_size,
-                );
-                cursor_x += icon_size + icon_gap;
-                icon_rect
-            });
-
-            let action_count = row.trailing_actions.len();
-            let available_action_width = (rect.w - horizontal_padding * 2.0).max(0.0);
-            let action_size = if action_count == 0 {
-                0.0
-            } else {
-                let gaps_width = action_gap * action_count.saturating_sub(1) as f32;
-                requested_action_size.min(
-                    ((available_action_width - gaps_width).max(0.0) / action_count as f32).max(0.0),
-                )
-            };
-            let actions_width = action_size * action_count as f32
-                + action_gap * action_count.saturating_sub(1) as f32;
-            let actions_left = rect.right() - horizontal_padding - actions_width;
-            let action_rects = (0..action_count)
-                .map(|action_index| {
-                    Rect::new(
-                        actions_left + action_index as f32 * (action_size + action_gap),
-                        row_rect.y + (row_height - action_size) * 0.5,
-                        action_size,
-                        action_size,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let trailing_content_left = if action_count == 0 {
-                rect.right() - horizontal_padding
-            } else {
-                actions_left - action_gap
-            };
-
-            let badge_rect = row.badge.map(|badge| {
-                let requested_badge_width = (badge.to_string().len() as f32
-                    * TREE_ROW_FONT_SIZE_LOGICAL
-                    * TREE_BADGE_DIGIT_WIDTH_RATIO
-                    * dpi
-                    + badge_padding * 2.0)
-                    .max(TREE_BADGE_MINIMUM_WIDTH_LOGICAL * dpi);
-                let available_badge_width = (trailing_content_left - cursor_x).max(0.0);
-                let badge_width = requested_badge_width.min(available_badge_width);
-                Rect::new(
-                    trailing_content_left - badge_width,
-                    row_rect.y + (row_height - badge_height) * 0.5,
-                    badge_width,
-                    badge_height,
-                )
-            });
-            let label_right =
-                badge_rect.map(|badge| badge.x - badge_padding).unwrap_or(trailing_content_left);
-            let label_left = cursor_x.min(label_right);
-            let label_rect =
-                Rect::new(label_left, row_rect.y, (label_right - label_left).max(0.0), row_height);
-
-            TreeRowLayout {
-                row_rect,
-                expander_rect,
-                icon_rect,
-                label_rect,
-                badge_rect,
-                action_rects,
-            }
-        })
-        .collect::<Vec<_>>();
-
-    if editor_insert_index == Some(rows.len()) {
-        editor_content_y = Some(rows.len() as f32 * row_height + accumulated_section_gap);
+        }
+        let count = self.spans.len() + usize::from(self.editor_span.is_some());
+        self.viewport.content_height_px =
+            count as f32 * height + section_count as f32 * section_gap;
+        self.dpi = dpi;
     }
 
-    let editor_layout = editor.zip(editor_content_y).map(|(editor, content_y)| {
-        let row_rect = Rect::new(rect.x, rect.y + content_y - scroll_offset_px, rect.w, row_height);
-        let text_box_left =
-            rect.x + horizontal_padding + editor.depth as f32 * TREE_ROW_INDENT_LOGICAL * dpi;
-        let text_box_rect = Rect::new(
-            text_box_left,
-            row_rect.y + 2.0 * dpi,
-            (rect.right() - horizontal_padding - text_box_left).max(0.0),
-            (row_height - 4.0 * dpi).max(0.0),
+    pub fn scroll(&mut self, input: &TreeListInput, rect: Rect) {
+        self.viewport.update(
+            rect,
+            input.scroll_offset_px,
+            self.viewport.content_height_px,
+            &self.spans,
+            Clone::clone,
+            0,
         );
-        TreeRowEditorLayout { row_rect, text_box_rect }
-    });
-
-    let visual_row_count = rows.len() + usize::from(editor_layout.is_some());
-    TreeListLayout {
-        rows: row_layouts,
-        editor: editor_layout,
-        content_height_px: visual_row_count as f32 * row_height + accumulated_section_gap,
+        self.snapshot.take();
+        self.visible.clear();
+        let visible = self.viewport.visible_range.clone();
+        self.visible.extend(
+            self.spans[visible.clone()]
+                .iter()
+                .zip(&input.rows[visible])
+                .map(|(span, row)| layout_row(row, self.viewport.row_rect(span.clone()), self.dpi)),
+        );
+        self.editor = self.editor_span.as_ref().zip(input.editor.as_ref()).map(|(span, editor)| {
+            let row_rect = self.viewport.row_rect(span.clone());
+            let inset = TREE_ROW_HORIZONTAL_PADDING_LOGICAL * self.dpi;
+            let left = inset + editor.depth as f32 * TREE_ROW_INDENT_LOGICAL * self.dpi;
+            let text_box_rect = Rect::new(
+                row_rect.x + left,
+                row_rect.y + 2.0 * self.dpi,
+                (row_rect.w - inset - left).max(0.0),
+                (row_rect.h - 4.0 * self.dpi).max(0.0),
+            );
+            TreeRowEditorLayout { row_rect, text_box_rect }
+        });
     }
+
+    pub fn full(&self, rows: &[TreeRowInput]) -> &TreeListLayout {
+        self.snapshot.get_or_init(|| TreeListLayout {
+            rows: self
+                .spans
+                .iter()
+                .zip(rows)
+                .map(|(span, row)| layout_row(row, self.viewport.row_rect(span.clone()), self.dpi))
+                .collect(),
+            editor: self.editor.clone(),
+            content_height_px: self.viewport.content_height_px,
+        })
+    }
+
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.viewport.hit(x, y, &self.spans, Clone::clone)
+    }
+
+    pub fn row(&self, index: usize) -> &TreeRowLayout {
+        &self.visible[index - self.viewport.visible_range.start]
+    }
+
+    pub fn revealed(&self, index: usize) -> Option<f32> {
+        self.viewport.revealed(self.spans.get(index)?.clone())
+    }
+}
+
+fn layout_row(row: &TreeRowInput, row_rect: Rect, dpi: f32) -> TreeRowLayout {
+    let centered = |left, width, height| {
+        Rect::new(left, row_rect.y + (row_rect.h - height) * 0.5, width, height)
+    };
+    let inset = TREE_ROW_HORIZONTAL_PADDING_LOGICAL * dpi;
+    let icon_gap = TREE_ICON_GAP_LOGICAL * dpi;
+    let icon_size = TREE_ICON_SIZE_LOGICAL * dpi;
+    let expander_size = TREE_EXPANDER_SIZE_LOGICAL * dpi;
+    let indent = row_rect.x + inset + row.depth as f32 * TREE_ROW_INDENT_LOGICAL * dpi;
+    let expander_rect = centered(indent, expander_size, expander_size);
+    let icon_left = expander_rect.right() + icon_gap;
+    let icon_rect = row.icon.is_some().then(|| centered(icon_left, icon_size, icon_size));
+    let text_start = icon_rect.map_or(icon_left, |icon| icon.right() + icon_gap);
+
+    let count = row.trailing_actions.len();
+    let gap = TREE_ACTION_GAP_LOGICAL * dpi;
+    let gaps_width = gap * count.saturating_sub(1) as f32;
+    let available = (row_rect.w - inset * 2.0 - gaps_width).max(0.0);
+    let size = (TREE_ACTION_SIZE_LOGICAL * dpi).min(available / count.max(1) as f32);
+    let end = row_rect.right() - inset;
+    let actions_left = end - (size * count as f32 + gaps_width);
+    let action_rects: Vec<_> = (0..count)
+        .map(|index| centered(actions_left + index as f32 * (size + gap), size, size))
+        .collect();
+    let badge_right = action_rects.first().map_or(end, |action| action.x - gap);
+    let badge_padding = TREE_BADGE_HORIZONTAL_PADDING_LOGICAL * dpi;
+    let badge_rect = row.badge.map(|badge| {
+        let digits = badge.checked_ilog10().unwrap_or(0) + 1;
+        let width =
+            (digits as f32 * TREE_ROW_FONT_SIZE_LOGICAL * TREE_BADGE_DIGIT_WIDTH_RATIO * dpi
+                + 2.0 * badge_padding)
+                .max(TREE_BADGE_MINIMUM_WIDTH_LOGICAL * dpi)
+                .min((badge_right - text_start).max(0.0));
+        centered(badge_right - width, width, (TREE_ROW_FONT_SIZE_LOGICAL + 6.0) * dpi)
+    });
+    let text_end = badge_rect.map_or(badge_right, |badge| badge.x - badge_padding);
+    let label_rect = Rect::new(
+        text_start.min(text_end),
+        row_rect.y,
+        (text_end - text_start).max(0.0),
+        row_rect.h,
+    );
+    TreeRowLayout { row_rect, expander_rect, icon_rect, label_rect, badge_rect, action_rects }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::widgets::tree_list::{TreeRowExpansion, TreeRowKey, TreeRowSelection};
+    use crate::widgets::tree_list::{
+        TreeRowEditorInput, TreeRowExpansion, TreeRowKey, TreeRowSelection,
+    };
+
+    fn build_tree_layout(
+        rows: &[TreeRowInput],
+        editor: Option<&TreeRowEditorInput>,
+        sections: &[TreeRowKey],
+        rect: Rect,
+        offset: f32,
+        dpi: f32,
+    ) -> TreeListLayout {
+        let input = TreeListInput {
+            rows: rows.to_vec(),
+            editor: editor.cloned(),
+            scroll_offset_px: offset,
+        };
+        let mut geometry = TreeGeometry::default();
+        geometry.measure(&input, &sections.iter().copied().collect(), dpi);
+        geometry.scroll(&input, rect);
+        geometry.full(&input.rows).clone()
+    }
 
     fn row(depth: usize) -> TreeRowInput {
         TreeRowInput {
@@ -213,9 +222,28 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_projects_only_visible_rows_until_a_full_layout_is_requested() {
+        let mut geometry = TreeGeometry::default();
+        let rows: Vec<_> =
+            (0..4096).map(|key| TreeRowInput { key: TreeRowKey(key), ..row(0) }).collect();
+        let mut input = TreeListInput { rows, ..Default::default() };
+        geometry.measure(&input, &HashSet::new(), 1.0);
+        let viewport = Rect::new(0.0, 0.0, 200.0, TREE_ROW_HEIGHT_LOGICAL * 2.0);
+        for first in [0, 256, 4094] {
+            input.scroll_offset_px = first as f32 * TREE_ROW_HEIGHT_LOGICAL;
+            geometry.scroll(&input, viewport);
+            assert_eq!(geometry.visible.len(), 2);
+            assert_eq!(geometry.row_at(1.0, 1.0), Some(first));
+            assert!(geometry.snapshot.get().is_none());
+        }
+        assert_eq!(geometry.full(&input.rows).rows.len(), input.rows.len());
+        assert_eq!(geometry.full(&input.rows).rows[4094].row_rect, geometry.visible[0].row_rect);
+    }
+
+    #[test]
     fn layout_keeps_rows_inside_their_scrolled_content_space() {
         let layout =
-            build_tree_layout(&[row(3)], None, &[], Rect::new(20.0, 10.0, 180.0, 100.0), 8.0, 1.5);
+            build_tree_layout(&[row(3)], None, &[], Rect::new(20.0, 10.0, 180.0, 32.0), 8.0, 1.5);
 
         assert_eq!(layout.content_height_px, TREE_ROW_HEIGHT_LOGICAL * 1.5);
         assert_eq!(layout.rows[0].row_rect.y, 2.0);
@@ -311,7 +339,7 @@ mod tests {
             &[parent, section_row],
             Some(&editor),
             &[TreeRowKey(2)],
-            Rect::new(0.0, 0.0, 240.0, 100.0),
+            Rect::new(0.0, 0.0, 240.0, 80.0),
             5.0,
             1.0,
         );

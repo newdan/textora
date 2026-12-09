@@ -59,7 +59,7 @@ pub struct ListItem {
     pub closeable: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct ListStyle {
     pub row_h_logical: f32,     // 例如 24
     pub item_w_logical: f32,    // Horizontal 模式列宽（Vertical 忽略）
@@ -112,13 +112,14 @@ pub enum ListAction {
     ContextRequested { index: usize, anchor_px: (f32, f32) },
 }
 
+#[derive(Debug)]
 pub struct ListWidget {
+    policy: SelectionPolicy,
     state: VirtualListState,
     rect: Rect,
     items: Vec<ListItem>,
     style: ListStyle,
     scroll_offset: f32,
-    orientation: Orientation,
     first_measured: usize,
     labels: Vec<String>,
     dpi: f32,
@@ -129,16 +130,56 @@ impl ListWidget {
     pub fn new(style: ListStyle, orientation: Orientation) -> Self {
         Self {
             state: VirtualListState::default(),
+            policy: SelectionPolicy::Deferred(orientation),
             rect: Rect::ZERO,
             items: Vec::new(),
             style,
             scroll_offset: 0.0,
-            orientation,
             first_measured: 0,
             labels: Vec::new(),
             dpi: 1.0,
             accessibility_label: None,
         }
+    }
+
+    pub(crate) fn select_on_press(mut self) -> Self {
+        self.policy = SelectionPolicy::RowOnPress(self.policy.orientation());
+        self
+    }
+    pub(crate) fn detach_layout(&mut self) {
+        self.rect = Rect::ZERO;
+        self.state.hover = None;
+    }
+
+    pub(crate) fn pressed_close_index(&self) -> Option<usize> {
+        match self.state.pressed {
+            Some(RowHit::Close(index)) => Some(index),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_press(&mut self) {
+        self.state.pressed = None;
+    }
+
+    pub(crate) fn scroll_offset(&self) -> f32 {
+        self.scroll_offset
+    }
+    #[cfg(test)]
+    pub(crate) fn active_index(&self) -> Option<usize> {
+        self.state.active
+    }
+    pub(crate) fn scroll_by(
+        &mut self,
+        delta: f32,
+        content_extent: f32,
+        viewport_extent: f32,
+    ) -> Option<f32> {
+        VirtualListCore::scroll_by(&mut self.scroll_offset, delta, content_extent, viewport_extent)
+    }
+    pub(crate) fn clamp_scroll(&mut self, content_extent: f32, viewport_extent: f32) {
+        self.scroll_offset =
+            VirtualListCore::clamp_scroll(self.scroll_offset, content_extent, viewport_extent);
     }
 
     pub fn with_id(mut self, id: WidgetId) -> Self {
@@ -186,7 +227,7 @@ impl ListWidget {
 
     /// pinned item 左侧竖线占用的总宽度（0 表示非 pinned 或 Horizontal 模式）
     fn pinned_left_offset(&self, item: &ListItem, dpi: f32) -> f32 {
-        if item.pinned && self.orientation == Orientation::Vertical {
+        if item.pinned && self.policy.orientation() == Orientation::Vertical {
             PIN_BAR_WIDTH_LOGICAL * dpi + PIN_BAR_MARGIN_LOGICAL * dpi
         } else {
             0.0
@@ -194,13 +235,13 @@ impl ListWidget {
     }
 
     fn rows(&self, dpi: f32) -> UniformRows {
-        let (padding, extent) = match self.orientation {
+        let (padding, extent) = match self.policy.orientation() {
             Orientation::Vertical => (self.style.pad_y_logical, self.style.row_h_logical),
             Orientation::Horizontal => (self.style.pad_x_logical, self.style.item_w_logical),
         };
         UniformRows {
             rect: self.rect,
-            orientation: self.orientation,
+            orientation: self.policy.orientation(),
             padding: padding * dpi,
             extent: extent * dpi,
             offset: self.scroll_offset,
@@ -218,10 +259,13 @@ impl ListWidget {
     /// 检查点击是否在 close button 区域内（仅 hovered 的 closeable item）。
     /// 返回 Some(sorted_index) 表示命中。item_rect 已内含 scroll_offset。
     pub(crate) fn hit_close_btn(&self, px: f32, py: f32, dpi: f32) -> Option<usize> {
+        self.close_at(self.state.hovered()?, px, py, dpi)
+    }
+
+    fn close_at(&self, i: usize, px: f32, py: f32, dpi: f32) -> Option<usize> {
         if !self.rect.contains(px, py) {
             return None;
         }
-        let i = self.state.hovered()?;
         let item = self.items.get(i)?;
         if !item.closeable || item.kind != ListItemKind::Normal {
             return None;
@@ -261,7 +305,7 @@ impl ListWidget {
         let metrics = ctx.theme.control_metrics();
         if item.kind == ListItemKind::Separator {
             let t = dpi.max(1.0);
-            let separator = match self.orientation {
+            let separator = match self.policy.orientation() {
                 Orientation::Vertical => {
                     Rect::new(r.x + pad, r.y + (r.h - t) * 0.5, r.w - 2.0 * pad, t)
                 }
@@ -298,7 +342,7 @@ impl ListWidget {
         if item.pinned {
             let width = PIN_BAR_WIDTH_LOGICAL * dpi;
             let inset = metrics.content_spacing_logical * dpi;
-            let bar = match self.orientation {
+            let bar = match self.policy.orientation() {
                 Orientation::Vertical => {
                     Rect::new(r.x + pad, r.y + inset, width, r.h - 2.0 * inset)
                 }
@@ -446,16 +490,16 @@ impl Widget for ListWidget {
     }
 
     fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let id = self.state.id?;
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
-            return None;
-        }
-        let root_id = AccessibilityId::from(id);
-        let mut root =
-            AccessibilityNode::new(root_id, AccessibilityRole::List, ctx.screen_bounds(self.rect))
-                .with_name(self.accessibility_label.as_deref().unwrap_or("列表"))
-                .with_focused(self.state.focused && self.state.focus.is_none())
-                .with_action(AccessibilityAction::Focus);
+        let mut root = self
+            .state
+            .accessibility_root(
+                ctx,
+                self.rect,
+                AccessibilityRole::List,
+                self.accessibility_label.as_deref().unwrap_or("列表"),
+            )?
+            .with_focused(self.state.focused && self.state.focus.is_none());
+        let root_id = root.id;
         let rows = self.rows(self.dpi);
         for index in rows.intersecting(self.items.len()) {
             let item = &self.items[index];
@@ -485,8 +529,8 @@ impl Widget for ListWidget {
     ) -> Option<WidgetAction> {
         let id = self.state.id?;
         let root_id = AccessibilityId::from(id);
-        if request.target == root_id && request.action == AccessibilityAction::Focus {
-            return Some(WidgetAction::Control(ControlAction::FocusRequested { id }));
+        if let Some(action) = self.state.focus_action(request) {
+            return Some(action);
         }
         let index = (0..self.items.len()).find(|index| {
             root_id.child(*index as u64 + 1) == request.target && self.is_selectable(*index)
@@ -503,13 +547,20 @@ impl Widget for ListWidget {
 
     fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
         let target = VirtualListCore::target(ev, |x, y| {
-            self.hit_close_btn(x, y, ctx.dpi)
+            let close_row = match ev {
+                Event::MouseUp { button: crate::MouseButton::Left, .. } => {
+                    self.pressed_close_index().or(self.state.hovered())
+                }
+                _ => self.state.hovered(),
+            };
+            close_row
+                .and_then(|index| self.close_at(index, x, y, ctx.dpi))
                 .map(RowHit::Close)
                 .or_else(|| self.hit_row(x, y, ctx.dpi).map(RowHit::Row))
         });
         let event = VirtualListCore::dispatch(
             &mut self.state,
-            SelectionPolicy::Deferred(self.orientation),
+            self.policy,
             ev,
             ctx,
             target,

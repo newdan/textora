@@ -772,26 +772,30 @@ impl App {
             let inspector_panel = self.editor_runtime.active_inspector_panel();
             // Phase 6：注入 tab bar 数据
             {
-                let tab_infos: Vec<ui::tab_bar::TabInfo> = self
+                let (tab_ids, tab_infos): (Vec<_>, Vec<_>) = self
                     .editor_tab_ids_in_order()
                     .into_iter()
                     .enumerate()
                     .filter_map(|(index, tab_id)| {
                         let save_context = self.editor_save_context(tab_id)?;
-                        Some(ui::tab_bar::TabInfo {
-                            title: save_context.title,
-                            file_path: save_context.file_path,
-                            is_dirty: save_context.dirty,
-                            pinned: self.is_editor_tab_pinned_at(index),
-                            language: String::new(),
-                        })
+                        Some((
+                            tab_id,
+                            ui::tab_bar::TabInfo {
+                                title: save_context.title,
+                                file_path: save_context.file_path,
+                                is_dirty: save_context.dirty,
+                                pinned: self.is_editor_tab_pinned_at(index),
+                                language: String::new(),
+                            },
+                        ))
                     })
-                    .collect();
+                    .unzip();
+                self.ui_shell.set_sidebar_tab_ids(tab_ids);
                 let active_tab_index = self.active_editor_index();
                 let has_back_history = self.editor_has_back_history();
                 let has_forward_history = self.editor_has_forward_history();
                 self.ui_shell.set_tabs_input(
-                    tab_infos.clone(),
+                    tab_infos,
                     active_tab_index,
                     has_back_history,
                     has_forward_history,
@@ -806,12 +810,7 @@ impl App {
                         .window()
                         .is_some_and(|window| window.fullscreen().is_some());
                 let header_layout = sidebar_header_layout(fullscreen);
-                self.ui_shell.set_sidebar_input(
-                    self.ui_shell.sidebar_cfg().clone(),
-                    tab_infos,
-                    active_tab_index,
-                    header_layout,
-                );
+                self.ui_shell.set_sidebar_header_layout(header_layout);
 
                 let file_path = self.active_editor_file_path();
                 let unsaved_title =
