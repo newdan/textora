@@ -1692,7 +1692,7 @@ fn search_text_drag_requests_redraw_in_the_same_pointer_event_cycle() {
         px: search_rect.right() - 8.0,
         py: search_rect.y + search_rect.h * 0.5,
     }));
-    assert!(app.window_runtime.redraw_is_requested(), "drag selection should schedule a redraw");
+    assert!(app.window_runtime.has_redraw_request(), "drag selection should schedule a redraw");
     assert!(
         app.document_runtime.editor_runtime.take_redraw_request(),
         "drag selection should wake the renderer without waiting for about_to_wait"

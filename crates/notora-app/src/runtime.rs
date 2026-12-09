@@ -27,8 +27,6 @@ mod persistence_runtime;
 mod product_effects;
 #[path = "runtime/session_restore_runtime.rs"]
 mod session_restore_runtime;
-#[path = "runtime/window_runtime.rs"]
-mod window_runtime;
 #[path = "runtime/workspace_completions.rs"]
 mod workspace_completions;
 #[path = "runtime/workspace_transition_runtime.rs"]
@@ -44,10 +42,13 @@ use appkit_core::tab_set::types::TabId;
 use appkit_shell::editor_runtime::input_latency::{InputEventKind, InputLatencyLog};
 use appkit_shell::editor_runtime::{
     EditorNotification, EditorOutcome, EditorRuntime, EditorRuntimeConfig, EditorRuntimeError,
-    EditorSurfacePaint, RenderError, SurfaceFrameReport, SurfaceFrameSubmission, SurfaceSkipReason,
+    EditorSurfacePaint, RenderError, SurfaceFrameSubmission,
 };
 use appkit_shell::frame_pacer::WindowFramePacer;
-use appkit_shell::{DrainStart, ProductHost, ProductWakeHandle, ShellEffect, ShellEvent};
+use appkit_shell::{
+    DesktopWindowState, DrainStart, ProductHost, ProductWakeHandle, ShellEffect, ShellEvent,
+    SurfaceSkipRecovery, drag_window, window_frame_state,
+};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::WindowAttributes;
@@ -91,7 +92,6 @@ use self::persistence_runtime::{PersistenceCompletionOutcome, PersistenceRuntime
 use self::session_restore_runtime::{
     SessionRestore, SessionRestoreFocusPolicy, SessionRestoreRuntime,
 };
-use self::window_runtime::WindowRuntime;
 use self::workspace_transition_runtime::WorkspaceTransitionRuntime;
 
 const PRODUCT_WINDOW_TITLE: &str = "notora";
@@ -267,14 +267,14 @@ pub struct NotoraRuntime {
     external_file_close_prompt: ExternalFileClosePrompt,
     external_file_save_path_chooser: ExternalFileSavePathChooser,
     workspace_transition_runtime: WorkspaceTransitionRuntime,
-    window_runtime: WindowRuntime,
+    window_runtime: DesktopWindowState,
     input_latency: Option<InputLatencyLog>,
 }
 
 struct RuntimeShellEffectTarget<'a> {
     document_runtime: &'a mut DocumentRuntime,
     persistence_runtime: &'a mut PersistenceRuntime,
-    window_runtime: &'a mut WindowRuntime,
+    window_runtime: &'a mut DesktopWindowState,
     settings_file: &'a std::path::Path,
 }
 
@@ -372,7 +372,7 @@ impl NotoraRuntime {
             external_file_close_prompt: Box::new(prompt_external_file_close),
             external_file_save_path_chooser: Box::new(choose_external_file_save_path),
             workspace_transition_runtime: WorkspaceTransitionRuntime::default(),
-            window_runtime: WindowRuntime::new(),
+            window_runtime: DesktopWindowState::new(),
             input_latency: InputLatencyLog::open(),
         };
         app.synchronize_product_focus();
@@ -627,7 +627,7 @@ impl NotoraRuntime {
         let editor_pane_mode =
             crate::render::selected_editor_pane_mode(self.action_runtime.state());
         let title_height =
-            window_runtime::frame_state(self.document_runtime.editor().window()).title_height(dpi);
+            window_frame_state(self.document_runtime.editor().window()).title_height(dpi);
         let mut layout = ShellLayout::compute_below_title_bar(
             ShellLayoutInput {
                 window_width_px,
@@ -1012,7 +1012,7 @@ impl NotoraRuntime {
         };
         match action {
             WindowFrameAction::Drag => {
-                if let Err(error) = window_runtime::drag_window(window) {
+                if let Err(error) = drag_window(window) {
                     eprintln!("notora window drag failed: {error}");
                 }
             }
@@ -1325,22 +1325,18 @@ impl NotoraRuntime {
             .document_runtime
             .editor_mut()
             .with_render_resources(|_, resources| resources.last_surface_report());
-        match report {
-            Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Timeout)) => {
-                self.window_runtime.schedule_redraw();
-            }
-            Some(SurfaceFrameReport::Skipped(
-                SurfaceSkipReason::Lost | SurfaceSkipReason::Outdated,
-            )) => {
+        match SurfaceSkipRecovery::from_report(report) {
+            SurfaceSkipRecovery::RetryFrame => self.window_runtime.schedule_redraw(),
+            SurfaceSkipRecovery::ReconfigureSurface => {
                 if let Some((width, height)) = self.document_runtime.editor().surface_size() {
                     self.resize_window(width, height);
                 }
             }
-            Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Occluded)) => {
-                self.set_window_occluded(true);
+            SurfaceSkipRecovery::MarkOccluded => self.set_window_occluded(true),
+            SurfaceSkipRecovery::None if editor_redraw_requested => {
+                self.window_runtime.schedule_redraw();
             }
-            _ if editor_redraw_requested => self.window_runtime.schedule_redraw(),
-            _ => {}
+            SurfaceSkipRecovery::None => {}
         }
     }
 

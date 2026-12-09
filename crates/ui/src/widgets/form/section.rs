@@ -117,45 +117,14 @@ impl FormSection {
             .is_some_and(|row| row.advance_cursor_blink(now))
     }
 
-    fn logical_to_px(value_logical: f32, dpi: f32) -> f32 {
-        value_logical * dpi
-    }
-
-    fn title_gap_px(&self, dpi: f32) -> f32 {
-        Self::logical_to_px(self.style.title_gap_logical, dpi)
-    }
-
-    fn description_gap_px(&self, dpi: f32) -> f32 {
-        Self::logical_to_px(self.style.description_gap_logical, dpi)
-    }
-
-    fn row_gap_px(&self, dpi: f32) -> f32 {
-        Self::logical_to_px(self.style.row_gap_logical, dpi)
-    }
-
-    fn row_height_px(&self, dpi: f32) -> f32 {
-        Self::logical_to_px(self.style.row_height_logical, dpi)
-    }
-
-    fn title_height_px(dpi: f32) -> f32 {
-        Self::logical_to_px(DEFAULT_FORM_SECTION_TITLE_HEIGHT_LOGICAL, dpi)
-    }
-
-    fn description_height_px(dpi: f32) -> f32 {
-        Self::logical_to_px(DEFAULT_FORM_SECTION_DESCRIPTION_HEIGHT_LOGICAL, dpi)
-    }
-
     fn content_origin_y_px(&self, dpi: f32) -> f32 {
-        let title_height = Self::title_height_px(dpi);
-        let title_gap = self.title_gap_px(dpi);
-
+        let base = (DEFAULT_FORM_SECTION_TITLE_HEIGHT_LOGICAL + self.style.title_gap_logical) * dpi;
         if self.description.is_some() {
-            title_height
-                + title_gap
-                + Self::description_height_px(dpi)
-                + self.description_gap_px(dpi)
+            base + (DEFAULT_FORM_SECTION_DESCRIPTION_HEIGHT_LOGICAL
+                + self.style.description_gap_logical)
+                * dpi
         } else {
-            title_height + title_gap
+            base
         }
     }
 
@@ -163,19 +132,12 @@ impl FormSection {
         if self.rows.is_empty() {
             return 0.0;
         }
-
-        let row_height = self.row_height_px(dpi);
-        let row_gap = self.row_gap_px(dpi);
-        let row_count = self.rows.len() as f32;
-        let separator_count = row_count - 1.0;
-        row_height * row_count + row_gap * separator_count
+        let n = self.rows.len() as f32;
+        (self.style.row_height_logical * n + self.style.row_gap_logical * (n - 1.0)) * dpi
     }
 
-    fn rects_intersect(first: Rect, second: Rect) -> bool {
-        first.x < second.right()
-            && first.right() > second.x
-            && first.y < second.bottom()
-            && first.bottom() > second.y
+    fn rects_intersect(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
     }
 
     pub(crate) fn preferred_height(&self, dpi: f32) -> f32 {
@@ -289,31 +251,32 @@ impl Widget for FormSection {
         self.rect = Rect::new(0.0, 0.0, rect.w.max(0.0), rect.h.max(0.0));
         self.row_rects.clear();
 
-        let title_height = Self::title_height_px(ctx.dpi).min(self.rect.h);
+        let dpi = ctx.dpi;
+        let title_height = (DEFAULT_FORM_SECTION_TITLE_HEIGHT_LOGICAL * dpi).min(self.rect.h);
         self.title_rect = Rect::new(0.0, 0.0, self.rect.w, title_height);
         self.title.set_rect(Rect::new(0.0, 0.0, self.title_rect.w, self.title_rect.h), ctx);
 
         let mut cursor_y = title_height;
-        let title_gap = self.title_gap_px(ctx.dpi);
-        let description_gap = self.description_gap_px(ctx.dpi);
-        let row_gap = self.row_gap_px(ctx.dpi);
-
+        let title_gap = self.style.title_gap_logical * dpi;
         self.description_rect = self.description.as_mut().map(|description| {
             cursor_y += title_gap;
-            let description_height =
-                Self::description_height_px(ctx.dpi).min((self.rect.h - cursor_y).max(0.0));
-            let rect = Rect::new(0.0, cursor_y, self.rect.w, description_height.max(0.0));
+            let h = (DEFAULT_FORM_SECTION_DESCRIPTION_HEIGHT_LOGICAL * dpi)
+                .min((self.rect.h - cursor_y).max(0.0));
+            let rect = Rect::new(0.0, cursor_y, self.rect.w, h.max(0.0));
             description.set_rect(Rect::new(0.0, 0.0, rect.w, rect.h), ctx);
-            cursor_y += description_height;
+            cursor_y += h;
             rect
         });
 
-        cursor_y += if self.description_rect.is_some() { description_gap } else { title_gap };
-        let row_height = self.row_height_px(ctx.dpi);
-        let content_height = self.rows_height_px(ctx.dpi);
-        self.content_rect = Rect::new(0.0, cursor_y, self.rect.w, content_height);
+        cursor_y += if self.description_rect.is_some() {
+            self.style.description_gap_logical * dpi
+        } else {
+            title_gap
+        };
+        let row_height = self.style.row_height_logical * dpi;
+        self.content_rect = Rect::new(0.0, cursor_y, self.rect.w, self.rows_height_px(dpi));
 
-        let mut rows = Stack::Vertical.cursor(self.content_rect, row_gap);
+        let mut rows = Stack::Vertical.cursor(self.content_rect, self.style.row_gap_logical * dpi);
         for row in &mut self.rows {
             let row_rect = rows.push(row_height, Align::Stretch);
             row.set_rect(Rect::new(0.0, 0.0, row_rect.w, row_rect.h), ctx);
@@ -336,12 +299,11 @@ impl Widget for FormSection {
         }
 
         let settings = ctx.theme.settings_theme();
-        let corner_radius = Self::logical_to_px(self.style.corner_radius_logical, ctx.dpi);
-        let border_width = Self::logical_to_px(self.style.border_width_logical, ctx.dpi);
-        let separator_width =
-            Self::logical_to_px(DEFAULT_FORM_SECTION_SEPARATOR_WIDTH_LOGICAL, ctx.dpi);
-        let separator_inset =
-            Self::logical_to_px(DEFAULT_FORM_SECTION_SEPARATOR_HORIZONTAL_INSET_LOGICAL, ctx.dpi);
+        let dpi = ctx.dpi;
+        let corner_radius = self.style.corner_radius_logical * dpi;
+        let border_width = self.style.border_width_logical * dpi;
+        let separator_width = DEFAULT_FORM_SECTION_SEPARATOR_WIDTH_LOGICAL * dpi;
+        let separator_inset = DEFAULT_FORM_SECTION_SEPARATOR_HORIZONTAL_INSET_LOGICAL * dpi;
 
         if self.content_rect.w > 0.0 && self.content_rect.h > 0.0 {
             ctx.list.offset = saved_offset;

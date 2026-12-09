@@ -90,32 +90,45 @@ pub enum TitleBarAction {
     ToggleInspectorPanel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleBarButton {
+    Hamburger,
+    Minimize,
+    Maximize,
+    Close,
+    Toggle,
+    Inspector,
+    Toc,
+}
+
+impl TitleBarButton {
+    fn action(self) -> TitleBarAction {
+        match self {
+            Self::Hamburger => TitleBarAction::ToggleSidebar,
+            Self::Minimize => TitleBarAction::MinimizeWindow,
+            Self::Maximize => TitleBarAction::ToggleMaximizeWindow,
+            Self::Close => TitleBarAction::CloseWindow,
+            Self::Toggle => TitleBarAction::ToggleView,
+            Self::Inspector => TitleBarAction::ToggleInspectorPanel,
+            Self::Toc => TitleBarAction::ToggleToc,
+        }
+    }
+}
+
 pub struct TitleBarWidget {
     rect: Rect,
     input: Option<TitleBarInput>,
-    /// 布局后实际显示的文件名。
     displayed_name: String,
-    /// 布局后实际显示的父路径；空间不足时为空。
     displayed_path: String,
-    /// 标题文字可绘制和命中的安全区域。
     text_rect: Rect,
-    /// 实际显示文字占据的区域，用于避免空白标题栏弹出 tooltip。
     text_hit_rect: Rect,
-    /// 缓存实际显示文件名的宽度。
     name_width: f32,
-    /// Precomputed toggle button rect (for hit testing).
     toggle_rect: Rect,
-    /// Precomputed inspector button rect (for hit testing).
     inspector_rect: Rect,
-    /// Precomputed TOC toggle button rect (for hit testing).
     toc_rect: Rect,
     hamburger_rect: Rect,
     window_button_rects: [Rect; 3],
-    hovered_window_button: Option<usize>,
-    hamburger_hovered: bool,
-    toggle_hovered: bool,
-    inspector_hovered: bool,
-    toc_hovered: bool,
+    hovered: Option<TitleBarButton>,
 }
 
 impl Default for TitleBarWidget {
@@ -139,12 +152,21 @@ impl TitleBarWidget {
             toc_rect: Rect::ZERO,
             hamburger_rect: Rect::ZERO,
             window_button_rects: [Rect::ZERO; 3],
-            hovered_window_button: None,
-            hamburger_hovered: false,
-            toggle_hovered: false,
-            inspector_hovered: false,
-            toc_hovered: false,
+            hovered: None,
         }
+    }
+
+    fn button_at(&self, px: f32, py: f32) -> Option<(TitleBarButton, Rect)> {
+        let candidates = [
+            (TitleBarButton::Hamburger, self.hamburger_rect),
+            (TitleBarButton::Minimize, self.window_button_rects[0]),
+            (TitleBarButton::Maximize, self.window_button_rects[1]),
+            (TitleBarButton::Close, self.window_button_rects[2]),
+            (TitleBarButton::Toggle, self.toggle_rect),
+            (TitleBarButton::Inspector, self.inspector_rect),
+            (TitleBarButton::Toc, self.toc_rect),
+        ];
+        candidates.into_iter().find(|&(_, rect)| rect.w > 0.0 && rect.contains(px, py))
     }
 
     pub fn set_input(&mut self, input: TitleBarInput) {
@@ -357,7 +379,7 @@ impl Widget for TitleBarWidget {
 
         if self.hamburger_rect.w > 0.0 {
             let button = self.hamburger_rect;
-            if self.hamburger_hovered {
+            if self.hovered == Some(TitleBarButton::Hamburger) {
                 ctx.list.fill_rounded(
                     button,
                     hover_color,
@@ -367,24 +389,31 @@ impl Widget for TitleBarWidget {
             draw_sidebar_icon(ctx, button, ctx.theme.palette.text_muted);
         }
 
-        let control_icons = ["minus", "maximize", "x"];
-        for (index, button) in self.window_button_rects.iter().enumerate() {
+        let window_controls = [
+            (TitleBarButton::Minimize, "minus", false),
+            (TitleBarButton::Maximize, "maximize", false),
+            (TitleBarButton::Close, "x", true),
+        ];
+        for ((kind, icon, is_close), button) in
+            window_controls.into_iter().zip(&self.window_button_rects)
+        {
             if button.w <= 0.0 {
                 continue;
             }
-            if self.hovered_window_button == Some(index) {
-                let color = if index == 2 { ctx.theme.palette.danger } else { hover_color };
+            let hovered = self.hovered == Some(kind);
+            if hovered {
+                let color = if is_close { ctx.theme.palette.danger } else { hover_color };
                 ctx.list.fill(*button, color);
             }
             let icon_size = WINDOW_ICON_SIZE_LOGICAL * dpi;
-            let icon_color = if index == 2 && self.hovered_window_button == Some(index) {
+            let icon_color = if is_close && hovered {
                 ctx.theme.application_theme().button_danger_foreground
             } else {
                 ctx.theme.palette.text_muted
             };
             draw_icon(
                 ctx.list,
-                control_icons[index],
+                icon,
                 button.x + (button.w - icon_size) * 0.5,
                 button.y + (button.h - icon_size) * 0.5,
                 icon_size,
@@ -426,178 +455,81 @@ impl Widget for TitleBarWidget {
             });
         }
 
-        // 4) Markdown 预览切换按钮
-        if input.can_toggle && self.toggle_rect.w > 0.0 {
-            let r = &self.toggle_rect;
+        let action_buttons = [
+            (TitleBarButton::Toggle, self.toggle_rect, input.can_toggle, input.toggled, "eye"),
+            (
+                TitleBarButton::Inspector,
+                self.inspector_rect,
+                input.inspector.is_some(),
+                input.inspector.is_some_and(|i| i.panel_visible),
+                "palette",
+            ),
+            (TitleBarButton::Toc, self.toc_rect, input.toc_enabled, input.toc_visible, "list-tree"),
+        ];
+        let corner_radius = ctx.theme.control_metrics().compact_corner_radius_logical * dpi;
+        let icon_size = ACTION_ICON_SIZE_LOGICAL * dpi;
+        for (kind, r, visible, active, icon) in action_buttons {
+            if !visible || r.w <= 0.0 {
+                continue;
+            }
             let btn_bg =
-                if self.toggle_hovered { hover_color } else { ctx.theme.editor.background };
-            ctx.list.fill_rounded(
-                Rect::new(r.x, r.y, r.w, r.h),
-                btn_bg,
-                ctx.theme.control_metrics().compact_corner_radius_logical * dpi,
-            );
-
-            let icon_color = if input.toggled {
+                if self.hovered == Some(kind) { hover_color } else { ctx.theme.editor.background };
+            ctx.list.fill_rounded(r, btn_bg, corner_radius);
+            let icon_color = if active {
                 ctx.theme.palette.accent_text
             } else {
                 let mut c = ctx.theme.palette.text_muted;
                 c[3] *= 0.6;
                 c
             };
-            let icon_size = ACTION_ICON_SIZE_LOGICAL * dpi;
-            let icon_x = r.x + (r.w - icon_size) * 0.5;
-            let icon_y = r.y + (r.h - icon_size) * 0.5;
-            draw_icon(ctx.list, "eye", icon_x, icon_y, icon_size, icon_color);
-        }
-
-        // 5) Inspector button
-        if let Some(inspector_input) = input.inspector
-            && self.inspector_rect.w > 0.0
-        {
-            let r = &self.inspector_rect;
-            let btn_bg =
-                if self.inspector_hovered { hover_color } else { ctx.theme.editor.background };
-            ctx.list.fill_rounded(
-                Rect::new(r.x, r.y, r.w, r.h),
-                btn_bg,
-                ctx.theme.control_metrics().compact_corner_radius_logical * dpi,
+            draw_icon(
+                ctx.list,
+                icon,
+                r.x + (r.w - icon_size) * 0.5,
+                r.y + (r.h - icon_size) * 0.5,
+                icon_size,
+                icon_color,
             );
-
-            let icon_color = if inspector_input.panel_visible {
-                ctx.theme.palette.accent_text
-            } else {
-                let mut color = ctx.theme.palette.text_muted;
-                color[3] *= 0.6;
-                color
-            };
-            let icon_size = ACTION_ICON_SIZE_LOGICAL * dpi;
-            let icon_x = r.x + (r.w - icon_size) * 0.5;
-            let icon_y = r.y + (r.h - icon_size) * 0.5;
-            draw_icon(ctx.list, "palette", icon_x, icon_y, icon_size, icon_color);
         }
-
-        // 6) TOC toggle button (only in markdown preview mode)
-        if input.toc_enabled && self.toc_rect.w > 0.0 {
-            let r = &self.toc_rect;
-            let btn_bg = if self.toc_hovered { hover_color } else { ctx.theme.editor.background };
-            ctx.list.fill_rounded(
-                Rect::new(r.x, r.y, r.w, r.h),
-                btn_bg,
-                ctx.theme.control_metrics().compact_corner_radius_logical * dpi,
-            );
-
-            let icon_color = if input.toc_visible {
-                ctx.theme.palette.accent_text
-            } else {
-                let mut c = ctx.theme.palette.text_muted;
-                c[3] *= 0.6;
-                c
-            };
-            let icon_size = ACTION_ICON_SIZE_LOGICAL * dpi;
-            let icon_x = r.x + (r.w - icon_size) * 0.5;
-            let icon_y = r.y + (r.h - icon_size) * 0.5;
-            draw_icon(ctx.list, "list-tree", icon_x, icon_y, icon_size, icon_color);
-        }
-
-        // 分割线已移至 paint_chrome() 中绘制（内容区顶部）
     }
 
     fn hit(&self, px: f32, py: f32) -> bool {
-        // 排除汉堡按钮区域（与背景填充的 bg_x 偏移一致）
         let bg_x =
             self.input.as_ref().map(|input| background_start(input, self.rect.w)).unwrap_or(0.0);
-        let effective = Rect::new(bg_x, 0.0, self.rect.w - bg_x, self.rect.h);
-        effective.contains(px, py)
+        Rect::new(bg_x, 0.0, self.rect.w - bg_x, self.rect.h).contains(px, py)
     }
 
     fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
         match ev {
-            // MouseMove: only consume when inside rect, so the editor
-            // can get the event and show its I-beam cursor when outside.
             Event::MouseMove { px, py } => {
-                self.hamburger_hovered =
-                    self.hamburger_rect.w > 0.0 && self.hamburger_rect.contains(*px, *py);
-                self.hovered_window_button = self
-                    .window_button_rects
-                    .iter()
-                    .position(|rect| rect.w > 0.0 && rect.contains(*px, *py));
-                self.toc_hovered = self.toc_rect.w > 0.0 && self.toc_rect.contains(*px, *py);
-                self.inspector_hovered =
-                    self.inspector_rect.w > 0.0 && self.inspector_rect.contains(*px, *py);
-                self.toggle_hovered =
-                    self.toggle_rect.w > 0.0 && self.toggle_rect.contains(*px, *py);
-
-                if self.toc_hovered
-                    || self.inspector_hovered
-                    || self.toggle_hovered
-                    || self.hamburger_hovered
-                    || self.hovered_window_button.is_some()
-                {
+                self.hovered = self.button_at(*px, *py).map(|(button, _)| button);
+                if self.hovered.is_some() {
                     ctx.cursor_hint = Some(CursorIcon::Pointer);
-                    return Some(WidgetAction::Consumed);
-                }
-
-                if self.rect.contains(*px, *py) {
+                    Some(WidgetAction::Consumed)
+                } else if self.rect.contains(*px, *py) {
                     ctx.cursor_hint = Some(CursorIcon::Default);
                     Some(WidgetAction::Consumed)
                 } else {
-                    self.toc_hovered = false;
-                    self.inspector_hovered = false;
-                    self.toggle_hovered = false;
-                    self.hamburger_hovered = false;
-                    self.hovered_window_button = None;
                     None
                 }
             }
-            // MouseDown: check toggle button first, then consume for title bar.
             Event::MouseDown { px, py, button } => {
-                if *button == MouseButton::Left {
-                    if self.hamburger_rect.w > 0.0 && self.hamburger_rect.contains(*px, *py) {
-                        return Some(WidgetAction::TitleBar(TitleBarAction::ToggleSidebar));
-                    }
-                    for (index, rect) in self.window_button_rects.iter().enumerate() {
-                        if rect.w > 0.0 && rect.contains(*px, *py) {
-                            let action = match index {
-                                0 => TitleBarAction::MinimizeWindow,
-                                1 => TitleBarAction::ToggleMaximizeWindow,
-                                _ => TitleBarAction::CloseWindow,
-                            };
-                            return Some(WidgetAction::TitleBar(action));
-                        }
-                    }
-                }
                 if *button == MouseButton::Left
-                    && self.toggle_rect.w > 0.0
-                    && self.toggle_rect.contains(*px, *py)
+                    && let Some((target, _)) = self.button_at(*px, *py)
                 {
-                    return Some(WidgetAction::TitleBar(TitleBarAction::ToggleView));
-                }
-                if *button == MouseButton::Left
-                    && self.inspector_rect.w > 0.0
-                    && self.inspector_rect.contains(*px, *py)
-                {
-                    return Some(WidgetAction::TitleBar(TitleBarAction::ToggleInspectorPanel));
-                }
-                if *button == MouseButton::Left
-                    && self.toc_rect.w > 0.0
-                    && self.toc_rect.contains(*px, *py)
-                {
-                    return Some(WidgetAction::TitleBar(TitleBarAction::ToggleToc));
+                    return Some(WidgetAction::TitleBar(target.action()));
                 }
                 if self.rect.contains(*px, *py) {
                     ctx.cursor_hint = Some(CursorIcon::Default);
-                    if *button == MouseButton::Left {
-                        Some(WidgetAction::TitleBar(TitleBarAction::DragWindow))
+                    Some(if *button == MouseButton::Left {
+                        WidgetAction::TitleBar(TitleBarAction::DragWindow)
                     } else {
-                        Some(WidgetAction::Consumed)
-                    }
+                        WidgetAction::Consumed
+                    })
                 } else {
                     None
                 }
             }
-            // MouseUp/Wheel: always consume (dock dispatches MouseUp
-            // to ALL children without hit testing; title bar must
-            // consume to prevent fallthrough to editor).
             Event::MouseUp { .. } | Event::Wheel { .. } => Some(WidgetAction::Consumed),
             _ => None,
         }
@@ -612,57 +544,33 @@ impl Widget for TitleBarWidget {
     }
 
     fn tooltip_at(&self, px: f32, py: f32) -> Option<TooltipHint> {
-        if self.hamburger_rect.w > 0.0 && self.hamburger_rect.contains(px, py) {
-            return Some(TooltipHint {
-                label: "显示侧栏".to_owned(),
-                target_rect: self.hamburger_rect,
-            });
-        }
-        for (index, rect) in self.window_button_rects.iter().enumerate() {
-            if rect.w > 0.0 && rect.contains(px, py) {
-                let label = match index {
-                    0 => "最小化",
-                    1 if self.input.as_ref().is_some_and(|input| {
-                        matches!(input.window_chrome, WindowChrome::Custom { maximized: true })
-                    }) =>
-                    {
-                        "还原窗口"
-                    }
-                    1 => "最大化",
-                    _ => "关闭窗口",
-                };
-                return Some(TooltipHint { label: label.to_owned(), target_rect: *rect });
-            }
-        }
-        if self.inspector_rect.w > 0.0 && self.inspector_rect.contains(px, py) {
-            return Some(TooltipHint {
-                label: "思维导图风格".to_string(),
-                target_rect: self.inspector_rect,
-            });
-        }
-        if self.toc_rect.w > 0.0 && self.toc_rect.contains(px, py) {
-            let label = if self.input.as_ref().is_some_and(|input| input.toc_visible) {
-                "隐藏目录 ⌘⇧T"
-            } else {
-                "显示目录 ⌘⇧T"
+        if let Some((button, target_rect)) = self.button_at(px, py) {
+            let label = match button {
+                TitleBarButton::Hamburger => "显示侧栏".to_owned(),
+                TitleBarButton::Minimize => "最小化".to_owned(),
+                TitleBarButton::Maximize => {
+                    let maximized = self.input.as_ref().is_some_and(|i| {
+                        matches!(i.window_chrome, WindowChrome::Custom { maximized: true })
+                    });
+                    if maximized { "还原窗口" } else { "最大化" }.to_owned()
+                }
+                TitleBarButton::Close => "关闭窗口".to_owned(),
+                TitleBarButton::Inspector => "思维导图风格".to_owned(),
+                TitleBarButton::Toc => if self.input.as_ref().is_some_and(|i| i.toc_visible) {
+                    "隐藏目录 ⌘⇧T"
+                } else {
+                    "显示目录 ⌘⇧T"
+                }
+                .to_owned(),
+                TitleBarButton::Toggle => self.input.as_ref()?.toggle_label.clone()?,
             };
-            return Some(TooltipHint { label: label.to_owned(), target_rect: self.toc_rect });
-        }
-        if self.toggle_rect.w > 0.0
-            && self.toggle_rect.contains(px, py)
-            && let Some(input) = &self.input
-        {
-            return input
-                .toggle_label
-                .as_ref()
-                .map(|label| TooltipHint { label: label.clone(), target_rect: self.toggle_rect });
+            return Some(TooltipHint { label, target_rect });
         }
         if self.text_hit_rect.w > 0.0 && self.text_hit_rect.contains(px, py) {
             let input = self.input.as_ref()?;
-            let label = if let Some(path) = &input.file_path {
-                path.to_string_lossy().into_owned()
-            } else {
-                input.unsaved_title.clone()?
+            let label = match &input.file_path {
+                Some(path) => path.to_string_lossy().into_owned(),
+                None => input.unsaved_title.clone()?,
             };
             return Some(TooltipHint { label, target_rect: self.text_hit_rect });
         }

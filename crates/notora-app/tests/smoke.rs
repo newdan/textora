@@ -51,7 +51,7 @@ fn runtime_state_is_owned_by_named_components() {
         "document_runtime: DocumentRuntime",
         "persistence_runtime: PersistenceRuntime",
         "frame_runtime: FrameRuntime",
-        "window_runtime: WindowRuntime",
+        "window_runtime: DesktopWindowState",
     ] {
         assert!(runtime_fields.contains(component), "runtime should own {component}");
     }

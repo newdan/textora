@@ -5,11 +5,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::app::App;
+use appkit_shell::SurfaceSkipRecovery;
 use appkit_shell::editor_runtime::{
     EditorFrame, EditorPaintOptions, EditorRuntime, EmptyFrameTarget, PreeditAdvanceMeasure,
     PreparedPluginContent, RenderResources, SearchHighlightStyle, SurfaceFrameOptions,
-    SurfaceFrameReport, SurfaceFrameSubmission, SurfaceSkipReason, TextCaretReveal,
-    TextHighlightLayer, WindowCornerClip,
+    SurfaceFrameSubmission, TextCaretReveal, TextHighlightLayer, WindowCornerClip,
 };
 use ui::canvas::CanvasViewportSnapshot;
 use ui::plugin::{PLUGIN_EDITOR, PLUGIN_MARKDOWN_EDITOR, PLUGIN_NOVEL_VIEW};
@@ -599,19 +599,19 @@ impl App {
                         format_args!(" report={report:?} err=None"),
                     );
                 }
-                return match report {
-                    Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Occluded)) => {
+                return match SurfaceSkipRecovery::from_report(report) {
+                    SurfaceSkipRecovery::MarkOccluded => {
                         self.platform.defer_redraw_until_unoccluded();
                         FrameRenderOutcome::Aborted
                     }
-                    Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Timeout)) => {
+                    SurfaceSkipRecovery::RetryFrame => {
                         self.platform.schedule_redraw();
                         FrameRenderOutcome::Aborted
                     }
-                    Some(SurfaceFrameReport::Skipped(
-                        SurfaceSkipReason::Outdated | SurfaceSkipReason::Lost,
-                    )) => FrameRenderOutcome::NeedsSurfaceReconfigure,
-                    _ => FrameRenderOutcome::Aborted,
+                    SurfaceSkipRecovery::ReconfigureSurface => {
+                        FrameRenderOutcome::NeedsSurfaceReconfigure
+                    }
+                    SurfaceSkipRecovery::None => FrameRenderOutcome::Aborted,
                 };
             }
             Err(error) => {

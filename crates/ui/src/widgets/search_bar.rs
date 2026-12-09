@@ -64,6 +64,18 @@ impl SearchControl {
         }
     }
 
+    fn action(self) -> SearchBarAction {
+        match self {
+            Self::Close => SearchBarAction::Close,
+            Self::ToggleReplace => SearchBarAction::ToggleReplace,
+            Self::Regex => SearchBarAction::ToggleRegex,
+            Self::Prev => SearchBarAction::Prev,
+            Self::Next => SearchBarAction::Next,
+            Self::Replace => SearchBarAction::Replace,
+            Self::ReplaceAll => SearchBarAction::ReplaceAll,
+        }
+    }
+
     fn accessibility_label(self) -> &'static str {
         match self {
             Self::Close => "关闭查找",
@@ -168,16 +180,19 @@ impl SearchBarWidget {
             _ => return Some(WidgetAction::SearchBar(SearchBarAction::HoverChanged)),
         };
         let control = SearchControl::ALL.into_iter().find(|control| control.id() == id)?;
-        let action = match control {
-            SearchControl::Close => SearchBarAction::Close,
-            SearchControl::ToggleReplace => SearchBarAction::ToggleReplace,
-            SearchControl::Regex => SearchBarAction::ToggleRegex,
-            SearchControl::Prev => SearchBarAction::Prev,
-            SearchControl::Next => SearchBarAction::Next,
-            SearchControl::Replace => SearchBarAction::Replace,
-            SearchControl::ReplaceAll => SearchBarAction::ReplaceAll,
-        };
-        Some(WidgetAction::SearchBar(action))
+        Some(WidgetAction::SearchBar(control.action()))
+    }
+
+    fn replace_focused(&self) -> bool {
+        self.snap.replace_mode && self.snap.focus_replace
+    }
+
+    fn active_box(&self) -> &TextBox {
+        if self.replace_focused() { &self.replace_box } else { &self.find_box }
+    }
+
+    fn active_box_mut(&mut self) -> &mut TextBox {
+        if self.replace_focused() { &mut self.replace_box } else { &mut self.find_box }
     }
 
     pub fn new() -> Self {
@@ -296,12 +311,7 @@ impl SearchBarWidget {
     }
 
     pub fn ime_allowed(&self) -> bool {
-        self.input_focused
-            && if self.snap.replace_mode && self.snap.focus_replace {
-                self.replace_box.ime_allowed()
-            } else {
-                self.find_box.ime_allowed()
-            }
+        self.input_focused && self.active_box().ime_allowed()
     }
 
     pub fn ime_cursor_rect(&self) -> Option<Rect> {
@@ -350,25 +360,11 @@ impl SearchBarWidget {
     }
 
     pub fn next_cursor_blink_at(&self) -> Option<std::time::Instant> {
-        if !self.snap.visible {
-            return None;
-        }
-        if self.snap.replace_mode && self.snap.focus_replace {
-            self.replace_box.next_cursor_blink_at()
-        } else {
-            self.find_box.next_cursor_blink_at()
-        }
+        self.snap.visible.then(|| self.active_box().next_cursor_blink_at()).flatten()
     }
 
     pub fn advance_cursor_blink(&mut self, now: std::time::Instant) -> bool {
-        if !self.snap.visible {
-            return false;
-        }
-        if self.snap.replace_mode && self.snap.focus_replace {
-            self.replace_box.advance_cursor_blink(now)
-        } else {
-            self.find_box.advance_cursor_blink(now)
-        }
+        self.snap.visible && self.active_box_mut().advance_cursor_blink(now)
     }
 }
 
@@ -430,10 +426,8 @@ impl Widget for SearchBarWidget {
 
         if self.mode == SearchBarMode::FindOnly {
             self.paint_document_find_row(ctx, dpi);
-        } else if self.snap.replace_mode {
-            self.paint_find_replace(ctx, dpi, baseline);
         } else {
-            self.paint_find_only(ctx, dpi, baseline);
+            self.paint_find_bar(ctx, dpi, baseline);
         }
     }
 
@@ -508,29 +502,11 @@ impl Widget for SearchBarWidget {
                     return Some(WidgetAction::SearchBar(SearchBarAction::DismissOrClear));
                 }
 
-                let action = if self.snap.replace_mode && self.snap.focus_replace {
-                    self.replace_box.on_event(ev, _ctx)
-                } else {
-                    self.find_box.on_event(ev, _ctx)
-                };
+                let action = self.active_box_mut().on_event(ev, _ctx);
                 self.map_text_box_widget_action(action)
             }
-            Event::ImePreedit { text, cursor } => {
-                let action = if self.snap.replace_mode && self.snap.focus_replace {
-                    self.replace_box
-                        .on_event(&Event::ImePreedit { text: text.clone(), cursor: *cursor }, _ctx)
-                } else {
-                    self.find_box
-                        .on_event(&Event::ImePreedit { text: text.clone(), cursor: *cursor }, _ctx)
-                };
-                self.map_text_box_widget_action(action)
-            }
-            Event::ImeCommit(text) => {
-                let action = if self.snap.replace_mode && self.snap.focus_replace {
-                    self.replace_box.on_event(&Event::ImeCommit(text.clone()), _ctx)
-                } else {
-                    self.find_box.on_event(&Event::ImeCommit(text.clone()), _ctx)
-                };
+            Event::ImePreedit { .. } | Event::ImeCommit(_) => {
+                let action = self.active_box_mut().on_event(ev, _ctx);
                 self.map_text_box_widget_action(action)
             }
             Event::ImeEnable => {
@@ -764,25 +740,7 @@ impl SearchBarWidget {
         );
     }
 
-    /// Paint the find-only bar.
-    fn paint_find_only(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        self.paint_shell(ctx);
-        self.paint_search_icon(ctx);
-        self.paint_text_box_clipped(&self.find_box, self.layout.find_input_rect, ctx);
-        self.paint_controls(ctx, dpi, baseline);
-    }
-
-    /// Paint the find+replace bar (inline single-row layout).
-    fn paint_find_replace(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        self.paint_shell(ctx);
-        self.paint_search_icon(ctx);
-        self.paint_separator(ctx, dpi, baseline);
-        self.paint_text_box_clipped(&self.find_box, self.layout.find_input_rect, ctx);
-        self.paint_text_box_clipped(&self.replace_box, self.layout.replace_input_rect, ctx);
-        self.paint_controls(ctx, dpi, baseline);
-    }
-
-    fn paint_shell(&self, ctx: &mut PaintCtx) {
+    fn paint_find_bar(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
         let row = self.rect;
         let divider_height = SEARCH_DIVIDER_HEIGHT_PX.min(row.h);
         ctx.list.fill(row, ctx.theme.palette.input_bg);
@@ -790,31 +748,53 @@ impl SearchBarWidget {
             Rect::new(row.x, row.bottom() - divider_height, row.w, divider_height),
             ctx.theme.application_theme().divider,
         );
-    }
-
-    fn paint_search_icon(&self, ctx: &mut PaintCtx) {
         let icon_rect = self.layout.search_icon_rect;
-        if icon_rect.w <= 0.0 {
-            return;
+        if icon_rect.w > 0.0 {
+            draw_icon(
+                ctx.list,
+                "search",
+                icon_rect.x,
+                icon_rect.y,
+                icon_rect.w,
+                ctx.theme.application_theme().text_secondary,
+            );
         }
-        let icon_color = ctx.theme.application_theme().text_secondary;
-        draw_icon(ctx.list, "search", icon_rect.x, icon_rect.y, icon_rect.w, icon_color);
-    }
-
-    fn paint_separator(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        let separator_rect = self.layout.separator_rect;
-        if separator_rect.w <= 0.0 {
-            return;
+        if self.snap.replace_mode && self.layout.separator_rect.w > 0.0 {
+            let sep = self.layout.separator_rect;
+            let mut color = ctx.theme.palette.input_fg;
+            color[3] *= 0.6;
+            if let Some(ref mut shaper) = ctx.shaper {
+                ctx.list.text_shaped(
+                    sep.x + (sep.w - BUTTON_WIDE_GLYPH_WIDTH_LOGICAL * dpi) * 0.5,
+                    baseline,
+                    SEARCH_FONT_SIZE_LOGICAL * dpi,
+                    color,
+                    "\u{2192}",
+                    shaper,
+                );
+            }
         }
-        let mut color = ctx.theme.palette.input_fg;
-        color[3] *= 0.6;
-        if let Some(ref mut shaper) = ctx.shaper {
+        self.paint_text_box_clipped(&self.find_box, self.layout.find_input_rect, ctx);
+        if self.snap.replace_mode {
+            self.paint_text_box_clipped(&self.replace_box, self.layout.replace_input_rect, ctx);
+        }
+        self.controls.paint(ctx);
+        let rect = self.layout.auxiliary_text_rect;
+        if rect.w > 0.0
+            && let Some(label) = self.auxiliary_result_text()
+            && let Some(ref mut shaper) = ctx.shaper
+        {
+            let color = if self.snap.match_count > 0 {
+                ctx.theme.palette.input_fg
+            } else {
+                ctx.theme.application_theme().danger_text
+            };
             ctx.list.text_shaped(
-                separator_rect.x + (separator_rect.w - BUTTON_WIDE_GLYPH_WIDTH_LOGICAL * dpi) * 0.5,
+                rect.x,
                 baseline,
                 SEARCH_FONT_SIZE_LOGICAL * dpi,
                 color,
-                "\u{2192}",
+                &label,
                 shaper,
             );
         }
@@ -830,36 +810,6 @@ impl SearchBarWidget {
         ctx.list.cmds.push(crate::core::paint::DrawCmd::PushClip(absolute_clip));
         text_box.paint(ctx);
         ctx.list.cmds.push(crate::core::paint::DrawCmd::PopClip);
-    }
-
-    fn paint_controls(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        self.controls.paint(ctx);
-        self.paint_auxiliary_text(ctx, dpi, baseline);
-    }
-
-    fn paint_auxiliary_text(&self, ctx: &mut PaintCtx, dpi: f32, baseline: f32) {
-        let rect = self.layout.auxiliary_text_rect;
-        if rect.w <= 0.0 {
-            return;
-        }
-        let Some(label) = self.auxiliary_result_text() else {
-            return;
-        };
-        let color = if self.snap.match_count > 0 {
-            ctx.theme.palette.input_fg
-        } else {
-            ctx.theme.application_theme().danger_text
-        };
-        if let Some(ref mut shaper) = ctx.shaper {
-            ctx.list.text_shaped(
-                rect.x,
-                baseline,
-                SEARCH_FONT_SIZE_LOGICAL * dpi,
-                color,
-                &label,
-                shaper,
-            );
-        }
     }
 
     /// Returns the IME cursor rect of the currently focused TextBox.

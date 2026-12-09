@@ -1,13 +1,13 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use appkit_shell::DesktopWindowState;
 use appkit_shell::accessibility_adapter::PlatformAccessibilityAdapter;
 use appkit_shell::editor_runtime::input_latency::InputLatencyLog;
-use appkit_shell::frame_pacer::WindowFramePacer;
-use appkit_shell::window_input::ImeCursorAreaCache;
 use winit::event_loop::EventLoopProxy;
 
 use crate::app_event::AppEvent;
@@ -35,14 +35,22 @@ pub(crate) struct PlatformState {
     event_loop_proxy: Option<EventLoopProxy<AppEvent>>,
     accessibility: Option<PlatformAccessibilityAdapter>,
     redraw_state: RedrawState,
-    redraw_revision: u64,
-    last_cursor_visible: bool,
     mouse: MouseState,
     input_latency: Option<InputLatencyLog>,
-    pub(crate) ime_cursor_area: ImeCursorAreaCache,
-    pub(crate) frame_pacer: WindowFramePacer,
-    #[cfg(target_os = "macos")]
-    latency_critical_activity: Option<appkit_shell::macos::LatencyCriticalActivity>,
+    window: DesktopWindowState,
+}
+
+impl Deref for PlatformState {
+    type Target = DesktopWindowState;
+    fn deref(&self) -> &Self::Target {
+        &self.window
+    }
+}
+
+impl DerefMut for PlatformState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.window
+    }
 }
 
 fn parse_startup_log_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -72,14 +80,9 @@ impl PlatformState {
             event_loop_proxy: None,
             accessibility: None,
             redraw_state: RedrawState::Requested,
-            redraw_revision: 0,
-            last_cursor_visible: true,
             mouse: MouseState::new(),
             input_latency: InputLatencyLog::open(),
-            ime_cursor_area: ImeCursorAreaCache::default(),
-            frame_pacer: WindowFramePacer::default(),
-            #[cfg(target_os = "macos")]
-            latency_critical_activity: None,
+            window: DesktopWindowState::new(),
         }
     }
 
@@ -172,16 +175,12 @@ impl PlatformState {
         if self.redraw_state != RedrawState::DeferredWhileOccluded {
             self.redraw_state = RedrawState::Requested;
         }
-        self.redraw_revision = self.redraw_revision.wrapping_add(1);
-    }
-
-    pub(crate) fn redraw_revision(&self) -> u64 {
-        self.redraw_revision
+        self.window.schedule_redraw();
     }
 
     pub(crate) fn begin_present(&mut self) -> bool {
-        let occluded = self.redraw_is_occluded();
-        if !self.frame_pacer.begin_present(occluded) {
+        self.window.occluded = self.redraw_is_occluded();
+        if !self.window.begin_present() {
             return false;
         }
         self.clear_redraw();
@@ -189,17 +188,7 @@ impl PlatformState {
     }
 
     pub(crate) fn finish_present(&mut self) {
-        self.frame_pacer.finish_present();
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn set_latency_critical(&mut self, focused: bool) {
-        if focused {
-            self.latency_critical_activity
-                .get_or_insert_with(appkit_shell::macos::LatencyCriticalActivity::begin);
-        } else {
-            self.latency_critical_activity = None;
-        }
+        self.window.finish_present();
     }
 
     pub(crate) fn clear_redraw(&mut self) {
@@ -236,14 +225,11 @@ impl PlatformState {
     }
 
     pub(crate) fn update_cursor_visibility(&mut self, visible: bool) {
-        if visible != self.last_cursor_visible {
-            self.record_presented_cursor_visibility(visible);
+        let before = self.window.redraw_revision();
+        self.window.update_cursor_visibility(visible);
+        if self.window.redraw_revision() != before {
             self.schedule_redraw();
         }
-    }
-
-    pub(crate) fn record_presented_cursor_visibility(&mut self, visible: bool) {
-        self.last_cursor_visible = visible;
     }
 
     pub(crate) fn mouse(&self) -> &MouseState {

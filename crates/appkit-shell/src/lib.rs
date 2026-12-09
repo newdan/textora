@@ -52,7 +52,12 @@ pub mod reshape_worker;
 pub mod smooth_scroll;
 pub mod source_spacing;
 pub use clipboard::{ClipboardSnapshot, DocumentClipboard, SystemClipboard, normalize_paste_text};
-pub use desktop_app::{DesktopAppDelegate, DesktopAppShell, DesktopFrames, WindowChrome};
+pub use desktop_app::{
+    DesktopAppDelegate, DesktopAppShell, DesktopFrames, DesktopWindowState, SurfaceSkipRecovery,
+    WindowChrome, drag_window, window_frame_state,
+};
+#[cfg(target_os = "macos")]
+pub use desktop_app::{align_macos_traffic_lights, synchronize_macos_pointer_dragging};
 pub mod snap_tree;
 pub mod tab_runtime;
 pub mod tab_session;

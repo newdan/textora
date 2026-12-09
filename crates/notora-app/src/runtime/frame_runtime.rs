@@ -533,7 +533,7 @@ impl FrameRuntime {
         model: &NotoraRenderModel,
         trace: &mut FrameCpuTrace,
     ) -> Result<(EditorSurfacePaint, Option<SurfaceFrameSubmission>), RenderError> {
-        let frame_state = super::window_runtime::frame_state(editor.window());
+        let frame_state = appkit_shell::window_frame_state(editor.window());
         self.paint_frame_underlay(frame, &input, frame_state);
         let editor_body_rect =
             crate::render::editor_inspector_rects(input.layout, model.inspector_panel.is_some()).0;

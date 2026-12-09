@@ -1,18 +1,310 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
+use crate::editor_runtime::{
+    EditorCursorBlinkPhase, EditorRuntime, SurfaceFrameReport, SurfaceSkipReason,
+};
 use crate::frame_pacer::WindowFramePacer;
+use crate::window_input::ImeCursorAreaCache;
 use crate::{
     ShellEvent,
-    editor_runtime::EditorRuntime,
     window_input::{ui_modifiers, winit_key_to_keycode},
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::window::WindowId;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::frame_pacer::{FrameRequest, input_frame_request};
+
+const DEFAULT_WINDOW_WIDTH_PX: f32 = 1_200.0;
+const DEFAULT_WINDOW_HEIGHT_PX: f32 = 800.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceSkipRecovery {
+    None,
+    RetryFrame,
+    ReconfigureSurface,
+    MarkOccluded,
+}
+
+impl SurfaceSkipRecovery {
+    pub fn from_report(report: Option<SurfaceFrameReport>) -> Self {
+        match report {
+            Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Timeout)) => Self::RetryFrame,
+            Some(SurfaceFrameReport::Skipped(
+                SurfaceSkipReason::Outdated | SurfaceSkipReason::Lost,
+            )) => Self::ReconfigureSurface,
+            Some(SurfaceFrameReport::Skipped(SurfaceSkipReason::Occluded)) => Self::MarkOccluded,
+            _ => Self::None,
+        }
+    }
+}
+
+pub fn window_frame_state(window: Option<&Window>) -> ui::window_frame::WindowFrameState {
+    use ui::window_frame::WindowFrameState;
+    if cfg!(target_os = "macos") {
+        return WindowFrameState::MacOs;
+    }
+    if !cfg!(target_os = "windows") {
+        return WindowFrameState::Native;
+    }
+    if window.is_some_and(|w| w.is_maximized() || w.fullscreen().is_some()) {
+        return WindowFrameState::Maximized;
+    }
+    WindowFrameState::Restored
+}
+
+pub fn drag_window(window: &Window) -> Result<(), winit::error::ExternalError> {
+    #[cfg(target_os = "macos")]
+    if let Some(native_window) = crate::macos::native_window(window) {
+        native_window.setMovable(true);
+    }
+    window.drag_window()
+}
+
+#[cfg(target_os = "macos")]
+pub fn align_macos_traffic_lights(window: &Window) {
+    if window.fullscreen().is_some() {
+        return;
+    }
+    let Some(native_window) = crate::macos::native_window(window) else {
+        return;
+    };
+    let titlebar_height = ui::window_frame::WindowFrameState::MacOs.title_height(1.0);
+    crate::macos::align_traffic_lights(&native_window, f64::from(titlebar_height));
+}
+
+#[cfg(target_os = "macos")]
+pub fn synchronize_macos_pointer_dragging(window: &Window, pointer_position: (f32, f32)) {
+    if objc2_app_kit::NSEvent::pressedMouseButtons() != 0 {
+        return;
+    }
+    let Some(native_window) = crate::macos::native_window(window) else {
+        return;
+    };
+    let size = window.inner_size();
+    let mut frame = ui::window_frame::WindowFrameWidget::default();
+    frame.set_input(
+        ui::window_frame::WindowFrameInput {
+            state: ui::window_frame::WindowFrameState::MacOs,
+            navigation_toggle: ui::window_frame::WindowFrameNavigationToggle::Enabled,
+            ..Default::default()
+        },
+        ui::Rect::new(0.0, 0.0, size.width as f32, size.height as f32),
+        window.scale_factor() as f32,
+    );
+    native_window.setMovable(
+        window.fullscreen().is_none()
+            && frame.is_title_drag_position(pointer_position.0, pointer_position.1),
+    );
+}
+
+/// Shared UI-thread window state: frame pacing, occlusion, redraw, focus, pointer, IME, macOS QoS.
+pub struct DesktopWindowState {
+    focused: bool,
+    width_px: f32,
+    height_px: f32,
+    pointer_position: (f32, f32),
+    last_editor_cursor_visible: bool,
+    redraw_requested: bool,
+    redraw_revision: u64,
+    event_loop_proxy: Option<EventLoopProxy<ShellEvent>>,
+    pub frame_pacer: WindowFramePacer,
+    pub ime_cursor_area: ImeCursorAreaCache,
+    pub occluded: bool,
+    #[cfg(target_os = "macos")]
+    latency_critical_activity: Option<crate::macos::LatencyCriticalActivity>,
+}
+
+impl Default for DesktopWindowState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopWindowState {
+    pub fn new() -> Self {
+        Self {
+            focused: true,
+            width_px: DEFAULT_WINDOW_WIDTH_PX,
+            height_px: DEFAULT_WINDOW_HEIGHT_PX,
+            pointer_position: (0.0, 0.0),
+            last_editor_cursor_visible: true,
+            redraw_requested: true,
+            redraw_revision: 0,
+            event_loop_proxy: None,
+            frame_pacer: WindowFramePacer::default(),
+            ime_cursor_area: ImeCursorAreaCache::default(),
+            occluded: false,
+            #[cfg(target_os = "macos")]
+            latency_critical_activity: None,
+        }
+    }
+
+    pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<ShellEvent>) {
+        self.event_loop_proxy = Some(proxy);
+    }
+
+    pub fn event_loop_proxy(&self) -> Option<EventLoopProxy<ShellEvent>> {
+        self.event_loop_proxy.clone()
+    }
+
+    pub fn synchronize_window_chrome(&mut self, editor_runtime: &EditorRuntime) {
+        #[cfg(target_os = "macos")]
+        if let Some(window) = editor_runtime.window() {
+            align_macos_traffic_lights(window);
+            synchronize_macos_pointer_dragging(window, self.pointer_position);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = editor_runtime;
+    }
+
+    pub fn set_latency_critical(&mut self, active: bool) {
+        #[cfg(target_os = "macos")]
+        if active {
+            self.latency_critical_activity
+                .get_or_insert_with(crate::macos::LatencyCriticalActivity::begin);
+        } else {
+            self.latency_critical_activity = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = active;
+    }
+
+    pub fn set_focused(&mut self, focused: bool, editor_runtime: &mut EditorRuntime) {
+        self.focused = focused;
+        editor_runtime.set_window_focus(focused);
+        self.set_latency_critical(focused && editor_runtime.window().is_some());
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        self.width_px = width as f32;
+        self.height_px = height as f32;
+    }
+
+    pub fn restore_size(&mut self, width_px: f32, height_px: f32) {
+        self.width_px = width_px;
+        self.height_px = height_px;
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        (self.width_px, self.height_px)
+    }
+
+    pub fn set_pointer_position(&mut self, px: f32, py: f32, editor_runtime: &EditorRuntime) {
+        self.pointer_position = (px, py);
+        #[cfg(target_os = "macos")]
+        if let Some(window) = editor_runtime.window() {
+            synchronize_macos_pointer_dragging(window, self.pointer_position);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = editor_runtime;
+    }
+
+    pub fn pointer_position(&self) -> (f32, f32) {
+        self.pointer_position
+    }
+
+    pub fn request_redraw(&mut self, editor_runtime: &mut EditorRuntime) {
+        self.schedule_redraw();
+        editor_runtime.request_redraw();
+    }
+
+    pub fn schedule_redraw(&mut self) {
+        self.redraw_requested = true;
+        self.redraw_revision = self.redraw_revision.wrapping_add(1);
+    }
+
+    pub fn redraw_revision(&self) -> u64 {
+        self.redraw_revision
+    }
+
+    pub fn merge_redraw_request(&mut self, requested: bool) {
+        if requested {
+            self.schedule_redraw();
+        }
+    }
+
+    pub fn mark_frame_rendered(&mut self) {
+        self.redraw_requested = false;
+    }
+
+    pub fn has_redraw_request(&self) -> bool {
+        self.redraw_requested
+    }
+
+    pub fn take_redraw_request(
+        &mut self,
+        editor_runtime_requested: bool,
+        text_cursor_blink_due: bool,
+        editor_cursor_blink_phase: Option<EditorCursorBlinkPhase>,
+    ) -> bool {
+        let editor_cursor_blink_due = match editor_cursor_blink_phase {
+            Some(phase) => {
+                let changed = phase.visible != self.last_editor_cursor_visible;
+                self.last_editor_cursor_visible = phase.visible;
+                changed
+            }
+            None => {
+                self.last_editor_cursor_visible = true;
+                false
+            }
+        };
+        std::mem::take(&mut self.redraw_requested)
+            || editor_runtime_requested
+            || text_cursor_blink_due
+            || editor_cursor_blink_due
+    }
+
+    pub fn update_cursor_visibility(&mut self, visible: bool) {
+        if visible != self.last_editor_cursor_visible {
+            self.last_editor_cursor_visible = visible;
+            self.schedule_redraw();
+        }
+    }
+
+    pub fn record_presented_cursor_visibility(&mut self, visible: bool) {
+        self.last_editor_cursor_visible = visible;
+    }
+
+    pub fn begin_present(&mut self) -> bool {
+        self.frame_pacer.begin_present(self.occluded)
+    }
+
+    pub fn finish_present(&mut self) {
+        self.frame_pacer.finish_present();
+    }
+
+    pub fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        if occluded {
+            self.frame_pacer.stop();
+        } else {
+            self.schedule_redraw();
+        }
+    }
+
+    pub fn pacing_deadline(&self) -> Option<Instant> {
+        self.frame_pacer.deadline()
+    }
+
+    pub fn set_cursor(&self, editor_runtime: &EditorRuntime, cursor_icon: CursorIcon) {
+        if let Some(window) = editor_runtime.window() {
+            window.set_cursor(cursor_icon);
+        }
+    }
+
+    pub fn update_title(&self, editor_runtime: &EditorRuntime, title: &str) {
+        if let Some(window) = editor_runtime.window() {
+            window.set_title(title);
+        }
+    }
+}
 
 pub enum WindowChrome {
     NativeRounded,
@@ -342,5 +634,31 @@ mod tests {
         host.request_frame(FrameRequest::Immediate);
         assert_eq!(host.stages, ["render"]);
         assert!(host.pacer.begin_present(false));
+    }
+
+    #[test]
+    fn window_state_present_and_occlusion_guard_frames() {
+        let mut state = DesktopWindowState::new();
+        assert!(state.begin_present());
+        assert!(!state.begin_present());
+        state.finish_present();
+        assert!(state.begin_present());
+        state.finish_present();
+
+        let start = Instant::now();
+        assert!(state.frame_pacer.request(FrameRequest::Immediate, start));
+        state.set_occluded(true);
+        assert!(!state.begin_present());
+        assert!(!state.frame_pacer.take_tick(start + std::time::Duration::from_millis(20), false));
+        state.set_occluded(false);
+        assert!(state.begin_present());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_frame_reserves_custom_title_bar_at_each_dpi() {
+        for dpi in [1.0, 1.5, 2.0] {
+            assert!(window_frame_state(None).title_height(dpi) > 0.0);
+        }
     }
 }
