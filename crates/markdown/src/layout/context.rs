@@ -192,6 +192,8 @@ pub struct LayoutCtx<'a> {
     /// Crate-private code-block render metadata, kept outside public layout output structs.
     pub(crate) ascii_diagrams: super::ascii_diagram::AsciiDiagramRegistry,
     pub(crate) embedded_images: super::embedded::EmbeddedRegistry,
+    #[cfg(feature = "rich-markdown")]
+    pub(crate) local_images: Option<&'a crate::local_images::LocalImages>,
     pub(crate) allow_embedded: bool,
     /// Active block marker when cursor is in a heading/list/blockquote source range.
     /// Set by the block handler before layout, cleared after.
@@ -227,6 +229,8 @@ impl<'a> LayoutCtx<'a> {
             selection_range: None,
             ascii_diagrams: super::ascii_diagram::AsciiDiagramRegistry::default(),
             embedded_images: super::embedded::EmbeddedRegistry::default(),
+            #[cfg(feature = "rich-markdown")]
+            local_images: None,
             allow_embedded: true,
             active_block_marker: None,
         }
@@ -388,38 +392,30 @@ impl<'a> LayoutCtx<'a> {
                 };
                 if let Some(shaped) = shaped.as_mut() {
                     for span in &line_styles {
-                        if span.style != InlineStyle::Math {
-                            continue;
+                        if span.style == InlineStyle::Math {
+                            super::embedded::register_inline_math(
+                                &mut self.embedded_images,
+                                self.doc,
+                                span,
+                                font_size,
+                                foreground,
+                            );
                         }
-                        let original = self.doc.doc_text_in_range(span.source_range.clone());
-                        let Some(expression) =
-                            original.strip_prefix('$').and_then(|body| body.strip_suffix('$'))
+                        let Some(image) = span
+                            .style
+                            .is_embedded_image()
+                            .then(|| self.embedded_images.image_for(&span.source_range))
+                            .flatten()
                         else {
                             continue;
                         };
-                        let request = crate::embedded::EmbeddedRequest {
-                            kind: crate::embedded::EmbeddedKind::InlineMath,
-                            source: expression,
-                            font_size,
-                            foreground: foreground
-                                .map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8),
-                            background: [0, 0, 0, 0],
-                        };
-                        let Ok(image) = crate::embedded::render_embedded(request) else {
-                            continue;
-                        };
-                        self.embedded_images.register(
-                            span.source_range.clone(),
-                            image.image.clone(),
-                            image.baseline,
-                        );
                         let token_range = span.start..span.start + span.len;
                         if let Some(cluster) = shaped
                             .clusters
                             .iter_mut()
                             .find(|cluster| cluster.byte_range == token_range)
                         {
-                            let advance = image.image.width() as f32;
+                            let advance = image.width;
                             shaped.width += advance - cluster.advance;
                             cluster.advance = advance;
                         }
@@ -450,6 +446,7 @@ impl<'a> LayoutCtx<'a> {
                                 InlineStyle::InlineCode
                                     | InlineStyle::SourceMarker
                                     | InlineStyle::Math
+                                    | InlineStyle::LocalImage
                             )
                         })
                         .map(|span| span.start..span.start + span.len)

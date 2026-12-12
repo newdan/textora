@@ -97,6 +97,7 @@ impl NotoraState {
             | NotoraAction::OpenSettings
             | NotoraAction::ProductSettingsUpdateRequested(..)
             | NotoraAction::RetryProductSettingsPersistence
+            | NotoraAction::NoteStation(..)
             | NotoraAction::SettingsViewChanged
             | NotoraAction::OverlayDismissed
             | NotoraAction::EscapePressed => self.reduce_dialogs(action),
@@ -573,6 +574,9 @@ impl NotoraState {
             }
             NotoraAction::RetryProductSettingsPersistence => {
                 vec![NotoraEffect::PersistProductSettings, NotoraEffect::Redraw]
+            }
+            NotoraAction::NoteStation(action) => {
+                vec![NotoraEffect::RunNoteStation(action), NotoraEffect::Redraw]
             }
             NotoraAction::SettingsViewChanged => vec![NotoraEffect::Redraw],
             NotoraAction::OverlayDismissed => self.dismiss_overlay(),

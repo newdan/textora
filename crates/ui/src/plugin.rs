@@ -4,6 +4,7 @@
 //! [`PluginFactory`] for deferred creation, and [`PluginRegistry`] for dispatch.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use shaping::Shaper;
 use textora_core::buffer::EditHistoryKind;
@@ -477,6 +478,16 @@ pub enum SyncOutcome {
     Updated,
 }
 
+/// Product-selected scope for resolving relative image references in a document.
+pub struct ViewImageResources<'a> {
+    pub document_path: &'a Path,
+    pub workspace_root: &'a Path,
+    /// Directory relative to `workspace_root` containing permitted images.
+    pub resource_directory: &'a Path,
+}
+
+pub type ViewResourceWake = Arc<dyn Fn() + Send + Sync>;
+
 /// Core interface shared by all view plugins.
 pub trait ViewPlugin {
     fn name(&self) -> &str;
@@ -557,6 +568,13 @@ pub trait ViewPluginCapabilities: ViewPlugin {
     }
 
     fn set_view_render_settings(&mut self, _settings: ViewRenderSettings) {}
+
+    fn set_view_image_resources(
+        &mut self,
+        _resources: Option<ViewImageResources<'_>>,
+        _wake: Option<ViewResourceWake>,
+    ) {
+    }
 
     fn set_view_text_spacing_mode(&mut self, _mode: crate::typography::TextSpacingMode) {}
 

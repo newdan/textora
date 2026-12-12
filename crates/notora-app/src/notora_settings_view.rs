@@ -2,12 +2,17 @@
 //!
 //! 本模块只复用 `ui` 的基础表单控件，不复用 Textora 的 `SettingsView` 业务页面。
 
+mod sync;
+
 use std::collections::HashMap;
 
 use ui::ThemeMode;
 use ui::button::{Button, ButtonCollection, ButtonStyle};
 use ui::core::widget::{ControlAction, TextPayload, WidgetId};
-use ui::core::{Dock, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction};
+use ui::core::{
+    Dock, Event, EventCtx, FocusDirection, KeyCode, LayoutCtx, PaintCtx, Rect, Widget,
+    WidgetAction, next_focus_target,
+};
 use ui::form::{FormRow, FormRowStyle, FormSection, FormSectionStyle, FormView, FormViewStyle};
 use ui::inline_group::{CrossAlignment, InlineChild, InlineGroup, MainAlignment};
 use ui::label::{Label, LabelStyle};
@@ -92,6 +97,7 @@ enum NotoraSettingsCategory {
     Editor,
     Interface,
     Workspace,
+    Sync,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +120,7 @@ pub(super) struct NotoraSettingsView {
     form_needs_layout: bool,
     focused_id: Option<WidgetId>,
     text_drafts: HashMap<WidgetId, String>,
+    sync_draft: sync::SyncDraft,
     validation: Option<FieldValidation>,
     message_rect: Rect,
     retry_button: Button,
@@ -138,6 +145,7 @@ impl NotoraSettingsView {
             form_needs_layout: true,
             focused_id: None,
             text_drafts: HashMap::new(),
+            sync_draft: sync::SyncDraft::default(),
             validation: None,
             message_rect: Rect::ZERO,
             retry_button: Button::new(RETRY_PERSISTENCE_ID, action_button_style(settings_theme)),
@@ -152,7 +160,29 @@ impl NotoraSettingsView {
         if self.input == input {
             return;
         }
-        self.form_needs_layout |= self.input.product_settings != input.product_settings;
+        let previous = &self.input.sync;
+        if previous.workspace_key != input.sync.workspace_key
+            || input.sync.source_changed_from(previous)
+        {
+            self.clear_sync_workspace_drafts();
+        }
+        if input.sync.connected && !input.sync.busy {
+            self.clear_submitted_remember_login();
+        }
+        if self.input.sync.local_changes != input.sync.local_changes {
+            self.clear_local_selection();
+        }
+        if self.input.sync.conflict_review.is_some() != input.sync.conflict_review.is_some()
+            || self.input.sync.detach_preview.is_some() != input.sync.detach_preview.is_some()
+            || self.input.sync.local_changes.is_some() != input.sync.local_changes.is_some()
+            || self.input.sync.recycle_preview.is_some() != input.sync.recycle_preview.is_some()
+        {
+            self.form.reset_scroll();
+        }
+        self.form_needs_layout |= self.input.product_settings != input.product_settings
+            || self.active_category == NotoraSettingsCategory::Sync
+                && (self.input.sync != input.sync
+                    || self.input.current_sync_note != input.current_sync_note);
         self.input = input;
     }
 
@@ -176,6 +206,7 @@ impl NotoraSettingsView {
         if self.settings_theme != next_theme {
             self.settings_theme = next_theme;
             self.category_buttons = self.build_category_buttons();
+            self.set_control_focus(self.focused_id);
             self.retry_button.set_style(action_button_style(next_theme));
             self.form_needs_layout = true;
         }
@@ -269,6 +300,19 @@ impl NotoraSettingsView {
                 }
                 self.dispatch_form_event(event, context).or(category_action)
             }
+            Event::KeyDown(KeyCode::Tab, modifiers) => {
+                let direction = if modifiers.shift {
+                    FocusDirection::Backward
+                } else {
+                    FocusDirection::Forward
+                };
+                self.cycle_focus(direction)
+            }
+            Event::KeyDown(..)
+                if self.focused_id == Some(RETRY_PERSISTENCE_ID) && self.retry_is_visible() =>
+            {
+                self.dispatch_retry_event(event, context)
+            }
             Event::KeyDown(..) => self
                 .dispatch_category_event(event, context)
                 .or_else(|| self.dispatch_form_event(event, context)),
@@ -283,6 +327,7 @@ impl NotoraSettingsView {
             NotoraSettingsCategory::Editor => "editor",
             NotoraSettingsCategory::Interface => "interface",
             NotoraSettingsCategory::Workspace => "workspace",
+            NotoraSettingsCategory::Sync => "sync",
         }
     }
 
@@ -293,6 +338,7 @@ impl NotoraSettingsView {
                 (NotoraSettingsCategory::Editor, "编辑器", EDITOR_CATEGORY_ID),
                 (NotoraSettingsCategory::Interface, "界面", INTERFACE_CATEGORY_ID),
                 (NotoraSettingsCategory::Workspace, "工作区", WORKSPACE_CATEGORY_ID),
+                (NotoraSettingsCategory::Sync, "同步", sync::CATEGORY_ID),
             ]
             .into_iter()
             .map(|(category, title, id)| {
@@ -311,6 +357,7 @@ impl NotoraSettingsView {
             EDITOR_CATEGORY_ID => Some(NotoraSettingsCategory::Editor),
             INTERFACE_CATEGORY_ID => Some(NotoraSettingsCategory::Interface),
             WORKSPACE_CATEGORY_ID => Some(NotoraSettingsCategory::Workspace),
+            sync::CATEGORY_ID => Some(NotoraSettingsCategory::Sync),
             _ => None,
         }
     }
@@ -386,9 +433,10 @@ impl NotoraSettingsView {
             NotoraSettingsCategory::Editor => self.editor_sections(),
             NotoraSettingsCategory::Interface => self.interface_sections(),
             NotoraSettingsCategory::Workspace => self.workspace_sections(),
+            NotoraSettingsCategory::Sync => self.sync_sections(),
         };
         self.form.replace_sections_preserving_state(sections, context);
-        self.form.set_keyboard_focus(self.focused_id);
+        self.set_control_focus(self.focused_id);
         self.form_needs_layout = false;
     }
 
@@ -529,6 +577,30 @@ impl NotoraSettingsView {
         FormRow::new(row_label("主题"), None, Box::new(group), self.settings_row_style())
     }
 
+    fn cycle_focus(&mut self, direction: FocusDirection) -> Option<SettingsOverlayAction> {
+        let mut ids = Vec::new();
+        self.category_buttons.collect_focusable_ids(&mut ids);
+        if !self.form_needs_layout {
+            self.form.collect_focusable_ids(&mut ids);
+        }
+        if self.retry_is_visible() {
+            self.retry_button.collect_focusable_ids(&mut ids);
+        }
+        let next = next_focus_target(self.focused_id, &ids, direction)?;
+        self.set_control_focus(Some(next));
+        self.form.reveal_focused_control();
+        Some(SettingsOverlayAction::ViewChanged)
+    }
+
+    fn set_control_focus(&mut self, id: Option<WidgetId>) {
+        self.focused_id = id;
+        let category = id.filter(|id| Self::category_for_id(*id).is_some());
+        let retry = id.filter(|id| *id == RETRY_PERSISTENCE_ID);
+        self.category_buttons.set_keyboard_focus(category);
+        self.retry_button.set_keyboard_focus(retry);
+        self.form.set_keyboard_focus(id.filter(|_| category.is_none() && retry.is_none()));
+    }
+
     fn dispatch_form_event(
         &mut self,
         event: &Event,
@@ -549,18 +621,19 @@ impl NotoraSettingsView {
             WidgetAction::Control(ControlAction::Activated { id }) => {
                 let category = Self::category_for_id(id)?;
                 if self.active_category != category {
+                    if self.active_category == NotoraSettingsCategory::Sync {
+                        self.clear_sync_credentials();
+                    }
                     self.active_category = category;
-                    self.focused_id = None;
                     self.validation = None;
                     self.form_needs_layout = true;
                     self.form.reset_scroll();
                     self.sync_category_selection();
                 }
+                self.set_control_focus(Some(id));
             }
             WidgetAction::Control(ControlAction::FocusRequested { id }) => {
-                self.category_buttons.set_keyboard_focus(Some(id));
-                self.form.set_keyboard_focus(None);
-                self.focused_id = None;
+                self.set_control_focus(Some(id));
             }
             _ => {}
         }
@@ -578,6 +651,10 @@ impl NotoraSettingsView {
             Some(WidgetAction::Control(ControlAction::Activated { .. })) => {
                 Some(SettingsOverlayAction::RetryPersistence)
             }
+            Some(WidgetAction::Control(ControlAction::FocusRequested { id })) => {
+                self.set_control_focus(Some(id));
+                Some(SettingsOverlayAction::ViewChanged)
+            }
             Some(_) => Some(SettingsOverlayAction::ViewChanged),
             None => None,
         }
@@ -587,6 +664,11 @@ impl NotoraSettingsView {
         let WidgetAction::Control(control_action) = action else {
             return None;
         };
+        if self.active_category == NotoraSettingsCategory::Sync
+            && !matches!(control_action, ControlAction::FocusRequested { .. })
+        {
+            return self.sync_control(control_action);
+        }
         match control_action {
             ControlAction::Activated { id } => self.map_activated_control(id),
             ControlAction::Toggled { id, checked } => self.map_toggle(id, checked),
@@ -598,9 +680,7 @@ impl NotoraSettingsView {
                 None
             }
             ControlAction::FocusRequested { id } => {
-                self.focused_id = Some(id);
-                self.category_buttons.set_keyboard_focus(None);
-                self.form.set_keyboard_focus(Some(id));
+                self.set_control_focus(Some(id));
                 Some(SettingsOverlayAction::ViewChanged)
             }
             ControlAction::TextEdited { id, value: TextPayload::Plain(value) } => {
@@ -1012,9 +1092,10 @@ mod tests {
     }
 
     #[test]
-    fn notora_owns_four_product_categories() {
+    fn notora_owns_product_categories_including_sync() {
         let view = laid_out_view();
-        assert_eq!(view.category_buttons.buttons().len(), 4);
+        assert_eq!(view.category_buttons.buttons().len(), 5);
+        assert_eq!(view.category_buttons.buttons()[4].id(), Some(sync::CATEGORY_ID));
         assert_eq!(view.active_category_name(), "appearance");
     }
 

@@ -609,6 +609,14 @@ pub(crate) fn layout_text_block(
             !ctx.allow_embedded || ctx.shaper.is_none(),
             ctx.selection_range,
         );
+        #[cfg(feature = "rich-markdown")]
+        crate::layout::embedded::prepare_local_images(
+            ctx,
+            &mut projected,
+            &mut materialized_styles,
+            font_size,
+            ctx.available_width() - line_indent,
+        );
         let mut projected_verbatim_ranges = projected_verbatim_ranges(&projected);
         if block.text_lines.is_empty() && raw.contains('\t') {
             projected_verbatim_ranges.push(0..projected.text.len());
@@ -667,8 +675,12 @@ pub(crate) fn layout_text_block(
             let source_projection = projected
                 .slice_visual_line_indexed(&visual_grapheme_bytes, 0, seg_start..seg_end)
                 .expect("wrapped visual lines must end at projection grapheme boundaries");
-            let row_height =
-                line_height_for_math(&seg_styles, line_h, font_size, &ctx.embedded_images);
+            let row_height = line_height_for_embedded_images(
+                &seg_styles,
+                line_h,
+                font_size,
+                &ctx.embedded_images,
+            );
             laid_out_lines.push(LaidOutLine {
                 text: w.text.clone(),
                 rect: ui::core::geom::Rect::new(
@@ -807,7 +819,8 @@ pub(in crate::layout::block) fn layout_line_with_styles(
                 Weight::NORMAL,
             )
         });
-        let row_height = line_height_for_math(&seg_styles, line_h, font_size, embedded_images);
+        let row_height =
+            line_height_for_embedded_images(&seg_styles, line_h, font_size, embedded_images);
         // Shaping deferred to render phase (only visible lines)
         result.push(LaidOutLine {
             text: w.text.clone(),
@@ -829,7 +842,7 @@ pub(in crate::layout::block) fn layout_line_with_styles(
     result
 }
 
-pub(in crate::layout::block) fn line_height_for_math(
+fn line_height_for_embedded_images(
     styles: &[StyleSpan],
     default_height: f32,
     font_size: f32,
@@ -838,14 +851,14 @@ pub(in crate::layout::block) fn line_height_for_math(
     let mut ascent = font_size;
     let mut descent = (default_height - font_size).max(0.0);
     for span in styles {
-        if !matches!(span.style, crate::builder::InlineStyle::Math) {
+        if !span.style.is_embedded_image() {
             continue;
         }
         let Some(image) = embedded_images.image_for(&span.source_range) else {
             continue;
         };
         ascent = ascent.max(image.baseline);
-        descent = descent.max(image.image.height() as f32 - image.baseline);
+        descent = descent.max(image.height - image.baseline);
     }
     (ascent + descent).max(default_height)
 }

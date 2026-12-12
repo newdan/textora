@@ -202,6 +202,7 @@ pub(super) fn settings_overlay_action_to_notora_action(
         SettingsOverlayAction::Update(update) => {
             NotoraAction::ProductSettingsUpdateRequested(update)
         }
+        SettingsOverlayAction::NoteStation(action) => NotoraAction::NoteStation(action),
         SettingsOverlayAction::RetryPersistence => NotoraAction::RetryProductSettingsPersistence,
         SettingsOverlayAction::ViewChanged => NotoraAction::SettingsViewChanged,
         SettingsOverlayAction::Dismiss => NotoraAction::OverlayDismissed,

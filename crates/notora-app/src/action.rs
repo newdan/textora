@@ -308,6 +308,7 @@ pub enum NotoraAction {
     ProductSettingsUpdateRequested(ProductSettingsUpdate),
     RetryProductSettingsPersistence,
     SettingsViewChanged,
+    NoteStation(crate::note_station::SyncAction),
     OverlayDismissed,
     EscapePressed,
 }
@@ -316,6 +317,7 @@ pub enum NotoraAction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotoraEffect {
     QueryCards(CardQuery),
+    RunNoteStation(crate::note_station::SyncAction),
     RequestNoteCreation { kind: DocumentKind, target: NoteCreationTarget },
     ExecuteNoteCommand(NoteCommand),
     ExecuteDirectoryCommand(notora_core::WorkspaceDirectoryCommand),

@@ -530,6 +530,31 @@ impl ViewPlugin for MarkdownEditorView {
 }
 
 impl ui::plugin::ViewPluginCapabilities for MarkdownEditorView {
+    #[cfg(feature = "rich-markdown")]
+    fn set_view_image_resources(
+        &mut self,
+        resources: Option<ui::plugin::ViewImageResources<'_>>,
+        wake: Option<ui::plugin::ViewResourceWake>,
+    ) {
+        use crate::local_images::{LocalImageScope, LocalImages};
+
+        let scope = resources.and_then(|resources| {
+            LocalImageScope::new(
+                resources.document_path.to_path_buf(),
+                resources.workspace_root.to_path_buf(),
+                resources.resource_directory.to_path_buf(),
+            )
+        });
+        let layout = &mut self.engine.document_layout;
+        if layout.local_images.as_ref().map(LocalImages::scope) == scope.as_ref() {
+            return;
+        }
+        layout.local_images = scope.map(|scope| LocalImages::new(scope, wake));
+        // The old layout also holds image references within materialized rows.
+        layout.lazy = None;
+        layout.invalidate_local_image_layout();
+    }
+
     fn scrollable(&self) -> Option<&dyn ui::plugin::ScrollableView> {
         Some(&self.engine)
     }

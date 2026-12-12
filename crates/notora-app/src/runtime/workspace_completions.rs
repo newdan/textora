@@ -1,21 +1,30 @@
 use crate::action::{DocumentLoadRequest, MetadataMutation, MetadataMutationOutcome, NotoraAction};
 use crate::product::{
     EncryptedDocumentUnlockOrigin, UnlockedWorkspaceDocument, WorkspaceCompletion,
+    WorkspaceCompletionEnvelope, WorkspaceTitleSave,
 };
+use crate::workspace_controller::ActiveWorkspace;
 use notora_core::{DocumentIdentity, NoteEditorMetadata, NoteId, TagSummary};
 
 use super::NotoraRuntime;
 use super::metadata_mutation_note_id;
 
 impl NotoraRuntime {
-    pub(super) fn apply_workspace_completion(&mut self, completion: WorkspaceCompletion) {
-        match completion {
+    pub(super) fn apply_workspace_completion(&mut self, event: WorkspaceCompletionEnvelope) {
+        let Some(workspace) = self.workspace_controller.active_workspace() else { return };
+        if event.scope.workspace_id != workspace.descriptor.workspace_id
+            || event.scope.generation != workspace.generation
+        {
+            return;
+        }
+        match event.completion {
             WorkspaceCompletion::ConflictCopyCompleted { identity, result } => match result {
                 Ok(()) => self.dispatch_action(NotoraAction::SaveConflictResolved { identity }),
                 Err(message) => self.dispatch_action(NotoraAction::NoteCommandFailed(message)),
             },
-            WorkspaceCompletion::NoteCommandCompleted { result } => {
+            WorkspaceCompletion::NoteCommandCompleted { result, title_save } => {
                 self.synchronize_open_note_path(&result);
+                self.forward_workspace_title_save(&workspace, title_save);
                 self.complete_pending_title_seed(&result);
                 self.dispatch_action(NotoraAction::NoteCommandCompleted(result.clone()));
                 self.install_created_encrypted_note(&result);
@@ -37,7 +46,9 @@ impl NotoraRuntime {
                 metadata,
                 tags,
                 outcome,
+                title_save,
             } => {
+                self.forward_workspace_title_save(&workspace, title_save);
                 self.apply_metadata_completion(mutation, note_id, metadata, tags, outcome);
             }
             WorkspaceCompletion::MetadataMutationFailed { mutation, message } => {
@@ -139,10 +150,31 @@ impl NotoraRuntime {
             WorkspaceCompletion::NavigationTreeFailed { message } => {
                 self.dispatch_action(NotoraAction::NavigationTreeFailed(message));
             }
-            WorkspaceCompletion::WorkspaceChanged { note_relocations, .. } => {
+            WorkspaceCompletion::WorkspaceChanged { changed_paths, note_relocations } => {
                 self.synchronize_external_note_relocations(note_relocations);
+                if self.workspace_controller.active_workspace().as_ref() == Some(&workspace) {
+                    self.synchronize_note_station_scope();
+                    self.observe_note_station_workspace_changes(changed_paths);
+                }
             }
         }
+    }
+
+    fn forward_workspace_title_save(
+        &mut self,
+        workspace: &ActiveWorkspace,
+        title_save: Option<WorkspaceTitleSave>,
+    ) {
+        let Some(saved) = title_save else { return };
+        if self.workspace_controller.active_workspace().as_ref() != Some(workspace) {
+            return;
+        }
+        self.synchronize_note_station_scope();
+        self.observe_note_station_title_save(
+            saved.note_id,
+            &saved.absolute_path,
+            saved.title_revision,
+        );
     }
 
     fn apply_metadata_completion(
@@ -206,6 +238,86 @@ impl NotoraRuntime {
         self.dispatch_action(NotoraAction::ActiveEditorMetadataLoaded { request, metadata, tags });
         if password_unlock {
             self.dispatch_action(NotoraAction::EncryptedNoteUnlockCompleted);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    use notora_core::{NoteEncryption, NoteFileNameBinding, TitleInitialization};
+
+    use super::*;
+    use crate::WorkspaceCommand;
+    use crate::product::{
+        WorkspaceCompletionEnvelope, WorkspaceEventScope, WorkspaceNoteRelocation,
+    };
+    use crate::runtime::tests::{app, install_registered_note};
+
+    #[test]
+    fn watcher_completion_rechecks_the_workspace_scope_before_relocating_a_note() {
+        let mut app = app();
+        let directory = tempfile::tempdir().expect("创建监视器夹具");
+        app.execute_workspace_command(WorkspaceCommand::OpenExisting {
+            root: directory.path().into(),
+        })
+        .expect("打开测试工作区");
+        let workspace = app.workspace_controller.active_workspace().expect("当前工作区");
+        let root = workspace.descriptor.root;
+        let old_path = root.join("旧名.md");
+        let new_path = root.join("新名.md");
+        fs::write(&old_path, "原内容").expect("创建旧名文件");
+        let (identity, tab_id) = install_registered_note(
+            &mut app,
+            old_path.to_str().expect("测试路径为 UTF-8"),
+            "原内容",
+        );
+        let DocumentIdentity::Note(note_id) = identity else { panic!("夹具是工作区笔记") };
+        fs::rename(&old_path, &new_path).expect("模拟 Finder 移动");
+        let relocated = observer_relocation(note_id);
+        let event = |generation| WorkspaceCompletionEnvelope {
+            scope: WorkspaceEventScope {
+                workspace_id: workspace.descriptor.workspace_id,
+                generation,
+            },
+            completion: WorkspaceCompletion::WorkspaceChanged {
+                changed_paths: vec![relocated.to.clone()],
+                note_relocations: vec![relocated.clone()],
+            },
+        };
+        app.apply_workspace_completion(event(workspace.generation.wrapping_add(1)));
+        let path = |app: &NotoraRuntime| {
+            app.document_runtime
+                .editor()
+                .document_summary(tab_id)
+                .expect("笔记仍在编辑器")
+                .path
+                .expect("编辑器仍有路径")
+        };
+        assert_eq!(path(&app), old_path);
+        app.apply_workspace_completion(event(workspace.generation));
+        assert_eq!(path(&app), new_path);
+    }
+
+    fn observer_relocation(note_id: NoteId) -> WorkspaceNoteRelocation {
+        WorkspaceNoteRelocation {
+            note_id,
+            from: PathBuf::from("旧名.md"),
+            to: PathBuf::from("新名.md"),
+            tags: Vec::new(),
+            metadata: NoteEditorMetadata {
+                note_id,
+                starred: false,
+                created_at: SystemTime::UNIX_EPOCH,
+                modified_at: SystemTime::UNIX_EPOCH,
+                encryption: NoteEncryption::Unencrypted,
+                title_initialization: TitleInitialization::Independent,
+                file_name_binding: NoteFileNameBinding::LegacyUnmanaged,
+                title_revision: 0,
+            },
         }
     }
 }

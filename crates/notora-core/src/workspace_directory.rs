@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::scan::{NOTE_STATION_RESOURCES_DIRECTORY, is_workspace_resource_path};
 use crate::{WORKSPACE_METADATA_DIRECTORY_NAME, Workspace, WorkspaceError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,7 @@ fn create_directory(
     requested_name: &str,
 ) -> Result<WorkspaceDirectoryCommandResult, WorkspaceDirectoryCommandError> {
     let directory_name = validate_workspace_directory_name(requested_name)?;
+    let relative_path = parent_relative_path.join(&directory_name);
     let parent_path = if parent_relative_path.as_os_str().is_empty() {
         workspace.root().to_path_buf()
     } else {
@@ -94,6 +96,13 @@ fn create_directory(
             .resolve_relative_path(parent_relative_path)
             .map_err(WorkspaceDirectoryCommandError::InvalidParent)?
     };
+    if is_workspace_resource_path(&relative_path)
+        || parent_path.strip_prefix(workspace.root()).is_ok_and(is_workspace_resource_path)
+    {
+        return Err(WorkspaceDirectoryCommandError::ReservedName {
+            name: NOTE_STATION_RESOURCES_DIRECTORY.to_owned(),
+        });
+    }
     let parent_metadata = match fs::metadata(&parent_path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -114,7 +123,6 @@ fn create_directory(
         });
     }
 
-    let relative_path = parent_relative_path.join(&directory_name);
     let target_path = parent_path.join(&directory_name);
     match fs::symlink_metadata(&target_path) {
         Ok(_) => {
@@ -281,6 +289,30 @@ mod tests {
             create(&workspace, "file", "child"),
             Err(WorkspaceDirectoryCommandError::ParentNotDirectory { .. })
         ));
+    }
+
+    #[test]
+    fn note_station_resources_are_reserved_at_root_and_cannot_receive_user_directories() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should exist");
+        let workspace = Workspace::open_or_initialize(temporary_directory.path())
+            .expect("workspace should initialize");
+        let name = "Note Station 资源";
+        assert!(matches!(
+            create(&workspace, "", "NOTE STATION 资源"),
+            Err(WorkspaceDirectoryCommandError::ReservedName { .. }),
+        ));
+        fs::create_dir(workspace.root().join(name)).expect("sync resource directory exists");
+        assert!(matches!(
+            create(&workspace, name, "manual"),
+            Err(WorkspaceDirectoryCommandError::ReservedName { .. }),
+        ));
+        fs::create_dir(workspace.root().join("notes")).expect("regular directory exists");
+        assert_eq!(
+            create(&workspace, "notes", name)
+                .expect("nested ordinary directory is valid")
+                .relative_path,
+            Path::new("notes").join(name),
+        );
     }
 
     #[test]

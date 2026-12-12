@@ -54,7 +54,7 @@ pub use self::card_model::{NewNoteControlState, NoteToolbarButtonInput, RenderCa
 pub use self::editor_model::EditorPaneState;
 pub(crate) use self::editor_model::{
     add_compact_editor_toolbar_commands, add_document_search_command, add_source_toggle_command,
-    editor_toolbar_input_for_plugin, selected_editor_pane_mode,
+    add_sync_details_command, editor_toolbar_input_for_plugin, selected_editor_pane_mode,
 };
 pub use self::event_routing::{CanvasViewCommand, NotoraEventRoute};
 pub(crate) use self::model::NotoraRenderCache;
@@ -77,6 +77,11 @@ struct RenderedToolbarButton {
     rect: Rect,
     label: String,
     action: NotoraAction,
+}
+
+struct NoteStationStatus {
+    rect: Rect,
+    label: String,
 }
 
 /// 三栏静态壳；仅持有通用 widget 与当帧键到产品动作的映射。
@@ -127,6 +132,7 @@ pub struct NotoraShell {
     card_content_rect: Rect,
     editor_rect: Rect,
     settings_rect: Rect,
+    note_station_status: Option<NoteStationStatus>,
     new_document_menu_rect: Rect,
     new_document_menu_open: bool,
     note_toolbar_buttons: Vec<RenderedToolbarButton>,
@@ -213,6 +219,7 @@ impl NotoraShell {
             card_content_rect: Rect::ZERO,
             editor_rect: Rect::ZERO,
             settings_rect: Rect::ZERO,
+            note_station_status: None,
             new_document_menu_rect: Rect::ZERO,
             new_document_menu_open: false,
             note_toolbar_buttons: Vec::new(),
@@ -338,6 +345,10 @@ impl NotoraShell {
 
     pub fn settings_button_id(&self) -> WidgetId {
         SETTINGS_BUTTON_ID
+    }
+
+    pub(crate) fn focus_note_station_settings(&mut self) {
+        self.settings_overlay.focus_note_station();
     }
 
     fn card_key_for(&mut self, identity: DocumentIdentity) -> CardKey {

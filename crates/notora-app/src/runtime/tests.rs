@@ -26,6 +26,9 @@ use appkit_shell::editor_runtime::{
 };
 use notora_core::{DocumentIdentity, DocumentKind, NavigationScope, WorkspaceId};
 
+// Debug builds run the full Argon2 workload, which can take several seconds under host load.
+const ENCRYPTION_WORKER_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[test]
 fn product_pointer_cursor_takes_priority_over_editor_feedback() {
     use winit::window::CursorIcon;
@@ -169,7 +172,7 @@ fn encrypted_creation_installs_empty_editor_with_unlocked_session() {
         app.dispatch_action(action);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     let (identity, tab_id) = loop {
         app.drain_product_events();
         if let Some(identity) = app.action_runtime.state().library.selected_card
@@ -221,7 +224,7 @@ fn encrypted_note_requires_password_after_runtime_restart() {
     ] {
         creating_app.dispatch_action(action);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     let identity = loop {
         creating_app.drain_product_events();
         if let Some(identity) = creating_app.action_runtime.state().library.selected_card
@@ -262,7 +265,7 @@ fn encrypted_note_requires_password_after_runtime_restart() {
         "incorrect-password".to_owned(),
     )));
     reopening_app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     loop {
         reopening_app.drain_product_events();
         if matches!(
@@ -283,7 +286,7 @@ fn encrypted_note_requires_password_after_runtime_restart() {
         "restart-test-password".to_owned(),
     )));
     reopening_app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     let tab_id = loop {
         reopening_app.drain_product_events();
         if let Some(tab_id) = reopening_app.document_runtime.tab_for(identity) {
@@ -401,7 +404,7 @@ fn create_encrypted_note_for_test(
     ] {
         app.dispatch_action(action);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     loop {
         app.drain_product_events();
         if let Some(identity) = app.action_runtime.state().library.selected_card
@@ -741,7 +744,7 @@ fn encrypted_conflict_copy_uses_a_new_document_identity_and_never_writes_plainte
         app.dispatch_action(action);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     while !target_path.is_file() {
         app.drain_product_events();
         assert!(Instant::now() < deadline, "encrypted conflict copy should finish promptly");
@@ -825,6 +828,7 @@ fn encrypted_conflict_reload_relocks_when_the_external_document_identity_changes
         "replacement-password".to_owned(),
     )));
     app.dispatch_action(NotoraAction::EncryptedNoteDialogSubmitRequested);
+    let deadline = Instant::now() + ENCRYPTION_WORKER_TIMEOUT;
     let reopened_tab_id = loop {
         app.drain_product_events();
         if let Some(tab_id) = app.document_runtime.tab_for(identity) {
@@ -880,6 +884,38 @@ fn install_registered_untitled_external(
     let tab_id =
         app.document_tab_for(identity).expect("untitled external fixture should install a tab");
     (identity, tab_id)
+}
+
+#[test]
+fn synchronized_body_refresh_keeps_the_open_tab_and_rejects_a_later_edit() {
+    let directory = tempfile::tempdir().expect("创建临时测试目录");
+    let path = directory.path().join("同步笔记.md");
+    let mut app = app();
+    let (identity, tab_id) =
+        install_registered_note(&mut app, path.to_str().expect("测试路径是 UTF-8"), "旧版正文");
+    let DocumentIdentity::Note(note_id) = identity else { panic!("预期测试笔记") };
+    let editor = &mut app.document_runtime;
+    let previous = editor.editor().document_summary(tab_id).expect("读取已打开的干净笔记");
+    std::fs::write(&path, "同步的新正文").expect("保存同步的新版本");
+    let updated = crate::editor_adapter::load_document(&path).expect("读取已同步的版本");
+    assert!(editor.install_synchronized_document(note_id, &previous, updated));
+    assert_eq!(editor.tab_for(identity), Some(tab_id));
+    assert!(
+        editor.editor().document_summary(tab_id).expect("新版本存在").content_revision
+            > previous.content_revision
+    );
+    let contents = |app: &NotoraRuntime| {
+        app.document_runtime.editor().document_text_snapshot(tab_id).expect("正文存在").text
+    };
+    assert_eq!(contents(&app), "同步的新正文");
+
+    let editor = &mut app.document_runtime;
+    let previous = editor.editor().document_summary(tab_id).expect("记录下一次刷新开始的版本");
+    let _ = editor.editor_runtime.commit_text(active_editor_input_context(), "后续输入".into());
+    std::fs::write(&path, "另一远端版").expect("模拟另一轮已落盘的远端更新");
+    let updated = crate::editor_adapter::load_document(&path).expect("读取后续远端版");
+    assert!(!editor.install_synchronized_document(note_id, &previous, updated));
+    assert!(contents(&app).contains("后续输入"));
 }
 
 #[test]

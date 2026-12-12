@@ -11,6 +11,8 @@ pub mod embedded;
 pub mod embedded;
 pub mod grapheme_map;
 pub mod layout;
+#[cfg(feature = "rich-markdown")]
+mod local_images;
 pub mod parser;
 pub mod paste;
 pub(crate) mod projection;

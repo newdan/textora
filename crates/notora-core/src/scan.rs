@@ -133,6 +133,9 @@ fn scan_workspace_paths_with_renames(
     let mut affected_notes_by_path = HashMap::new();
     let mut discovered_files = Vec::new();
     for relative_path in minimal_batch_paths(relative_paths) {
+        if is_workspace_resource_path(&relative_path) {
+            continue;
+        }
         for note in &existing_notes {
             if note.relative_path == relative_path || note.relative_path.starts_with(&relative_path)
             {
@@ -146,6 +149,9 @@ fn scan_workspace_paths_with_renames(
                 continue;
             }
         };
+        if path.strip_prefix(workspace.root()).is_ok_and(is_workspace_resource_path) {
+            continue;
+        }
         if path.is_dir() {
             scan_directory(
                 workspace,
@@ -331,6 +337,9 @@ fn scan_directory(
 
     for entry in entries {
         let path = entry.path();
+        if path.strip_prefix(workspace.root()).is_ok_and(is_workspace_resource_path) {
+            continue;
+        }
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(source) => {
@@ -507,6 +516,16 @@ fn should_ignore(path: &Path) -> bool {
         || file_name.starts_with(MACOS_RESOURCE_FORK_PREFIX)
 }
 
+pub const NOTE_STATION_RESOURCES_DIRECTORY: &str = "Note Station 资源";
+
+pub fn is_workspace_resource_path(relative_path: &Path) -> bool {
+    relative_path
+        .components()
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(NOTE_STATION_RESOURCES_DIRECTORY))
+}
+
 fn note_file_stem(path: &Path, kind: DocumentKind) -> Option<&str> {
     let file_name = path.file_name()?.to_str()?;
     match kind {
@@ -532,6 +551,30 @@ mod tests {
 
     use super::{scan_workspace, scan_workspace_paths};
     use crate::{Catalog, DocumentKind, NoteEncryption, NoteFileNameBinding, Workspace};
+
+    #[test]
+    fn note_station_markdown_attachments_are_excluded_from_full_and_targeted_scans() {
+        let directory = tempfile::tempdir().expect("workspace fixture should exist");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("workspace opens");
+        let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
+            .expect("catalog opens");
+        let relative_path = std::path::PathBuf::from("Note Station 资源/binding/attachment.md");
+        let attachment = workspace.root().join(&relative_path);
+        fs::create_dir_all(attachment.parent().expect("attachment has a parent"))
+            .expect("resources directory should exist");
+        fs::write(attachment, "# Attachment").expect("attachment should exist");
+
+        assert_eq!(
+            scan_workspace(&workspace, &catalog).expect("full scan succeeds").indexed_files,
+            0
+        );
+        assert_eq!(
+            scan_workspace_paths(&workspace, &catalog, &[relative_path])
+                .expect("targeted scan succeeds")
+                .indexed_files,
+            0,
+        );
+    }
 
     #[test]
     fn scan_indexes_supported_notes_and_preserves_existing_note_ids() {

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::layout::types::VisualLineProjection;
 use crate::selection::GraphemeIdx;
@@ -80,10 +81,19 @@ pub(crate) enum ProjectionSpanKind {
     /// Literal source text whose internal typography must remain unchanged.
     Verbatim,
     Collapsed,
+    CollapsedImage {
+        destination: Arc<str>,
+    },
     Virtual {
         anchor_byte: SourceByte,
         virtual_grapheme_start: usize,
     },
+}
+
+impl ProjectionSpanKind {
+    pub(crate) fn is_collapsed(&self) -> bool {
+        matches!(self, Self::Collapsed | Self::CollapsedImage { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +122,23 @@ pub(crate) struct TextProjectionBuilder {
 impl TextProjectionBuilder {
     /// Map replacement display text to a single source object, without inventing offsets.
     pub(crate) fn push_collapsed(&mut self, text: &str, source_range: Range<usize>) {
+        self.push_collapsed_span(text, source_range, ProjectionSpanKind::Collapsed);
+    }
+
+    pub(crate) fn push_image(&mut self, text: &str, source_range: Range<usize>, destination: &str) {
+        self.push_collapsed_span(
+            text,
+            source_range,
+            ProjectionSpanKind::CollapsedImage { destination: Arc::from(destination) },
+        );
+    }
+
+    fn push_collapsed_span(
+        &mut self,
+        text: &str,
+        source_range: Range<usize>,
+        kind: ProjectionSpanKind,
+    ) {
         self.flush_pending_gap(source_range.start);
         let visual_start = self.text.len();
         self.text.push_str(text);
@@ -121,7 +148,7 @@ impl TextProjectionBuilder {
         self.spans.push(ProjectionSpan {
             source_range,
             visual_range: visual_start..self.text.len(),
-            kind: ProjectionSpanKind::Collapsed,
+            kind,
         });
     }
 
@@ -748,6 +775,31 @@ impl ProjectedText {
         self
     }
 
+    #[cfg(feature = "rich-markdown")]
+    pub(crate) fn replace_collapsed_span(&mut self, index: usize, replacement: &str) {
+        let span = &self.spans[index];
+        debug_assert!(span.kind.is_collapsed());
+        let start =
+            crate::grapheme_map::grapheme_index_at_byte(&self.text, span.visual_range.start);
+        let end_byte = span.visual_range.end;
+        let end_grapheme = crate::grapheme_map::grapheme_index_at_byte(&self.text, end_byte);
+        // A combining mark after the placeholder can share its last grapheme.
+        let ends_inside_cluster =
+            crate::grapheme_map::byte_at_grapheme_index(&self.text, end_grapheme) < end_byte;
+        let end = end_grapheme + usize::from(ends_inside_cluster);
+        let graphemes = crate::grapheme_map::grapheme_count(replacement);
+        let first_anchor = self.boundaries[start];
+        self.boundaries.splice(start..end, std::iter::repeat_n(first_anchor, graphemes));
+        let delta = replacement.len() as isize - span.visual_range.len() as isize;
+        self.text.replace_range(span.visual_range.clone(), replacement);
+        self.spans[index].visual_range.end =
+            self.spans[index].visual_range.start + replacement.len();
+        for later in &mut self.spans[index + 1..] {
+            later.visual_range.start = shift_visual_byte(later.visual_range.start, delta);
+            later.visual_range.end = shift_visual_byte(later.visual_range.end, delta);
+        }
+    }
+
     pub(crate) fn from_char_anchors(
         text: String,
         char_anchors: Vec<SourceAnchor>,
@@ -912,6 +964,20 @@ fn grapheme_boundary_anchors(text: &str, char_anchors: &[SourceAnchor]) -> Vec<S
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rich-markdown")]
+    #[test]
+    fn image_replacement_retains_grapheme_boundaries_next_to_combining_marks() {
+        let image = "![alt](image.png)";
+        let suffix = "\u{0301}next";
+        let source = format!("{image}{suffix}");
+        let mut builder = super::TextProjectionBuilder::default();
+        builder.push_image("[Image: image.png]", 0..image.len(), "image.png");
+        builder.push_direct(suffix, image.len()..source.len());
+        let mut projected = builder.finish(source.len());
+        projected.replace_collapsed_span(0, "\u{FFFC}");
+        assert_eq!(projected.text, format!("\u{FFFC}{suffix}"));
+        projected.validate(&source).expect("valid visual boundaries after the image token");
+    }
     use super::*;
     use crate::layout::types::VisualLineProjection;
 

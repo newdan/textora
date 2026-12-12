@@ -98,6 +98,20 @@ impl FormView {
         self.focused_id
     }
 
+    /// Scroll an already focused control into view without changing the focus order.
+    pub fn reveal_focused_control(&mut self) {
+        let Some(index) = self.focused_section_index() else { return };
+        let Some(section) = self.section_rects.get(index) else { return };
+        let Some(control) = self.sections[index].focused_control_rect() else { return };
+        let top = section.y + control.y;
+        let bottom = top + control.h;
+        if top < self.scroll_offset || control.h >= self.rect.h {
+            self.set_scroll_offset(top);
+        } else if bottom > self.scroll_offset + self.rect.h {
+            self.set_scroll_offset(bottom - self.rect.h);
+        }
+    }
+
     pub fn focused_ime_cursor_rect(&self) -> Option<Rect> {
         let section_index = self.focused_section_index()?;
         let section_rect = *self.section_rects.get(section_index)?;

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::scan::is_workspace_resource_path;
 use crate::{WORKSPACE_METADATA_DIRECTORY_NAME, Workspace};
 
 const MACOS_FINDER_METADATA_FILE_NAME: &str = ".DS_Store";
@@ -36,7 +37,7 @@ impl std::error::Error for WorkspaceDirectoryScanError {
 
 /// 扫描所有真实目录，包括空目录；返回稳定排序的工作区相对路径。
 ///
-/// 调用方必须在后台 worker 中调用。symlink 与保留 metadata 不会进入结果，也不会被递归。
+/// 调用方必须在后台 worker 中调用。扫描跳过符号链接、保留元数据和同步资源目录。
 pub fn scan_workspace_directories(
     workspace: &Workspace,
 ) -> Result<Vec<PathBuf>, WorkspaceDirectoryScanError> {
@@ -62,10 +63,6 @@ fn scan_directory(
         if should_ignore(&path) {
             continue;
         }
-        let file_type = entry.file_type().map_err(|source| scan_error(&path, "检查", source))?;
-        if file_type.is_symlink() || !file_type.is_dir() {
-            continue;
-        }
         let relative_path = path.strip_prefix(workspace_root).map_err(|_| {
             scan_error(
                 &path,
@@ -73,6 +70,13 @@ fn scan_directory(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "目录不在工作区根目录内"),
             )
         })?;
+        if is_workspace_resource_path(relative_path) {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|source| scan_error(&path, "检查", source))?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
         directories.insert(relative_path.to_path_buf());
         scan_directory(workspace_root, &path, directories)?;
     }
@@ -139,6 +143,22 @@ mod tests {
         assert_eq!(
             scan_workspace_directories(&workspace).expect("directory scan should succeed"),
             vec![std::path::PathBuf::from("notes")]
+        );
+    }
+
+    #[test]
+    fn note_station_resources_are_excluded_only_at_workspace_root() {
+        let temporary_directory = tempfile::tempdir().expect("temporary directory should exist");
+        let workspace = Workspace::open_or_initialize(temporary_directory.path())
+            .expect("workspace should initialize");
+        fs::create_dir_all(workspace.root().join("NOTE STATION 资源/note-id"))
+            .expect("root resource directories should exist");
+        fs::create_dir_all(workspace.root().join("docs/Note Station 资源"))
+            .expect("ordinary nested directories should exist");
+
+        assert_eq!(
+            scan_workspace_directories(&workspace).expect("directory scan should succeed"),
+            ["docs", "docs/Note Station 资源"].map(std::path::PathBuf::from),
         );
     }
 

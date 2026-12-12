@@ -394,6 +394,7 @@ fn compute_style_segments(
                 InlineStyle::Strikethrough => InlineStyle::Strikethrough,
                 InlineStyle::InlineCode => InlineStyle::InlineCode,
                 InlineStyle::Math => InlineStyle::Math,
+                InlineStyle::LocalImage => InlineStyle::LocalImage,
                 InlineStyle::Link { url } => InlineStyle::Link { url: url.clone() },
                 InlineStyle::SourceMarker => InlineStyle::SourceMarker,
             },
@@ -469,6 +470,7 @@ fn effective_segment_shape(base_weight: shaping::Weight, style: &InlineStyle) ->
         | InlineStyle::Strikethrough
         | InlineStyle::InlineCode
         | InlineStyle::Math
+        | InlineStyle::LocalImage
         | InlineStyle::Link { .. } => {
             SegmentShape { weight: base_weight, style: shaping::Style::Normal, italic: false }
         }

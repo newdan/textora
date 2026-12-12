@@ -2,17 +2,23 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use notora_core::note_command::NoteCommand;
 use notora_core::{
-    Catalog, CatalogNavigationTree, DocumentIdentity, Workspace, WorkspaceDescriptor,
-    WorkspaceError, WorkspaceFileBatch, WorkspaceFileMonitor, WorkspaceFileMonitorError,
-    WorkspaceFileMonitorEvent, execute_note_command, scan_workspace, scan_workspace_directories,
-    scan_workspace_file_batch, scan_workspace_paths,
+    Catalog, CatalogNavigationTree, CatalogNote, CatalogOpenOutcome, CatalogRecoveryError,
+    DocumentIdentity, DocumentKind, NoteEditorMetadata, NoteEncryption, Workspace,
+    WorkspaceDescriptor, WorkspaceError, WorkspaceFileBatch, WorkspaceFileMonitor,
+    WorkspaceFileMonitorError, WorkspaceFileMonitorEvent, execute_note_command, scan_workspace,
+    scan_workspace_directories, scan_workspace_file_batch, scan_workspace_paths,
 };
 
 use crate::action::{CardQuery, DocumentLoadRequest, MetadataMutation, TrashOperation};
@@ -23,6 +29,7 @@ use crate::index_worker::{
 use crate::product::{
     NotoraProduct, NotoraProductEvent, NotoraProductEventSender, WorkspaceBootstrapCompletion,
     WorkspaceCompletion, WorkspaceEventScope, WorkspaceEventSender, WorkspaceNoteRelocation,
+    WorkspaceTitleSave,
 };
 
 const CATALOG_FILE_NAME: &str = "catalog.sqlite3";
@@ -227,6 +234,13 @@ impl WorkspaceController {
 
     pub fn active_workspace(&self) -> Option<ActiveWorkspace> {
         self.active_session.as_ref().map(WorkspaceSession::active_workspace)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_monitor_is_ready(&self) -> bool {
+        self.active_session
+            .as_ref()
+            .is_some_and(|session| session.monitor_ready.load(Ordering::Acquire))
     }
 
     /// 将文件命令交由活动工作区的后台 worker 执行。
@@ -498,6 +512,8 @@ struct WorkspaceSession {
     active_workspace: ActiveWorkspace,
     file_monitor: WorkspaceFileMonitor,
     indexer: IndexWorker,
+    #[cfg(test)]
+    monitor_ready: Arc<AtomicBool>,
 }
 
 impl WorkspaceSession {
@@ -516,9 +532,19 @@ impl WorkspaceSession {
         );
         let (indexer_sender, indexer_receiver) = mpsc::channel();
         let mut monitor_sender = IndexWorkerMonitorSender::new(indexer_sender.clone());
+        #[cfg(test)]
+        let monitor_ready = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let observed_ready = Arc::clone(&monitor_ready);
         let mut file_monitor = WorkspaceFileMonitor::start_with_event_sink(
             workspace.root().to_path_buf(),
-            move |event| monitor_sender.send(event).is_ok(),
+            move |event| {
+                #[cfg(test)]
+                if matches!(event, WorkspaceFileMonitorEvent::Ready) {
+                    observed_ready.store(true, Ordering::Release);
+                }
+                monitor_sender.send(event).is_ok()
+            },
         )
         .map_err(WorkspaceControllerError::FileMonitor)?;
         let (startup_sender, startup_receiver) = mpsc::channel();
@@ -553,6 +579,8 @@ impl WorkspaceSession {
             active_workspace: ActiveWorkspace { descriptor, generation },
             file_monitor,
             indexer,
+            #[cfg(test)]
+            monitor_ready,
         })
     }
 
@@ -586,6 +614,53 @@ fn run_indexer(
     );
 }
 
+fn open_workspace_catalog(
+    workspace: &Workspace,
+    catalog_path: &Path,
+    backup_directory: Option<&Path>,
+    migration_backup_retention: notora_core::BackupRetention,
+) -> Result<(Catalog, Option<String>), String> {
+    let hold_writeback = || {
+        notora_sync::store::Store::hold_writeback_for_catalog_recovery(workspace)
+            .map_err(std::io::Error::other)
+    };
+    if !catalog_path.try_exists().map_err(|error| format!("无法检查目录索引文件：{error}"))?
+    {
+        hold_writeback().map_err(|error| format!("创建目录索引前无法暂停同步写入：{error}"))?;
+    }
+    let Some(backup_directory) = backup_directory else {
+        return Catalog::open(catalog_path)
+            .map(|catalog| (catalog, None))
+            .map_err(|error| format!("索引线程无法访问工作区目录索引：{error}"));
+    };
+
+    if Catalog::migration_required(catalog_path).unwrap_or(false) {
+        notora_core::create_catalog_backup_from_path(
+            catalog_path,
+            backup_directory,
+            migration_backup_retention,
+        )
+        .map_err(|error| format!("迁移前备份工作区目录索引失败：{error}"))?;
+    }
+    let outcome =
+        Catalog::open_or_recover_with_guard(catalog_path, backup_directory, hold_writeback)
+            .map_err(|error| match error {
+                CatalogRecoveryError::Guard(source) => {
+                    format!("恢复目录索引前无法暂停同步写入：{source}")
+                }
+                error => format!("索引线程无法访问工作区目录索引：{error}"),
+            })?;
+    Ok(match outcome {
+        CatalogOpenOutcome::Opened(catalog) => (catalog, None),
+        CatalogOpenOutcome::RecoveredFromBackup { catalog, backup_path } => {
+            (catalog, Some(recovered_catalog_notice(&backup_path)))
+        }
+        CatalogOpenOutcome::RebuiltWithoutMetadata { catalog, corrupt_path } => {
+            (catalog, Some(rebuilt_catalog_notice(&corrupt_path)))
+        }
+    })
+}
+
 fn run_indexer_with_startup(
     workspace: Workspace,
     catalog_path: PathBuf,
@@ -595,46 +670,15 @@ fn run_indexer_with_startup(
     event_sender: WorkspaceEventSender,
     mut startup_sender: Option<mpsc::Sender<Result<(), String>>>,
 ) {
-    if let Some(backup_directory) = &catalog_backups_directory
-        && Catalog::migration_required(&catalog_path).unwrap_or(false)
-        && let Err(error) = notora_core::create_catalog_backup_from_path(
-            &catalog_path,
-            backup_directory,
-            migration_backup_retention,
-        )
-    {
-        report_indexer_startup_failure(
-            &event_sender,
-            &mut startup_sender,
-            format!("迁移前备份工作区目录索引失败：{error}"),
-        );
-        return;
-    }
-    let catalog_result = match catalog_backups_directory {
-        Some(backup_directory) => Catalog::open_or_recover(&catalog_path, &backup_directory)
-            .map(|outcome| match outcome {
-                notora_core::CatalogOpenOutcome::Opened(catalog) => (catalog, None),
-                notora_core::CatalogOpenOutcome::RecoveredFromBackup { catalog, backup_path } => {
-                    (catalog, Some(recovered_catalog_notice(&backup_path)))
-                }
-                notora_core::CatalogOpenOutcome::RebuiltWithoutMetadata {
-                    catalog,
-                    corrupt_path,
-                } => (catalog, Some(rebuilt_catalog_notice(&corrupt_path))),
-            })
-            .map_err(|error| error.to_string()),
-        None => Catalog::open(&catalog_path)
-            .map(|catalog| (catalog, None))
-            .map_err(|error| error.to_string()),
-    };
-    let (catalog, recovery_notice) = match catalog_result {
+    let (catalog, recovery_notice) = match open_workspace_catalog(
+        &workspace,
+        &catalog_path,
+        catalog_backups_directory.as_deref(),
+        migration_backup_retention,
+    ) {
         Ok(result) => result,
-        Err(error) => {
-            report_indexer_startup_failure(
-                &event_sender,
-                &mut startup_sender,
-                format!("索引线程无法访问工作区目录索引：{error}"),
-            );
+        Err(message) => {
+            report_indexer_startup_failure(&event_sender, &mut startup_sender, message);
             return;
         }
     };
@@ -659,6 +703,11 @@ fn run_indexer_with_startup(
             );
             return;
         }
+    }
+    if let Err(error) = notora_sync::engine::recover_published(&workspace, &catalog) {
+        let _ = event_sender.send(WorkspaceCompletion::CatalogRecoveryNotified {
+            message: format!("同步提交恢复需要处理：{error}"),
+        });
     }
     if let Some(sender) = startup_sender.take() {
         let _ = sender.send(Ok(()));
@@ -713,13 +762,12 @@ fn run_indexer_event_loop(
                 pending_presence_confirmation_paths.extend(batch.relative_paths.iter().cloned());
                 presence_confirmation_due_at =
                     Some(Instant::now() + WATCHER_PRESENCE_CONFIRMATION_DELAY);
-                let note_relocations =
+                let indexed_changes =
                     index_workspace_file_batch(workspace, catalog, &batch, event_sender);
                 send_navigation_tree(workspace, catalog, event_sender);
-                let _ = event_sender.send(WorkspaceCompletion::WorkspaceChanged {
-                    changed_paths: batch.relative_paths,
-                    note_relocations,
-                });
+                if let Some(completion) = indexed_changes {
+                    let _ = event_sender.send(completion);
+                }
             }
             IndexWorkerEvent::MonitorDisconnected => {
                 let _ = event_sender.send(WorkspaceCompletion::WorkspaceIndexFailed {
@@ -773,7 +821,7 @@ fn execute_workspace_command(
             execute_directory_command_in_worker(workspace, catalog, command, event_sender);
         }
         IndexWorkerCommand::ExecuteMetadataMutation(mutation) => {
-            execute_metadata_mutation_in_worker(catalog, mutation, event_sender);
+            execute_metadata_mutation_in_worker(workspace, catalog, mutation, event_sender);
         }
         IndexWorkerCommand::CreateCatalogBackup { directory, retention } => {
             match notora_core::create_catalog_backup(catalog, &directory, retention) {
@@ -884,6 +932,7 @@ fn send_navigation_tree(
 }
 
 fn execute_metadata_mutation_in_worker(
+    workspace: &Workspace,
     catalog: &Catalog,
     mutation: MetadataMutation,
     event_sender: &WorkspaceEventSender,
@@ -928,12 +977,22 @@ fn execute_metadata_mutation_in_worker(
     });
     match result {
         Ok((note_id, metadata, tags, outcome)) => {
+            let title_save = match &mutation {
+                MetadataMutation::SetTitle { title, .. } => catalog
+                    .active_note(note_id)
+                    .ok()
+                    .flatten()
+                    .filter(|note| note.title == *title)
+                    .and_then(|note| confirmed_title_save(workspace, &note, &metadata)),
+                _ => None,
+            };
             let _ = event_sender.send(WorkspaceCompletion::MetadataMutationCompleted {
                 mutation,
                 note_id,
                 metadata,
                 tags,
                 outcome,
+                title_save,
             });
         }
         Err(error) => {
@@ -959,9 +1018,28 @@ fn execute_note_command_in_worker(
     command: NoteCommand,
     event_sender: &WorkspaceEventSender,
 ) {
+    let expected_title_revision = match &command {
+        NoteCommand::UpdateTitle(request) => request.expected_title_revision.checked_add(1),
+        _ => None,
+    };
     match execute_note_command(workspace, catalog, command) {
         Ok(result) => {
-            let _ = event_sender.send(WorkspaceCompletion::NoteCommandCompleted { result });
+            let title_save = expected_title_revision
+                .filter(|_| {
+                    result.previous_relative_path.as_ref().is_none_or(|previous| {
+                        previous.parent() == result.note.relative_path.parent()
+                    })
+                })
+                .and_then(|revision| {
+                    catalog
+                        .note_editor_metadata(result.note.note_id)
+                        .ok()
+                        .flatten()
+                        .filter(|metadata| metadata.title_revision == revision)
+                })
+                .and_then(|metadata| confirmed_title_save(workspace, &result.note, &metadata));
+            let _ =
+                event_sender.send(WorkspaceCompletion::NoteCommandCompleted { result, title_save });
             index_workspace(workspace, catalog, event_sender);
         }
         Err(error) => {
@@ -969,6 +1047,25 @@ fn execute_note_command_in_worker(
                 .send(WorkspaceCompletion::NoteCommandFailed { message: error.to_string() });
         }
     }
+}
+
+fn confirmed_title_save(
+    workspace: &Workspace,
+    note: &CatalogNote,
+    metadata: &NoteEditorMetadata,
+) -> Option<WorkspaceTitleSave> {
+    if note.kind != DocumentKind::Markdown || metadata.encryption != NoteEncryption::Unencrypted {
+        return None;
+    }
+    let absolute_path = workspace.resolve_relative_path(&note.relative_path).ok()?;
+    if absolute_path != workspace.root().join(&note.relative_path) {
+        return None;
+    }
+    Some(WorkspaceTitleSave {
+        note_id: note.note_id,
+        absolute_path,
+        title_revision: metadata.title_revision,
+    })
 }
 
 fn execute_directory_command_in_worker(
@@ -1186,7 +1283,7 @@ fn index_workspace_file_batch(
     catalog: &Catalog,
     batch: &WorkspaceFileBatch,
     event_sender: &WorkspaceEventSender,
-) -> Vec<WorkspaceNoteRelocation> {
+) -> Option<WorkspaceCompletion> {
     let previous_paths_by_note_id = match catalog.active_notes() {
         Ok(notes) => notes
             .into_iter()
@@ -1195,26 +1292,39 @@ fn index_workspace_file_batch(
         Err(error) => {
             let _ = event_sender
                 .send(WorkspaceCompletion::WorkspaceIndexFailed { message: error.to_string() });
-            return Vec::new();
+            return None;
         }
     };
     match scan_workspace_file_batch(workspace, catalog, batch) {
         Ok(completion) => {
+            let changed_paths = batch
+                .relative_paths
+                .iter()
+                .filter(|path| {
+                    !completion
+                        .failures
+                        .iter()
+                        .any(|failure| path.starts_with(&failure.relative_path))
+                })
+                .cloned()
+                .collect();
             let _ = event_sender.send(WorkspaceCompletion::WorkspaceScanCompleted { completion });
             match collect_note_relocations(catalog, &previous_paths_by_note_id) {
-                Ok(relocations) => relocations,
+                Ok(note_relocations) => {
+                    Some(WorkspaceCompletion::WorkspaceChanged { changed_paths, note_relocations })
+                }
                 Err(error) => {
                     let _ = event_sender.send(WorkspaceCompletion::WorkspaceIndexFailed {
                         message: error.to_string(),
                     });
-                    Vec::new()
+                    None
                 }
             }
         }
         Err(error) => {
             let _ = event_sender
                 .send(WorkspaceCompletion::WorkspaceIndexFailed { message: error.to_string() });
-            Vec::new()
+            None
         }
     }
 }

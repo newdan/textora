@@ -269,6 +269,14 @@ pub(crate) fn layout_table(block: &BlockNode, ctx: &mut LayoutCtx, columns: usiz
                 );
                 let cell_x = col_x + pad;
                 let cell_inner_w = (cell_w - pad * 2.0).max(1.0);
+                #[cfg(feature = "rich-markdown")]
+                crate::layout::embedded::prepare_local_images(
+                    ctx,
+                    &mut projected,
+                    &mut materialized_styles,
+                    font_size,
+                    cell_inner_w,
+                );
                 let projected_verbatim_ranges = projected_verbatim_ranges(&projected);
                 let wrapped = ctx.wrap_text_with_first_line_indent_styled_and_protected(
                     &projected.text,

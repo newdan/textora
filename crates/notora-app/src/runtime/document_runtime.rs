@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use appkit_core::tab_set::types::TabId;
 use appkit_shell::editor_runtime::{
-    CloseConfirmation, DocumentTextEditError, DocumentTextReplacement, EditorNotification,
-    EditorOutcome, EditorRuntime, OpenDisposition, PreparedDocumentSave,
+    CloseConfirmation, DocumentTextEditError, DocumentTextReplacement, EditorDocumentSummary,
+    EditorNotification, EditorOutcome, EditorRuntime, OpenDisposition, PreparedDocumentSave,
 };
 use appkit_shell::prepared_tab::PreparedTab;
 use appkit_shell::tab_runtime::DocumentEditingAccess;
@@ -24,6 +25,7 @@ use crate::editor_adapter::{
 };
 use crate::effect_executor::ManualSaveRequest;
 use crate::external_files::{CanonicalExternalPath, ExternalFileSession};
+use crate::product::{SynchronizedNoteReload, WorkspaceEventScope};
 use crate::runtime_lru::{RuntimeLru, RuntimeTabState};
 use crate::state::normalize_notora_title;
 use winit::event_loop::EventLoopProxy;
@@ -54,6 +56,12 @@ pub(super) struct WorkspaceNoteSaveCandidate {
     pub(super) content_revision: u64,
 }
 
+pub(super) struct WorkspaceNoteSaved {
+    pub(super) note_id: NoteId,
+    pub(super) absolute_path: PathBuf,
+    pub(super) digest: String,
+}
+
 #[derive(Default)]
 pub(super) struct DocumentOutcome {
     pub(super) actions: Vec<crate::action::NotoraAction>,
@@ -61,6 +69,7 @@ pub(super) struct DocumentOutcome {
     pub(super) shell_effect: ShellEffect,
     pub(super) needs_redraw: bool,
     pub(super) commands: Vec<DocumentCommand>,
+    pub(super) workspace_note_saved: Option<WorkspaceNoteSaved>,
 }
 
 pub(super) enum DocumentCommand {
@@ -215,6 +224,7 @@ pub(super) struct DocumentRuntime {
     #[cfg(test)]
     pub(super) document_registry: DocumentRegistry,
     tab_workflows: HashMap<TabId, TabWorkflowAttachment>,
+    pending_synchronized_reloads: Vec<(WorkspaceEventScope, SynchronizedNoteReload)>,
     unlocked_workspace_note_sessions: HashMap<NoteId, Arc<textora_encryption::UnlockedNoteSession>>,
     #[cfg(not(test))]
     autosave: AutoSaveScheduler<SystemAutoSaveClock>,
@@ -253,6 +263,7 @@ impl DocumentRuntime {
             runtime_lru,
             document_registry: DocumentRegistry::default(),
             tab_workflows: HashMap::new(),
+            pending_synchronized_reloads: Vec::new(),
             unlocked_workspace_note_sessions: HashMap::new(),
             autosave,
             pending_external_file_closes: HashSet::new(),
@@ -445,6 +456,64 @@ impl DocumentRuntime {
             .collect()
     }
 
+    pub(super) fn blocks_synchronized_update(&self, summary: &EditorDocumentSummary) -> bool {
+        summary.dirty
+            || self.pending_operation(summary.tab_id).is_some()
+            || matches!(
+                self.autosave_state(summary.tab_id),
+                Some(crate::autosave::AutoSaveState::Saving { .. })
+            )
+    }
+
+    pub(super) fn defer_synchronized_reload(
+        &mut self,
+        scope: WorkspaceEventScope,
+        note: SynchronizedNoteReload,
+    ) {
+        self.pending_synchronized_reloads.push((scope, note));
+    }
+
+    pub(super) fn take_synchronized_reloads(
+        &mut self,
+    ) -> Vec<(WorkspaceEventScope, SynchronizedNoteReload)> {
+        std::mem::take(&mut self.pending_synchronized_reloads)
+    }
+
+    pub(super) fn install_synchronized_document(
+        &mut self,
+        note_id: NoteId,
+        previous: &EditorDocumentSummary,
+        loaded: LoadedDocument,
+    ) -> bool {
+        let tab_id = previous.tab_id;
+        if self.identity_for(tab_id) != Some(DocumentIdentity::Note(note_id))
+            || self.tab_is_encrypted(tab_id)
+        {
+            return false;
+        }
+        let Some(current) = self.editor_runtime.document_summary(tab_id) else { return false };
+        if self.blocks_synchronized_update(&current)
+            || current.content_revision != previous.content_revision
+            || current.disk_revision != previous.disk_revision
+            || current.path.as_ref() != Some(&loaded.path)
+        {
+            return false;
+        }
+        let cursor = self.editor_runtime.tab_session(tab_id).map_or(0, |tab| {
+            loaded
+                .contents
+                .floor_char_boundary(tab.document().cursor_offset().0.min(loaded.contents.len()))
+        });
+        let Ok(mut prepared) =
+            crate::editor_adapter::prepare_loaded_document(&self.editor_runtime, loaded)
+        else {
+            return false;
+        };
+        prepared.document.set_cursor_offset_synced(cursor);
+        prepared.document.content_revision = current.content_revision.saturating_add(1);
+        self.editor_runtime.replace_document(tab_id, prepared.document)
+    }
+
     pub(super) fn request_immediate_workspace_note_save(
         &mut self,
         origin: &notora_core::DocumentOrigin,
@@ -481,6 +550,7 @@ impl DocumentRuntime {
         self.pending_title_seeds.clear();
         self.pending_metadata_generations.clear();
         self.pending_metadata_mutations.clear();
+        self.pending_synchronized_reloads.clear();
         self.unlocked_workspace_note_sessions.clear();
         self.catalog_reconciliation_pending = false;
     }
@@ -528,6 +598,7 @@ impl DocumentRuntime {
     pub(super) fn reset_workspace_state(&mut self) {
         self.autosave.clear();
         self.tab_workflows.clear();
+        self.pending_synchronized_reloads.clear();
         self.pending_title_seeds.clear();
         self.pending_metadata_generations.clear();
         self.pending_metadata_mutations.clear();
@@ -1450,13 +1521,22 @@ impl DocumentRuntime {
                 );
                 let failure_message =
                     completion.result.as_ref().err().map(std::string::ToString::to_string);
-                let conflict_identity = concurrent_modification
-                    .then(|| self.document_registry.identity_for(request.tab_id))
-                    .flatten();
+                let identity = self.document_registry.identity_for(request.tab_id);
+                let conflict_identity = if concurrent_modification { identity } else { None };
                 let save_succeeded = completion.result.is_ok();
-                let saved_path =
-                    completion.result.as_ref().ok().map(|revision| revision.path.clone());
+                let revision = completion.result.as_ref().ok();
+                let saved_path = revision.map(|revision| revision.path.clone());
                 let mut outcome = DocumentOutcome::default();
+                if let (Some(DocumentIdentity::Note(note_id)), Some(revision)) =
+                    (identity, revision)
+                    && revision.path.is_absolute()
+                {
+                    outcome.workspace_note_saved = Some(WorkspaceNoteSaved {
+                        note_id,
+                        absolute_path: revision.path.clone(),
+                        digest: revision.content_hash.to_hex().to_string(),
+                    });
+                }
                 outcome
                     .absorb_editor_outcome(self.editor_runtime.apply_save_completion(completion));
                 outcome
@@ -1821,4 +1901,84 @@ pub(super) fn initial_title_from_document(kind: DocumentKind, source: &str) -> O
     };
     let trimmed_candidate = candidate.trim();
     (!trimmed_candidate.is_empty()).then(|| trimmed_candidate.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::runtime::tests::{app, install_registered_note};
+
+    fn finish_save(runtime: &mut DocumentRuntime, prepared: PreparedDocumentSave) {
+        let (finished, receiver) = mpsc::channel();
+        runtime
+            .editor_mut()
+            .submit_save(prepared, move || {
+                let _ = finished.send(());
+            })
+            .expect("提交真实落盘任务");
+        receiver.recv_timeout(Duration::from_secs(2)).expect("等待持久化完成");
+    }
+
+    #[test]
+    fn save_completions_capture_only_successful_registered_note_disk_revisions() {
+        let mut app = app();
+        let directory = tempfile::tempdir().expect("创建落盘测试目录");
+        let note_path = directory.path().join("workspace note.md");
+        let (identity, tab_id) = install_registered_note(
+            &mut app,
+            note_path.to_str().expect("测试路径是 UTF-8"),
+            "已保存的笔记",
+        );
+        let DocumentIdentity::Note(note_id) = identity else { panic!("夹具是笔记") };
+        let runtime = &mut app.document_runtime;
+        let prepared = runtime.editor_mut().prepare_save(tab_id).expect("生成笔记保存快照");
+        finish_save(runtime, prepared);
+        let disk_revision =
+            appkit_core::file_safety::capture_revision(&note_path).expect("读取该次真实落盘修订");
+        fs::write(&note_path, "落盘后已有新的字节").expect("修改文件后再消费落盘结果");
+        let outcomes = runtime.drain_save_completions();
+        let saved = outcomes[0].workspace_note_saved.as_ref().expect("返回成功落盘证据");
+        assert_eq!(saved.note_id, note_id);
+        assert_eq!(saved.absolute_path, note_path);
+        assert_eq!(saved.digest, disk_revision.content_hash.to_hex().to_string());
+
+        let obsolete = runtime.editor_mut().prepare_save(tab_id).expect("生成即将过期的快照");
+        fs::write(&note_path, "其他程序已写入").expect("制造底层 CAS 失败");
+        finish_save(runtime, obsolete);
+        assert!(runtime.drain_save_completions()[0].workspace_note_saved.is_none());
+
+        let external_path = directory.path().join("external file.md");
+        let (_, external_tab) = install_registered_note(
+            &mut app,
+            external_path.to_str().expect("测试路径是 UTF-8"),
+            "外部文件",
+        );
+        let runtime = &mut app.document_runtime;
+        runtime
+            .document_registry
+            .register(DocumentIdentity::ExternalFile(ExternalFileId::generate()), external_tab);
+        let prepared = runtime.editor_mut().prepare_save(external_tab).expect("生成外部文件快照");
+        finish_save(runtime, prepared);
+        assert!(external_path.is_file());
+        assert!(runtime.drain_save_completions()[0].workspace_note_saved.is_none());
+    }
+
+    #[test]
+    fn closing_workspace_tabs_ignores_their_late_save_completion() {
+        let mut app = app();
+        let directory = tempfile::tempdir().expect("创建旧工作区测试目录");
+        let old = directory.path().join("旧工作区.md");
+        let (_, tab_id) =
+            install_registered_note(&mut app, old.to_str().expect("测试路径是 UTF-8"), "旧正文");
+        let runtime = &mut app.document_runtime;
+        let prepared = runtime.editor_mut().prepare_save(tab_id).expect("生成旧笔记保存快照");
+        finish_save(runtime, prepared);
+        runtime.close_workspace_note_tabs();
+        assert!(old.is_file());
+        assert!(runtime.drain_save_completions().is_empty());
+    }
 }

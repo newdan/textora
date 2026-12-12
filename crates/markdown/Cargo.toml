@@ -15,6 +15,9 @@ rich-markdown = [
     "dep:ratex-svg",
     "dep:mermaid-rs-renderer",
     "dep:resvg",
+    "dep:image",
+    "dep:percent-encoding",
+    "dep:rustix",
 ]
 
 [dependencies]
@@ -34,9 +37,15 @@ render.workspace = true
 regex = "1"
 unicode-width.workspace = true
 url.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+percent-encoding = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
+tempfile.workspace = true
 
 [[bench]]
 name = "editing_perf"

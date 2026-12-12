@@ -53,6 +53,7 @@ impl CatalogOpenOutcome {
 pub enum CatalogRecoveryError {
     Backup(crate::CatalogBackupError),
     Catalog(CatalogError),
+    Guard(std::io::Error),
     Io { path: PathBuf, source: std::io::Error },
 }
 
@@ -61,6 +62,7 @@ impl std::fmt::Display for CatalogRecoveryError {
         match self {
             Self::Backup(source) => write!(formatter, "catalog backup recovery failed: {source}"),
             Self::Catalog(source) => write!(formatter, "catalog recovery open failed: {source}"),
+            Self::Guard(source) => write!(formatter, "catalog recovery guard failed: {source}"),
             Self::Io { path, source } => {
                 write!(formatter, "catalog recovery I/O failed for {}: {source}", path.display())
             }
@@ -73,6 +75,7 @@ impl std::error::Error for CatalogRecoveryError {
         match self {
             Self::Backup(source) => Some(source),
             Self::Catalog(source) => Some(source),
+            Self::Guard(source) => Some(source),
             Self::Io { source, .. } => Some(source),
         }
     }
@@ -106,6 +109,15 @@ impl Catalog {
         path: &Path,
         backup_directory: &Path,
     ) -> Result<CatalogOpenOutcome, CatalogRecoveryError> {
+        Self::open_or_recover_with_guard(path, backup_directory, || Ok(()))
+    }
+
+    /// 仅在确认目录索引损坏后调用保护操作。保护失败时保留原索引，允许下次重试。
+    pub fn open_or_recover_with_guard(
+        path: &Path,
+        backup_directory: &Path,
+        before_recovery: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<CatalogOpenOutcome, CatalogRecoveryError> {
         let initial_error = match Self::open(path) {
             Ok(catalog) => return Ok(CatalogOpenOutcome::Opened(catalog)),
             Err(error) => error,
@@ -113,6 +125,7 @@ impl Catalog {
         if !is_catalog_corruption(&initial_error) {
             return Err(CatalogRecoveryError::Catalog(initial_error));
         }
+        before_recovery().map_err(CatalogRecoveryError::Guard)?;
         let corrupt_path = quarantine_corrupt_catalog(path)?;
         if let Some(backup_path) = crate::latest_valid_catalog_backup(backup_directory)
             .map_err(CatalogRecoveryError::Backup)?
@@ -344,6 +357,36 @@ mod tests {
         assert!(matches!(
             Catalog::open_or_recover(&catalog_path, &backups),
             Ok(super::CatalogOpenOutcome::RecoveredFromBackup { .. })
+        ));
+    }
+
+    #[test]
+    fn catalog_recovery_preserves_a_damaged_catalog_when_the_guard_rejects_recovery() {
+        let directory = tempfile::tempdir().expect("创建目录索引测试目录");
+        let catalog_path = directory.path().join("catalog.sqlite3");
+        let backups = directory.path().join("backups");
+        let damaged = b"not a sqlite database";
+        std::fs::write(&catalog_path, damaged).expect("准备损坏的目录索引");
+
+        let outcome = Catalog::open_or_recover_with_guard(&catalog_path, &backups, || {
+            assert_eq!(std::fs::read(&catalog_path).expect("恢复前原索引仍在"), damaged);
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        assert!(matches!(
+            outcome,
+            Err(super::CatalogRecoveryError::Guard(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(std::fs::read(&catalog_path).expect("失败后仍保留原索引"), damaged);
+        assert!(matches!(
+            Catalog::open_or_recover_with_guard(&catalog_path, &backups, || Ok(())),
+            Ok(super::CatalogOpenOutcome::RebuiltWithoutMetadata { .. })
+        ));
+        assert!(matches!(
+            Catalog::open_or_recover_with_guard(&catalog_path, &backups, || {
+                panic!("正常索引不需要调用恢复保护")
+            }),
+            Ok(super::CatalogOpenOutcome::Opened(_))
         ));
     }
 

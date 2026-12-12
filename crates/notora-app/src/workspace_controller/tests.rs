@@ -18,6 +18,9 @@ use crate::product::{
     WorkspaceEventScope, WorkspaceEventSender,
 };
 use notora_core::DocumentIdentity;
+use notora_sync::outbox::{Change, ChangeKind, Operation, Outbox, SavedRevision};
+use notora_sync::store::{Mapping, Source, Store};
+use notora_sync::write_settings::WritebackPreference;
 
 fn active_completion<'a>(
     event: &'a NotoraProductEvent,
@@ -609,6 +612,56 @@ fn watcher_batch_schedules_a_second_presence_check_for_a_deleted_note() {
 }
 
 #[test]
+fn failed_watch_scan_does_not_report_paths_as_confirmed_changes() {
+    let directory = tempfile::tempdir().expect("创建临时工作区");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("初始化工作区");
+    let catalog_path = workspace.metadata_directory().join(CATALOG_FILE_NAME);
+    let catalog = Catalog::open(&catalog_path).expect("打开临时索引");
+    rusqlite::Connection::open(&catalog_path)
+        .expect("打开测试专用数据库")
+        .execute_batch("DROP TABLE notes")
+        .expect("模拟无法读取的笔记索引");
+    let mut product = NotoraProduct::new();
+    let workspace_id = workspace.descriptor().workspace_id;
+    product.set_active_workspace(workspace_id, 1);
+    let events = WorkspaceEventSender::new(
+        product.event_sender(),
+        WorkspaceEventScope { workspace_id, generation: 1 },
+    );
+    let (commands, receiver) = mpsc::channel();
+    commands
+        .send(IndexWorkerEvent::Monitor(WorkspaceFileMonitorEvent::Changes(
+            notora_core::WorkspaceFileBatch {
+                relative_paths: vec!["待索引.md".into()],
+                changes: vec![notora_core::WorkspaceFileChange::Modified("待索引.md".into())],
+            },
+        )))
+        .expect("送达监听事件");
+    commands.send(IndexWorkerEvent::Shutdown).expect("安排关闭索引线程");
+    super::run_indexer_event_loop(&workspace, &catalog, receiver, &events);
+    let _ = product.drain_product_events();
+    let completions: Vec<_> = product
+        .take_events()
+        .into_iter()
+        .filter_map(|event| {
+            let NotoraProductEvent::Workspace(event) = event else { return None };
+            Some(event.completion)
+        })
+        .collect();
+    assert!(
+        completions.iter().any(|completion| matches!(
+            completion,
+            WorkspaceCompletion::WorkspaceIndexFailed { .. }
+        ))
+    );
+    assert!(
+        !completions
+            .iter()
+            .any(|completion| matches!(completion, WorkspaceCompletion::WorkspaceChanged { .. }))
+    );
+}
+
+#[test]
 fn watcher_batch_refreshes_navigation_after_an_external_directory_change() {
     let directory = tempfile::tempdir().expect("workspace test directory should be created");
     let workspace = notora_core::Workspace::open_or_initialize(directory.path())
@@ -723,7 +776,7 @@ fn active_workspace_worker_executes_note_commands_and_returns_a_product_event() 
             active_completion(event, &active_workspace).is_some_and(|completion| {
                 matches!(
                     completion,
-                    WorkspaceCompletion::NoteCommandCompleted { result }
+                    WorkspaceCompletion::NoteCommandCompleted { result, title_save: None }
                         if result.note.relative_path == std::path::Path::new("无标题.md")
                 )
             })
@@ -953,6 +1006,7 @@ fn active_workspace_worker_executes_metadata_mutations_off_the_main_thread() {
                             note_id: mutation_note_id,
                             display_name,
                         },
+                        title_save: None,
                         ..
                     } if *completed_note_id == note_id
                         && metadata.note_id == note_id
@@ -967,6 +1021,144 @@ fn active_workspace_worker_executes_metadata_mutations_off_the_main_thread() {
             break;
         }
         assert!(Instant::now() < deadline, "metadata completion should arrive promptly");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn title_only_changes_report_the_original_file_and_committed_metadata_revision() {
+    use crate::action::MetadataMutation;
+    use notora_core::note_command::{NoteCommand, UpdateNoteTitleRequest};
+
+    let directory = tempfile::tempdir().expect("创建工作区夹具");
+    fs::write(directory.path().join("custom.md"), "已有正文").expect("创建原始文件");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("初始化工作区");
+    let catalog =
+        Catalog::open(&workspace.metadata_directory().join(CATALOG_FILE_NAME)).expect("打开目录");
+    scan_workspace(&workspace, &catalog).expect("索引原始文件");
+    let note_id = catalog.active_notes().expect("读取索引")[0].note_id;
+    let legacy_unmanaged = 0;
+    let connection =
+        rusqlite::Connection::open(workspace.metadata_directory().join(CATALOG_FILE_NAME))
+            .expect("打开旧笔记命名状态夹具");
+    connection
+        .execute(
+            "UPDATE notes SET file_name_binding = ?1 WHERE note_id = ?2",
+            rusqlite::params![legacy_unmanaged, note_id.to_string()],
+        )
+        .expect("保留用户旧记录中的自定义文件名");
+    drop(connection);
+    let initial = catalog.note_editor_metadata(note_id).expect("读取标题元数据").expect("笔记存在");
+    assert_eq!(initial.file_name_binding, notora_core::NoteFileNameBinding::LegacyUnmanaged);
+    drop(catalog);
+
+    let mut controller = WorkspaceController::default();
+    let mut product = NotoraProduct::new();
+    let WorkspaceCommandResult::Opened(active) = controller
+        .execute(WorkspaceCommand::OpenExisting { root: directory.path().into() }, &mut product)
+        .expect("打开工作区")
+    else {
+        panic!("工作区应激活")
+    };
+
+    controller
+        .execute_note_command(NoteCommand::UpdateTitle(UpdateNoteTitleRequest {
+            note_id,
+            expected_title_revision: initial.title_revision,
+            title: "用编辑器修改的标题".into(),
+        }))
+        .expect("提交编辑器实际使用的标题命令");
+    let command = wait_for_title_save(&mut product, &active, false);
+    assert_eq!(command.note_id, note_id);
+    assert_eq!(command.absolute_path, active.descriptor.root.join("custom.md"));
+    assert_eq!(command.title_revision, initial.title_revision + 1);
+
+    controller
+        .execute_metadata_mutation(MetadataMutation::SetTitle {
+            note_id,
+            title: "显式元数据更新的标题".into(),
+        })
+        .expect("提交显式元数据标题命令");
+    let metadata = wait_for_title_save(&mut product, &active, true);
+    assert_eq!(metadata.note_id, note_id);
+    assert_eq!(metadata.absolute_path, command.absolute_path);
+    let catalog = Catalog::open(&workspace.metadata_directory().join(CATALOG_FILE_NAME))
+        .expect("重开目录核对已提交元数据");
+    let committed =
+        catalog.note_editor_metadata(note_id).expect("读取显式修改后的元数据").expect("笔记存在");
+    assert_eq!(metadata.title_revision, committed.title_revision);
+    assert_eq!(fs::read_to_string(metadata.absolute_path).expect("原文件继续使用"), "已有正文");
+}
+
+#[test]
+fn title_bound_rename_reports_the_new_file_in_the_same_directory() {
+    use notora_core::note_command::{NoteCommand, UpdateNoteTitleRequest};
+
+    let directory = tempfile::tempdir().expect("创建工作区夹具");
+    fs::create_dir(directory.path().join("会议")).expect("创建普通目录");
+    fs::write(directory.path().join("会议/原标题.md"), "已有正文").expect("创建原文件");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("初始化工作区");
+    let catalog =
+        Catalog::open(&workspace.metadata_directory().join(CATALOG_FILE_NAME)).expect("打开目录");
+    scan_workspace(&workspace, &catalog).expect("索引原始文件");
+    let note_id = catalog.active_notes().expect("读取索引")[0].note_id;
+    let initial = catalog.note_editor_metadata(note_id).expect("读取标题元数据").expect("笔记存在");
+    assert_eq!(
+        initial.file_name_binding,
+        notora_core::NoteFileNameBinding::TitleBound { disambiguator: 1 }
+    );
+    drop(catalog);
+
+    let mut controller = WorkspaceController::default();
+    let mut product = NotoraProduct::new();
+    let WorkspaceCommandResult::Opened(active) = controller
+        .execute(WorkspaceCommand::OpenExisting { root: directory.path().into() }, &mut product)
+        .expect("打开工作区")
+    else {
+        panic!("工作区应激活")
+    };
+    controller
+        .execute_note_command(NoteCommand::UpdateTitle(UpdateNoteTitleRequest {
+            note_id,
+            expected_title_revision: initial.title_revision,
+            title: "新标题".into(),
+        }))
+        .expect("提交同目录标题改名");
+    let saved = wait_for_title_save(&mut product, &active, false);
+    assert_eq!(saved.note_id, note_id);
+    assert_eq!(saved.absolute_path, active.descriptor.root.join("会议/新标题.md"));
+    assert_eq!(saved.title_revision, initial.title_revision + 1);
+    assert_eq!(fs::read_to_string(saved.absolute_path).expect("新文件保持原正文"), "已有正文");
+    assert!(!active.descriptor.root.join("会议/原标题.md").exists());
+}
+
+fn wait_for_title_save(
+    product: &mut NotoraProduct,
+    active: &ActiveWorkspace,
+    from_metadata: bool,
+) -> crate::product::WorkspaceTitleSave {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = product.drain_product_events();
+        let dispatched = product.take_events();
+        if let Some(saved) =
+            dispatched.iter().find_map(|event| match active_completion(event, active) {
+                Some(WorkspaceCompletion::NoteCommandCompleted { title_save, .. })
+                    if !from_metadata =>
+                {
+                    Some(title_save.clone())
+                }
+                Some(WorkspaceCompletion::MetadataMutationCompleted { title_save, .. })
+                    if from_metadata =>
+                {
+                    Some(title_save.clone())
+                }
+                _ => None,
+            })
+        {
+            return saved.expect("成功的显式标题命令应携带落盘证据");
+        }
+        assert!(Instant::now() < deadline, "应返回标题成功完成事件");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1236,6 +1428,132 @@ fn catalog_recovery_notifies_the_product_when_metadata_cannot_be_restored() {
 }
 
 #[test]
+fn catalog_backup_recovery_retries_the_write_hold_before_replacing_the_index() {
+    let workspace_directory = tempfile::tempdir().expect("创建恢复工作区");
+    let backup_directory = tempfile::tempdir().expect("创建目录索引备份目录");
+    let active_directory = tempfile::tempdir().expect("创建当前活动工作区");
+    let workspace = Workspace::open_or_initialize(workspace_directory.path()).expect("打开工作区");
+    let catalog_path = workspace.metadata_directory().join(CATALOG_FILE_NAME);
+    let catalog = Catalog::open(&catalog_path).expect("创建要备份的目录索引");
+    let workspace_backups =
+        backup_directory.path().join(workspace.manifest().workspace_id.to_string());
+    notora_core::create_catalog_backup(
+        &catalog,
+        &workspace_backups,
+        default_migration_backup_retention(),
+    )
+    .expect("创建有效的目录索引恢复备份");
+    drop(catalog);
+    let damaged = b"not a sqlite catalog";
+    fs::write(&catalog_path, damaged).expect("损坏目录索引");
+    let (store, source, mapping, pending) = reviewed_writeback(&workspace);
+    let mut controller =
+        WorkspaceController::with_catalog_backups_directory(backup_directory.path().to_path_buf());
+    let mut product = NotoraProduct::new();
+    controller
+        .execute(
+            WorkspaceCommand::OpenExisting { root: active_directory.path().to_path_buf() },
+            &mut product,
+        )
+        .expect("先打开另一个工作区");
+    let previous = controller.active_workspace();
+    let recovery = WorkspaceCommand::OpenExisting { root: workspace.root().to_path_buf() };
+
+    let writer = store.acquire_writer().expect("另一个任务持有同步写锁");
+    assert!(matches!(
+        controller.execute(recovery.clone(), &mut product),
+        Err(WorkspaceControllerError::IndexerStartup { message })
+            if message.contains("恢复目录索引前无法暂停同步写入"),
+    ));
+    assert_eq!(controller.active_workspace(), previous);
+    assert_eq!(fs::read(&catalog_path).expect("恢复前保留损坏的原目录索引"), damaged);
+    assert!(store.mappings_reviewed(&source).expect("失败期间保留原映射审核"));
+    drop(writer);
+
+    assert!(matches!(
+        controller.execute(recovery, &mut product),
+        Ok(WorkspaceCommandResult::Opened(_)),
+    ));
+    Catalog::open(&catalog_path).expect("再次打开已完成目录索引恢复");
+    assert_writeback_held(&store, &source, &mapping, pending);
+}
+
+#[test]
+fn missing_catalog_with_existing_sync_pauses_writeback_without_configured_backups() {
+    let directory = tempfile::tempdir().expect("创建只有同步存储的工作区");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+    let catalog_path = workspace.metadata_directory().join(CATALOG_FILE_NAME);
+    let (store, source, mapping, pending) = reviewed_writeback(&workspace);
+    let mut controller = WorkspaceController::default();
+    let mut product = NotoraProduct::new();
+    let open = WorkspaceCommand::OpenExisting { root: workspace.root().to_path_buf() };
+
+    let writer = store.acquire_writer().expect("另一个同步任务持有写锁");
+    assert!(matches!(
+        controller.execute(open.clone(), &mut product),
+        Err(WorkspaceControllerError::IndexerStartup { message })
+            if message.contains("创建目录索引前无法暂停同步写入"),
+    ));
+    assert!(!catalog_path.exists());
+    drop(writer);
+
+    assert!(matches!(
+        controller.execute(open, &mut product),
+        Ok(WorkspaceCommandResult::Opened(_))
+    ));
+    assert!(catalog_path.is_file());
+    assert_writeback_held(&store, &source, &mapping, pending);
+}
+
+const RECOVERED_DRAFT: &[u8] = "备份前尚未发送的正文\n".as_bytes();
+
+fn reviewed_writeback(workspace: &Workspace) -> (Store, Source, Mapping, Operation) {
+    let store = Store::open(workspace).expect("创建已有的同步存储");
+    let source = store.select_source("https://nas.example", "writer").expect("设置同步来源");
+    let mapping = Mapping { notebook_id: "work-notebook".into(), directory: "已同步".into() };
+    store.save_mapping(&source, &mapping).expect("保存目录映射");
+    store.confirm_mappings(&source, std::slice::from_ref(&mapping)).expect("审核映射");
+    store.set_writeback_enabled(&source, &mapping, true).expect("现场原来已开启写入");
+    let pending = Outbox::open(&store)
+        .expect("打开待发送队列")
+        .enqueue(
+            &source,
+            notora_core::NoteId::generate(),
+            Change {
+                kind: ChangeKind::Create,
+                notebook_id: mapping.notebook_id.clone(),
+                base: None,
+                revision: SavedRevision {
+                    title: "待发送草稿".into(),
+                    markdown_digest: store.put_object(RECOVERED_DRAFT).expect("保留待发送正文"),
+                    attachments: Vec::new(),
+                },
+            },
+        )
+        .expect("保存待发送新建操作");
+    (store, source, mapping, pending)
+}
+
+fn assert_writeback_held(store: &Store, source: &Source, mapping: &Mapping, pending: Operation) {
+    assert!(!store.mappings_reviewed(source).expect("读取恢复后的审核状态"));
+    assert_eq!(
+        store.writeback_preference(source, mapping).expect("读取恢复后的写入偏好"),
+        WritebackPreference::Paused,
+    );
+    assert_eq!(
+        store.object(&pending.change.revision.markdown_digest).expect("旧正文仍可读取"),
+        RECOVERED_DRAFT,
+    );
+    assert_eq!(
+        Outbox::open(store)
+            .expect("打开恢复后的待发送队列")
+            .operations(source)
+            .expect("读取旧写意图"),
+        [pending],
+    );
+}
+
+#[test]
 fn active_workspace_worker_moves_only_the_requested_note_to_trash() {
     let directory = tempfile::tempdir().expect("workspace test directory should be created");
     let mut controller = WorkspaceController::default();
@@ -1265,7 +1583,7 @@ fn active_workspace_worker_moves_only_the_requested_note_to_trash() {
         let events = product.take_events();
         if let Some(note_id) =
             events.iter().find_map(|event| match active_completion(event, &active_workspace) {
-                Some(WorkspaceCompletion::NoteCommandCompleted { result }) => {
+                Some(WorkspaceCompletion::NoteCommandCompleted { result, .. }) => {
                     Some(result.note.note_id)
                 }
                 _ => None,
