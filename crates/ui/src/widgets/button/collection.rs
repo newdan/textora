@@ -64,6 +64,10 @@ impl ButtonCollection {
         }
     }
 
+    pub fn focused_id(&self) -> Option<WidgetId> {
+        self.focused_id
+    }
+
     pub fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
         self.focused_id = focused_id;
         for button in &mut self.buttons {

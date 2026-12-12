@@ -871,6 +871,14 @@ fn layout_list_item_block(
             !ctx.allow_embedded || ctx.shaper.is_none(),
             ctx.selection_range,
         );
+        #[cfg(feature = "rich-markdown")]
+        super::embedded::prepare_local_images(
+            ctx,
+            &mut projected,
+            &mut materialized_styles,
+            font_size,
+            ctx.available_width() - ctx.style.list_indent,
+        );
         let projected_verbatim_ranges = projected_verbatim_ranges(&projected);
         let wrapped = ctx.wrap_text_with_first_line_indent_styled_and_protected(
             &projected.text,

@@ -4,6 +4,9 @@
 use std::io;
 use std::ptr::{NonNull, null_mut};
 
+mod files;
+pub use files::{move_file_without_replacement, replace_file_with_backup};
+
 const MEM_COMMIT: u32 = 0x00001000;
 const MEM_RELEASE: u32 = 0x00008000;
 const MEM_RESERVE: u32 = 0x00002000;

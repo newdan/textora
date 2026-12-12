@@ -107,6 +107,13 @@ impl FormSection {
         Some(Rect::new(row_rect.x + ime_rect.x, row_rect.y + ime_rect.y, ime_rect.w, ime_rect.h))
     }
 
+    pub(crate) fn focused_control_rect(&self) -> Option<Rect> {
+        let index = self.focused_row_index()?;
+        let row = self.row_rects.get(index)?;
+        let control = self.rows.get(index)?.control_rect();
+        Some(Rect::new(row.x + control.x, row.y + control.y, control.w, control.h))
+    }
+
     pub(crate) fn next_cursor_blink_at(&self) -> Option<Instant> {
         self.rows.get(self.focused_row_index()?)?.next_cursor_blink_at()
     }

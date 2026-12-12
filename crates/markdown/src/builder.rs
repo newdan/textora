@@ -185,8 +185,15 @@ pub enum InlineStyle {
     Strikethrough,
     InlineCode,
     Math,
+    LocalImage,
     Link { url: String },
     SourceMarker,
+}
+
+impl InlineStyle {
+    pub(crate) fn is_embedded_image(&self) -> bool {
+        matches!(self, Self::Math | Self::LocalImage)
+    }
 }
 
 /// A highlighted span within a code line.
@@ -1089,7 +1096,7 @@ impl MarkdownDoc {
                                 source_range: image_range.clone(),
                             });
                         }
-                        builder.pending_line.projection.push_collapsed(&placeholder, image_range);
+                        builder.pending_line.projection.push_image(&placeholder, image_range, url);
                         image_depth = 1;
                     }
                 },

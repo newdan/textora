@@ -414,6 +414,10 @@ pub struct BlockViewLayout<S: BlockSource = MarkdownDoc> {
     pub(in crate::view) edit_source: Option<SourceSnapshot>,
     /// Generation of the source text currently rendered by this engine.
     pub(in crate::view) source_generation: u32,
+    #[cfg(feature = "rich-markdown")]
+    pub(in crate::view) local_images: Option<crate::local_images::LocalImages>,
+    #[cfg(feature = "rich-markdown")]
+    local_image_revision: Option<u64>,
     /// Whether the cursor blink phase is currently visible (controlled by app).
     pub cursor_visible: bool,
     /// Actual shaped advance from an editable empty line's start to the IME caret.

@@ -37,6 +37,15 @@ pub enum NotoraSettingsPersistenceView {
 pub struct SettingsOverlayInput {
     pub product_settings: ProductSettings,
     pub persistence: NotoraSettingsPersistenceView,
+    pub sync: crate::note_station::SyncView,
+    pub current_sync_note: Option<CurrentSyncNote>,
+}
+
+/// 从已保存的工作区笔记和同步基线投影的当前选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurrentSyncNote {
+    pub note_id: notora_core::NoteId,
+    pub saved_locally_modified: bool,
 }
 
 impl SettingsOverlayInput {
@@ -44,6 +53,8 @@ impl SettingsOverlayInput {
         Self {
             product_settings: product_settings.clone(),
             persistence: NotoraSettingsPersistenceView::Saved,
+            sync: crate::note_station::SyncView::default(),
+            current_sync_note: None,
         }
     }
 }
@@ -112,6 +123,7 @@ impl ProductSettingsUpdate {
 pub enum SettingsOverlayAction {
     Update(ProductSettingsUpdate),
     RetryPersistence,
+    NoteStation(crate::note_station::SyncAction),
     ViewChanged,
     Dismiss,
 }
@@ -140,6 +152,10 @@ impl SettingsOverlay {
             panel_rect: Rect::ZERO,
             close_button,
         }
+    }
+
+    pub(crate) fn focus_note_station(&mut self) {
+        self.view.focus_sync_category();
     }
 
     pub fn panel_rect(&self) -> Rect {
@@ -236,6 +252,7 @@ impl SettingsOverlay {
     fn dismiss(&mut self, context: &mut EventCtx<'_>) -> Option<SettingsOverlayAction> {
         let _ = self.close_button.on_event(&Event::InteractionCancel, context);
         let _ = self.view.route_event(&Event::InteractionCancel, context);
+        self.view.clear_sync_credentials();
         Some(SettingsOverlayAction::Dismiss)
     }
 }

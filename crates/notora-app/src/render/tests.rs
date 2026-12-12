@@ -77,6 +77,66 @@ fn inspector_dock_reserves_the_scaled_right_edge_of_the_editor_body() {
 }
 
 #[test]
+fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
+    use crate::note_station::{SyncAction, SyncPhase};
+
+    let directory = tempfile::tempdir().expect("status button test workspace");
+    let paths = crate::NotoraPaths::from_config_directory(directory.path().join("notora"))
+        .expect("status button test paths");
+    let mut app = crate::NotoraApp::with_paths(paths).expect("headless status button host");
+    let mut shell = NotoraShell::new();
+    let mut model = NotoraRenderModel::from_state(&NotoraState::default());
+    let theme = ui::theme::test_theme();
+    let dpi = 1.5;
+    let layout = ShellLayout {
+        dpi,
+        navigation_rect: Rect::new(0.0, 30.0, 270.0, 900.0),
+        ..ShellLayout::default()
+    };
+    app.editor_runtime_mut().set_scale_factor(f64::from(dpi));
+    let mut full_tree_height = None;
+    for (configured, show_status_bar) in [(false, true), (true, true), (true, false)] {
+        model.settings_overlay.sync.workspace_open = true;
+        model.settings_overlay.sync.server =
+            if configured { "https://nas.example".into() } else { String::new() };
+        model.settings_overlay.sync.phase = SyncPhase::Transferring { completed: 3, total: 8 };
+        model.settings_overlay.product_settings.interface.show_status_bar = show_status_bar;
+        let mut frame = app.editor_runtime_mut().begin_frame().expect("status button test frame");
+        shell.render(&mut frame, layout, &model).expect("status button test render");
+
+        let px = shell.settings_rect.x + 25.0 * dpi;
+        let py = shell.settings_rect.y - 16.0 * dpi;
+        shell.route_event(&Event::MouseMove { px, py }, FocusTarget::NavigationTree, &theme, dpi);
+        let progress_hint =
+            shell.active_tooltip.as_ref().is_some_and(|hint| hint.label == "正在同步 3/8");
+        assert_eq!(progress_hint, configured && show_status_bar);
+        shell.route_event(
+            &Event::MouseDown { px, py, button: ui::MouseButton::Left },
+            FocusTarget::NavigationTree,
+            &theme,
+            dpi,
+        );
+        let route = shell.route_event(
+            &Event::MouseUp { px, py, button: ui::MouseButton::Left },
+            FocusTarget::NavigationTree,
+            &theme,
+            dpi,
+        );
+        if configured && show_status_bar {
+            assert_eq!(route.actions, vec![NotoraAction::NoteStation(SyncAction::OpenCenter)]);
+            assert!(shell.navigation_tree_rect.bottom() <= py);
+            assert!(shell.navigation_tree_rect.h < full_tree_height.expect("unconfigured height"));
+        } else {
+            assert!(!route.actions.contains(&NotoraAction::NoteStation(SyncAction::OpenCenter)));
+            assert_eq!(
+                shell.navigation_tree_rect.h,
+                *full_tree_height.get_or_insert(shell.navigation_tree_rect.h)
+            );
+        }
+    }
+}
+
+#[test]
 fn three_panes_share_rounded_surfaces_with_native_or_immersive_title_bar() {
     let config_directory = tempfile::tempdir().expect("surface test config should be created");
     let paths = crate::NotoraPaths::from_config_directory(config_directory.path())

@@ -43,6 +43,133 @@ fn shaper() -> shaping::Shaper {
     shaping::Shaper::new().expect("test fonts")
 }
 
+#[cfg(feature = "rich-markdown")]
+#[test]
+fn markdown_editor_places_local_images_in_source_order_and_resizes() {
+    use image::ImageEncoder;
+    use std::sync::{Arc, mpsc};
+    use ui::core::paint::DrawCmd;
+    use ui::plugin::{ViewImageResources, ViewPluginCapabilities};
+
+    let workspace = tempfile::tempdir().expect("fixture workspace");
+    let directory = workspace.path().join("resources");
+    std::fs::create_dir(&directory).expect("fixture resource directory");
+    let file = std::fs::File::create(directory.join("image.png")).expect("fixture PNG file");
+    image::codecs::png::PngEncoder::new(file)
+        .write_image(&vec![140; 320 * 160 * 3], 320, 160, image::ExtendedColorType::Rgb8)
+        .expect("fixture PNG encodes");
+    let source = "before [![one](resources/image.png)](https://example.invalid) after\n\n![two](resources/%69mage.png)";
+    let document_path = workspace.path().join("note.md");
+    let (ready, completed) = mpsc::channel();
+    let mut view = MarkdownEditorView::new();
+    view.set_view_image_resources(
+        Some(ViewImageResources {
+            document_path: &document_path,
+            workspace_root: workspace.path(),
+            resource_directory: Path::new("resources"),
+        }),
+        Some(Arc::new(move || {
+            let _ = ready.send(());
+        })),
+    );
+    view.set_source(source.to_owned(), 1);
+    let mut shaper = shaping::Shaper::new().expect("test shaper initializes");
+    let document = textora_core::document::StringDocView::new(source);
+    let theme = ui::theme::test_theme();
+    let mut render = |view: &mut MarkdownEditorView, width| {
+        view.render(&document, ui::Rect::new(0.0, 0.0, width, 700.0), &theme, &mut shaper, 1.0)
+            .cmds
+            .into_iter()
+            .filter_map(|command| match command {
+                DrawCmd::Image { image, rect } => Some((image, rect)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    render(&mut view, 600.0);
+    completed.recv_timeout(std::time::Duration::from_secs(5)).expect("worker completes fixture");
+    let wide = render(&mut view, 600.0);
+    assert_eq!(wide.len(), 2);
+    assert!(Arc::ptr_eq(&wide[0].0, &wide[1].0));
+    assert!(wide[0].1.x > wide[1].1.x && wide[0].1.y < wide[1].1.y);
+    assert_eq!(wide[1].1.w, 320.0);
+    let standalone = wide[1].1;
+    let image_start = source.find("![two]").expect("fixture has a second image");
+    for (horizontal_fraction, expected_byte) in [(0.2, image_start), (0.8, source.len())] {
+        let hit = view
+            .hit_test_caret(
+                standalone.x + standalone.w * horizontal_fraction,
+                standalone.y + 2.0,
+                0.0,
+                0.0,
+            )
+            .expect("the rendered image row is editable");
+        assert_eq!(hit.byte_offset, expected_byte);
+    }
+    let narrow = render(&mut view, 200.0);
+    assert_eq!(narrow.len(), 2);
+    assert!(narrow[1].1.w <= 200.0 && narrow[1].1.w < wide[1].1.w);
+    assert_eq!(narrow[1].1.w, narrow[1].1.h * 2.0);
+
+    let cursor_inside_image = source.find("one").expect("fixture has an alt label");
+    view.set_cursor_byte(cursor_inside_image);
+    let during_edit = render(&mut view, 600.0);
+    assert_eq!(during_edit.len(), 1);
+    let cursor_after_image = source.find("after").expect("fixture has trailing text");
+    view.set_cursor_byte(cursor_after_image);
+    assert_eq!(render(&mut view, 600.0).len(), 2);
+}
+
+#[cfg(feature = "rich-markdown")]
+#[test]
+fn markdown_editor_explains_missing_and_corrupt_local_images() {
+    use std::sync::{Arc, mpsc};
+    use ui::core::paint::DrawCmd;
+    use ui::plugin::{ViewImageResources, ViewPluginCapabilities};
+
+    let workspace = tempfile::tempdir().expect("fixture workspace");
+    let directory = workspace.path().join("resources");
+    std::fs::create_dir(&directory).expect("fixture resource directory");
+    std::fs::write(directory.join("corrupt.png"), b"\x89PNG\r\n\x1a\n")
+        .expect("fixture corrupt PNG written");
+    let source = "![missing](resources/missing.png)\n\n![corrupt](resources/corrupt.png)";
+    let document_path = workspace.path().join("note.md");
+    let (ready, completed) = mpsc::channel();
+    let mut view = MarkdownEditorView::new();
+    view.set_view_image_resources(
+        Some(ViewImageResources {
+            document_path: &document_path,
+            workspace_root: workspace.path(),
+            resource_directory: Path::new("resources"),
+        }),
+        Some(Arc::new(move || {
+            let _ = ready.send(());
+        })),
+    );
+    view.set_source(source.to_owned(), 1);
+    let mut shaper = shaping::Shaper::new().expect("test shaper initializes");
+    let document = textora_core::document::StringDocView::new(source);
+    let theme = ui::theme::test_theme();
+    let mut render =
+        || view.render(&document, ui::Rect::new(0.0, 0.0, 420.0, 500.0), &theme, &mut shaper, 1.0);
+    render();
+    for _ in 0..2 {
+        completed.recv_timeout(std::time::Duration::from_secs(5)).expect("worker reports failure");
+    }
+    let visible_text = render()
+        .cmds
+        .into_iter()
+        .filter_map(|command| match command {
+            DrawCmd::TextLayout { layout, .. } => Some(layout.text.clone()),
+            DrawCmd::Image { .. } => panic!("invalid resources must not render as image pixels"),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(visible_text.contains("图片文件缺失"));
+    assert!(visible_text.contains("无法读取图片"));
+}
+
 mod dpi_style_tests {
     use super::*;
 

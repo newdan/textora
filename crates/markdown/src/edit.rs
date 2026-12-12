@@ -37,7 +37,7 @@ pub(crate) fn span_marker_len(style: &InlineStyle) -> (usize, usize) {
         InlineStyle::Italic => (1, 1),
         InlineStyle::Strikethrough => (2, 2),
         InlineStyle::InlineCode => (1, 1),
-        InlineStyle::Math => (0, 0),
+        InlineStyle::Math | InlineStyle::LocalImage => (0, 0),
         InlineStyle::Link { .. } => (1, 0),
         InlineStyle::SourceMarker => (0, 0),
     }
@@ -146,7 +146,7 @@ pub(crate) fn materialize_projected_line(
                 &base.text,
                 cursor_span.start + cursor_span.len,
             );
-            if is_atomic_source_expansion(base, cursor_span, source) {
+            if is_atomic_source_expansion(base, cursor_span) {
                 if let Some(spelling) = source.get(cursor_span.source_range.clone()) {
                     projected = projected.replace_graphemes_with_direct(
                         GraphemeIdx::new(start_grapheme),
@@ -320,23 +320,18 @@ fn find_matching_backtick_run(text: &str, tick_len: usize) -> Option<usize> {
     None
 }
 
-fn collapsed_image_source_range(
-    base: &ProjectedText,
-    span: &StyleSpan,
-    source: &str,
-) -> Option<Range<usize>> {
+fn collapsed_image_source_range(base: &ProjectedText, span: &StyleSpan) -> Option<Range<usize>> {
     let visual_end = span.start + span.len;
     base.spans.iter().find_map(|proj| {
-        (proj.kind == ProjectionSpanKind::Collapsed
+        (matches!(proj.kind, ProjectionSpanKind::CollapsedImage { .. })
             && proj.visual_range.start == span.start
-            && proj.visual_range.end == visual_end
-            && source.get(proj.source_range.clone()).is_some_and(|s| s.starts_with("![")))
-        .then(|| proj.source_range.clone())
+            && proj.visual_range.end == visual_end)
+            .then(|| proj.source_range.clone())
     })
 }
 
-fn is_atomic_source_expansion(base: &ProjectedText, span: &StyleSpan, source: &str) -> bool {
-    span.style == InlineStyle::Math || collapsed_image_source_range(base, span, source).is_some()
+fn is_atomic_source_expansion(base: &ProjectedText, span: &StyleSpan) -> bool {
+    span.style == InlineStyle::Math || collapsed_image_source_range(base, span).is_some()
 }
 
 fn active_span_group_range(
@@ -375,7 +370,7 @@ fn active_span_group_range(
 }
 
 fn inline_span_delimiter_delta(base: &ProjectedText, span: &StyleSpan, source: &str) -> isize {
-    if let Some(image_range) = collapsed_image_source_range(base, span, source) {
+    if let Some(image_range) = collapsed_image_source_range(base, span) {
         let prefix = source.get(span.source_range.start..image_range.start).unwrap_or("");
         let suffix = source.get(image_range.end..span.source_range.end).unwrap_or("");
         return count_prefix_delimiter_tokens(prefix) as isize
@@ -495,7 +490,7 @@ fn inferred_inline_suffix_start(style: &InlineStyle, span_source: &str) -> Optio
                 .or_else(|| span_source.find("]["))
                 .or_else(|| span_source.rfind(']'))
         }
-        InlineStyle::SourceMarker | InlineStyle::Math => None,
+        InlineStyle::SourceMarker | InlineStyle::Math | InlineStyle::LocalImage => None,
     }
 }
 
@@ -566,8 +561,7 @@ impl ProjectedText {
         for span in &self.spans {
             let collapsed_outside_visual_line = span.visual_range.end < visual_byte_range.start
                 || span.visual_range.start > visual_byte_range.end;
-            if !matches!(span.kind, ProjectionSpanKind::Collapsed) || collapsed_outside_visual_line
-            {
+            if !span.kind.is_collapsed() || collapsed_outside_visual_line {
                 continue;
             }
 
@@ -676,7 +670,7 @@ fn materialized_spans(
             continue;
         }
 
-        if is_atomic_source_expansion(base, span, source)
+        if is_atomic_source_expansion(base, span)
             && let Some(spelling) = source.get(span.source_range.clone())
         {
             push_non_empty_materialized_span(

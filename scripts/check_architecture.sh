@@ -17,17 +17,20 @@ check_forbidden_dependency() {
 check_forbidden_dependency textora-file-watch \
   textora-core textora-ui winit wgpu textora-render textora-shaping textora-appkit-core \
   textora-appkit-shell textora-markdown textora-mindmap textora-sync textora-encryption \
-  textora-app notora-core notora-app
+  textora-app notora-core notora-sync notora-app
 check_forbidden_dependency textora-appkit-core \
   textora-ui winit wgpu textora-render textora-shaping textora-markdown textora-mindmap textora-sync \
-  notora-core notora-app
+  notora-core notora-sync notora-app
 check_forbidden_dependency textora-appkit-shell \
-  textora-markdown textora-mindmap textora-sync textora-app notora-core notora-app
+  textora-markdown textora-mindmap textora-sync textora-app notora-core notora-sync notora-app
 check_forbidden_dependency textora-ui \
-  textora-mindmap notora-core notora-app
+  textora-mindmap notora-core notora-sync notora-app
 check_forbidden_dependency notora-core \
   textora-ui winit wgpu textora-render textora-shaping textora-appkit-core textora-appkit-shell \
-  textora-markdown textora-mindmap textora-sync textora-app
+  textora-markdown textora-mindmap textora-sync textora-app notora-sync
+check_forbidden_dependency notora-sync \
+  textora-ui winit wgpu textora-render textora-shaping textora-appkit-core textora-appkit-shell \
+  textora-markdown textora-mindmap textora-sync textora-app notora-app
 check_forbidden_dependency notora-app \
   textora-app textora-sync
 check_forbidden_dependency textora-markdown textora-mindmap

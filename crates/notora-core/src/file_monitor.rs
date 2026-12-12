@@ -8,6 +8,7 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
 use crate::WORKSPACE_METADATA_DIRECTORY_NAME;
+use crate::scan::is_workspace_resource_path;
 
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 const MACOS_FINDER_METADATA_FILE_NAME: &str = ".DS_Store";
@@ -206,30 +207,21 @@ fn normalize_changes(root: &Path, events: Vec<Event>) -> Vec<WorkspaceFileChange
             EventKind::Modify(ModifyKind::Name(RenameMode::Both | RenameMode::Any))
                 if event.paths.len() == 2 =>
             {
-                let from = relative_path(root, &event.paths[0]);
-                let to = relative_path(root, &event.paths[1]);
+                let from = rename_relative_path(root, &event.paths[0]);
+                let to = rename_relative_path(root, &event.paths[1]);
                 if let (Some(from), Some(to)) = (from, to) {
-                    push_unique_change(
-                        &mut changes,
-                        WorkspaceFileChange::Renamed { from, to, tracker },
-                    );
+                    push_rename(&mut changes, from, to, tracker);
                 }
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                rename_sources.extend(
-                    event
-                        .paths
-                        .into_iter()
-                        .filter_map(|path| relative_path(root, &path).map(|path| (path, tracker))),
-                );
+                rename_sources.extend(event.paths.into_iter().filter_map(|path| {
+                    rename_relative_path(root, &path).map(|path| (path, tracker))
+                }));
             }
             EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                rename_targets.extend(
-                    event
-                        .paths
-                        .into_iter()
-                        .filter_map(|path| relative_path(root, &path).map(|path| (path, tracker))),
-                );
+                rename_targets.extend(event.paths.into_iter().filter_map(|path| {
+                    rename_relative_path(root, &path).map(|path| (path, tracker))
+                }));
             }
             EventKind::Create(_) => {
                 push_paths_as_changes(root, event.paths, &mut changes, WorkspaceFileChange::Created)
@@ -267,17 +259,29 @@ fn pair_split_renames(
         };
         let (from, source_tracker) = sources.remove(source_index);
         let (to, target_tracker) = targets.remove(target_index);
-        push_unique_change(
-            changes,
-            WorkspaceFileChange::Renamed { from, to, tracker: source_tracker.or(target_tracker) },
-        );
+        push_rename(changes, from, to, source_tracker.or(target_tracker));
     }
-    for (path, _) in sources {
+    for (path, _) in sources.into_iter().filter(|(path, _)| !is_workspace_resource_path(path)) {
         push_unique_change(changes, WorkspaceFileChange::Removed(path));
     }
-    for (path, _) in targets {
+    for (path, _) in targets.into_iter().filter(|(path, _)| !is_workspace_resource_path(path)) {
         push_unique_change(changes, WorkspaceFileChange::Created(path));
     }
+}
+
+fn push_rename(
+    changes: &mut Vec<WorkspaceFileChange>,
+    from: PathBuf,
+    to: PathBuf,
+    tracker: Option<u64>,
+) {
+    let change = match (is_workspace_resource_path(&from), is_workspace_resource_path(&to)) {
+        (true, true) => return,
+        (true, false) => WorkspaceFileChange::Created(to),
+        (false, true) => WorkspaceFileChange::Removed(from),
+        (false, false) => WorkspaceFileChange::Renamed { from, to, tracker },
+    };
+    push_unique_change(changes, change);
 }
 
 fn push_paths_as_changes(
@@ -309,15 +313,18 @@ fn change_paths(change: &WorkspaceFileChange) -> Vec<&PathBuf> {
 }
 
 fn relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    path.strip_prefix(root).ok().map(Path::to_path_buf).filter(|path| !should_ignore(path))
+    rename_relative_path(root, path).filter(|path| !is_workspace_resource_path(path))
+}
+
+fn rename_relative_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    path.strip_prefix(root).ok().filter(|path| !should_ignore(path)).map(Path::to_path_buf)
 }
 
 #[cfg(test)]
 fn filter_relative_paths(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
-        .filter(|path| !should_ignore(path))
+        .filter_map(|path| relative_path(root, &path))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -365,7 +372,10 @@ mod tests {
     use notify::event::{ModifyKind, RenameMode};
     use notify::{Event, EventKind};
 
-    use super::{MonitorCommand, WorkspaceFileChange, filter_relative_paths, run_event_batch_loop};
+    use super::{
+        MonitorCommand, WorkspaceFileChange, filter_relative_paths, normalize_changes,
+        run_event_batch_loop,
+    };
 
     struct BlockedRegistration {
         entered: mpsc::Sender<()>,
@@ -497,6 +507,57 @@ mod tests {
         ];
 
         assert_eq!(filter_relative_paths(root, paths), vec![PathBuf::from("note.md")]);
+    }
+
+    #[test]
+    fn note_station_resources_are_hidden_but_combined_renames_update_visible_paths() {
+        let root = Path::new("/workspace");
+        let attachment = root.join("NOTE STATION 资源/id/document.md");
+        let incoming = root.join("notes/incoming.md");
+        let outgoing = root.join("notes/outgoing.md");
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let changes = normalize_changes(
+            root,
+            vec![
+                Event::new(EventKind::Any).add_path(attachment.clone()),
+                Event::new(rename).add_path(attachment.clone()).add_path(incoming),
+                Event::new(rename).add_path(outgoing).add_path(attachment),
+            ],
+        );
+        assert_eq!(
+            changes,
+            [
+                WorkspaceFileChange::Created("notes/incoming.md".into()),
+                WorkspaceFileChange::Removed("notes/outgoing.md".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn note_station_resource_crossings_pair_split_renames_before_filtering() {
+        let root = Path::new("/workspace");
+        let incoming = root.join("notes/incoming.md");
+        let outgoing = root.join("notes/outgoing.md");
+        let attachment_from = root.join("Note Station 资源/id/incoming.md");
+        let attachment_to = root.join("Note Station 资源/id/outgoing.md");
+        let from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+        let to = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        let changes = normalize_changes(
+            root,
+            vec![
+                Event::new(from).add_path(attachment_from).set_tracker(1),
+                Event::new(from).add_path(outgoing).set_tracker(2),
+                Event::new(to).add_path(attachment_to).set_tracker(2),
+                Event::new(to).add_path(incoming).set_tracker(1),
+            ],
+        );
+        assert_eq!(
+            changes,
+            [
+                WorkspaceFileChange::Created("notes/incoming.md".into()),
+                WorkspaceFileChange::Removed("notes/outgoing.md".into()),
+            ]
+        );
     }
 
     #[test]

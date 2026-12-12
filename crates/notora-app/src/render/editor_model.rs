@@ -241,6 +241,7 @@ fn editor_tag_suggestion_key(tag_id: notora_core::TagId) -> String {
 }
 
 const INSPECTOR_PANEL_COMMAND_KEY: &str = "inspector_panel";
+const SYNC_DETAILS_COMMAND_KEY: &str = "sync_details";
 
 fn editor_toolbar_input(mode: EditorPaneMode) -> ui::editor_toolbar::EditorToolbarInput {
     match mode {
@@ -331,6 +332,10 @@ pub(crate) fn add_document_search_command(toolbar: &mut ui::editor_toolbar::Edit
         enabled: true,
         overflow_priority: 0,
     });
+}
+
+pub(crate) fn add_sync_details_command(toolbar: &mut ui::editor_toolbar::EditorToolbarInput) {
+    toolbar.groups.push(toolbar_group("同步", &[(SYNC_DETAILS_COMMAND_KEY, "同步详情", 0)]));
 }
 
 pub(super) fn history_toolbar_input() -> ui::editor_toolbar::EditorToolbarInput {
@@ -439,6 +444,10 @@ pub(super) fn editor_command_actions() -> HashMap<String, NotoraAction> {
         (DOCUMENT_SEARCH_COMMAND_KEY.to_owned(), NotoraAction::DocumentSearchRequested),
         ("toggle_source".to_owned(), NotoraAction::ToggleSourceViewRequested),
         (INSPECTOR_PANEL_COMMAND_KEY.to_owned(), NotoraAction::ToggleInspectorPanelRequested),
+        (
+            SYNC_DETAILS_COMMAND_KEY.to_owned(),
+            NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter),
+        ),
     ])
     .collect()
 }

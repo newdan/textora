@@ -19,6 +19,7 @@ mod index_worker;
 #[cfg(target_os = "macos")]
 mod macos_open_documents;
 mod new_workspace_dialog;
+pub mod note_station;
 mod notora_settings_view;
 mod paths;
 mod persistence_worker;
@@ -33,6 +34,10 @@ pub mod settings_overlay;
 pub mod shell;
 mod shell_effect_executor;
 mod state;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../notora-sync/tests/synology_protocol/mock.rs"]
+mod synology_replay;
 pub mod workspace_controller;
 
 pub mod action;

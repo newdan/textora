@@ -445,6 +445,25 @@ impl EditorRuntime {
         self.model_session.tab_session_mut(tab_id)
     }
 
+    /// Provide a product-selected directory scope for the active view's local images.
+    pub fn set_active_view_image_resources(
+        &mut self,
+        workspace_root: Option<&Path>,
+        resource_directory: &Path,
+    ) {
+        let Some(tab_id) = self.active_tab_id() else { return };
+        let wake = workspace_root.and_then(|_| self.render_session.window()).map(|window| {
+            let window = Arc::downgrade(window);
+            Arc::new(move || {
+                if let Some(window) = window.upgrade() {
+                    window.request_redraw();
+                }
+            }) as ui::plugin::ViewResourceWake
+        });
+        let Some(mut tab) = self.tab_session_mut(tab_id) else { return };
+        tab.set_view_image_resources(workspace_root, resource_directory, wake);
+    }
+
     pub fn tab_runtime(&self, tab_id: appkit_core::tab_set::types::TabId) -> Option<&TabRuntime> {
         self.model_session.tab_runtime(tab_id)
     }

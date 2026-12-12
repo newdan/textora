@@ -15,7 +15,8 @@ pub(in crate::render) fn render_line_with_embedded(
         .styles
         .iter()
         .filter_map(|span| {
-            matches!(span.style, InlineStyle::Math)
+            span.style
+                .is_embedded_image()
                 .then(|| embedded_images?.image_for(&span.source_range).map(|entry| entry.baseline))
                 .flatten()
         })
@@ -214,21 +215,20 @@ impl LinePaint<'_> {
             }
             let span_end = (span.start + span.len).min(text_len);
             if span.start < text_len {
-                if matches!(span.style, InlineStyle::Math)
+                if span.style.is_embedded_image()
                     && let Some(entry) =
                         embedded_images.and_then(|images| images.image_for(&span.source_range))
                 {
-                    let image_width = entry.image.width() as f32;
                     dl.image(
                         entry.image.clone(),
                         Rect::new(
                             cursor_x,
                             ly + font_size - entry.baseline,
-                            image_width,
-                            entry.image.height() as f32,
+                            entry.width,
+                            entry.height,
                         ),
                     );
-                    cursor_x += image_width;
+                    cursor_x += entry.width;
                     last_end = span_end;
                     continue;
                 }
@@ -363,7 +363,9 @@ impl LinePaint<'_> {
             if seg.start < text_len {
                 let color = style_for_span(&seg.style, base_color, style);
                 let x = line_x + seg.x_offset;
-                let math_image = matches!(seg.style, InlineStyle::Math)
+                let embedded_image = seg
+                    .style
+                    .is_embedded_image()
                     .then(|| {
                         line.styles
                             .iter()
@@ -374,15 +376,10 @@ impl LinePaint<'_> {
                             })
                     })
                     .flatten();
-                if let Some(entry) = math_image {
+                if let Some(entry) = embedded_image {
                     dl.image(
                         entry.image.clone(),
-                        Rect::new(
-                            x,
-                            ly + font_size - entry.baseline,
-                            entry.image.width() as f32,
-                            entry.image.height() as f32,
-                        ),
+                        Rect::new(x, ly + font_size - entry.baseline, entry.width, entry.height),
                     );
                 } else {
                     draw_line_segment(
@@ -605,7 +602,7 @@ pub(in crate::render) fn style_for_span(
         InlineStyle::Italic => base_color,
         InlineStyle::Strikethrough => base_color,
         InlineStyle::InlineCode => style.code_color,
-        InlineStyle::Math => base_color,
+        InlineStyle::Math | InlineStyle::LocalImage => base_color,
         InlineStyle::Link { .. } => style.link_color,
         InlineStyle::SourceMarker => {
             blend_toward_bg(base_color, style.background_color, SOURCE_MARKER_FADE_RATIO)
@@ -637,6 +634,7 @@ pub(in crate::render) fn weight_style_for(inline: &InlineStyle) -> (Weight, Styl
         | InlineStyle::Strikethrough
         | InlineStyle::InlineCode
         | InlineStyle::Math
+        | InlineStyle::LocalImage
         | InlineStyle::Link { .. } => (Weight::NORMAL, Style::Normal),
     }
 }

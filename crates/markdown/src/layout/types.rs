@@ -138,6 +138,8 @@ pub struct LazyLayout<S: BlockSource> {
     /// Crate-private rendering sidecar for ASCII diagram grid metadata.
     pub(in crate::layout::types) ascii_diagrams: crate::layout::ascii_diagram::AsciiDiagramRegistry,
     pub(in crate::layout::types) embedded_images: crate::layout::embedded::EmbeddedRegistry,
+    #[cfg(feature = "rich-markdown")]
+    pub(crate) local_images: Option<crate::local_images::LocalImages>,
 }
 
 #[derive(Clone, Debug)]

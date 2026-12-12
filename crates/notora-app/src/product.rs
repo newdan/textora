@@ -28,6 +28,13 @@ pub struct WorkspaceCompletionEnvelope {
     pub completion: WorkspaceCompletion,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynchronizedNoteReload {
+    pub note_id: notora_core::NoteId,
+    pub previous: appkit_shell::editor_runtime::EditorDocumentSummary,
+    pub document: crate::editor_adapter::LoadedDocument,
+}
+
 #[derive(Clone, Debug)]
 pub struct UnlockedWorkspaceDocument {
     pub request: crate::action::DocumentLoadRequest,
@@ -58,6 +65,13 @@ impl PartialEq for UnlockedWorkspaceDocument {
 impl Eq for UnlockedWorkspaceDocument {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceTitleSave {
+    pub note_id: notora_core::NoteId,
+    pub absolute_path: std::path::PathBuf,
+    pub title_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceCompletion {
     CardQueryCompleted {
         query: crate::action::CardQuery,
@@ -85,6 +99,7 @@ pub enum WorkspaceCompletion {
     },
     NoteCommandCompleted {
         result: NoteCommandResult,
+        title_save: Option<WorkspaceTitleSave>,
     },
     NoteCommandFailed {
         message: String,
@@ -101,6 +116,7 @@ pub enum WorkspaceCompletion {
         metadata: notora_core::NoteEditorMetadata,
         tags: Vec<notora_core::TagSummary>,
         outcome: crate::action::MetadataMutationOutcome,
+        title_save: Option<WorkspaceTitleSave>,
     },
     MetadataMutationFailed {
         mutation: crate::action::MetadataMutation,
@@ -153,6 +169,10 @@ pub enum WorkspaceCompletion {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentCompletion {
+    SynchronizedNotesLoaded {
+        scope: WorkspaceEventScope,
+        notes: Vec<SynchronizedNoteReload>,
+    },
     SystemOpenPathsRequested {
         paths: Vec<std::path::PathBuf>,
     },
@@ -227,6 +247,7 @@ pub enum NotoraProductEvent {
     Workspace(WorkspaceCompletionEnvelope),
     Document(DocumentCompletion),
     Persistence(PersistenceCompletion),
+    NoteStationWake,
 }
 
 pub type NotoraProductEventSender = ProductEventSender<NotoraProductEvent>;
@@ -338,7 +359,8 @@ impl NotoraProduct {
             }
             NotoraProductEvent::WorkspaceBootstrap(_)
             | NotoraProductEvent::Document(_)
-            | NotoraProductEvent::Persistence(_) => return true,
+            | NotoraProductEvent::Persistence(_)
+            | NotoraProductEvent::NoteStationWake => return true,
         };
         self.active_workspace == Some(event_workspace)
     }

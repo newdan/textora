@@ -364,6 +364,8 @@ impl<S: BlockSource> LazyLayout<S> {
             selection_range: None,
             ascii_diagrams: crate::layout::ascii_diagram::AsciiDiagramRegistry::default(),
             embedded_images: crate::layout::embedded::EmbeddedRegistry::default(),
+            #[cfg(feature = "rich-markdown")]
+            local_images: None,
         }
     }
 
@@ -580,6 +582,12 @@ impl<S: BlockSource> LazyLayout<S> {
         &self.embedded_images
     }
 
+    #[cfg(feature = "rich-markdown")]
+    pub(crate) fn invalidate_pending_local_images(&mut self) {
+        let pending = self.embedded_images.take_pending_local_images();
+        self.invalidate_lines_for_source_bytes(pending);
+    }
+
     pub(in crate::layout::types) fn discard_ascii_diagrams_for_laid_index(
         &mut self,
         laid_idx: usize,
@@ -752,6 +760,10 @@ impl<S: BlockSource> LazyLayout<S> {
                 self.source_snapshot.as_deref().map(MarkdownSource::as_str),
                 self.edit_ctx.as_ref(),
             );
+            #[cfg(feature = "rich-markdown")]
+            {
+                ctx.local_images = self.local_images.as_ref();
+            }
             ctx.selection_range = self.selection_range.as_ref();
             ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
             ctx.y = base_y;
@@ -850,6 +862,10 @@ impl<S: BlockSource> LazyLayout<S> {
                 self.source_snapshot.as_deref().map(MarkdownSource::as_str),
                 self.edit_ctx.as_ref(),
             );
+            #[cfg(feature = "rich-markdown")]
+            {
+                ctx.local_images = self.local_images.as_ref();
+            }
             ctx.selection_range = self.selection_range.as_ref();
             ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
             ctx.y = self.estimated_positions[i];
@@ -1031,6 +1047,10 @@ impl<S: BlockSource> LazyLayout<S> {
             self.source_snapshot.as_deref().map(MarkdownSource::as_str),
             self.edit_ctx.as_ref(),
         );
+        #[cfg(feature = "rich-markdown")]
+        {
+            ctx.local_images = self.local_images.as_ref();
+        }
         ctx.selection_range = self.selection_range.as_ref();
         ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
         let base_y = self.estimated_positions[idx];
@@ -1335,6 +1355,10 @@ impl<S: BlockSource> LazyLayout<S> {
             self.source_snapshot.as_deref().map(MarkdownSource::as_str),
             self.edit_ctx.as_ref(),
         );
+        #[cfg(feature = "rich-markdown")]
+        {
+            ctx.local_images = self.local_images.as_ref();
+        }
         ctx.selection_range = self.selection_range.as_ref();
         ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
         ctx.y = base_y;
@@ -1423,6 +1447,10 @@ impl<S: BlockSource> LazyLayout<S> {
             self.source_snapshot.as_deref().map(MarkdownSource::as_str),
             self.edit_ctx.as_ref(),
         );
+        #[cfg(feature = "rich-markdown")]
+        {
+            ctx.local_images = self.local_images.as_ref();
+        }
         ctx.selection_range = self.selection_range.as_ref();
         ctx.ascii_diagrams.set_selection_range(self.selection_range.clone());
         ctx.y = base_y;

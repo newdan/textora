@@ -1,7 +1,7 @@
 //! Notora 外壳按钮的布局、绘制和输入路由。
 
 use super::{NotoraAction, NotoraShell, OverlayState, TrashOperation, event_pointer_position};
-use ui::button::{Button, ButtonStyle};
+use ui::button::{Button, ButtonMetrics, ButtonStyle};
 use ui::core::widget::{ControlAction, WidgetId};
 use ui::{Event, EventCtx, LayoutCtx, Rect, Widget, WidgetAction};
 
@@ -16,6 +16,7 @@ pub(super) enum ChromeButtonKey {
     NavigationCollapse,
     NavigationExpand,
     Settings,
+    NoteStationStatus,
     ConfirmationCancel,
     ConfirmationConfirm,
     SaveConflict(usize),
@@ -30,6 +31,7 @@ impl ChromeButtonKey {
             Self::CompactBack => 1,
             Self::NavigationCollapse => 2,
             Self::NavigationExpand => 3,
+            Self::NoteStationStatus => 4,
             Self::ConfirmationCancel => 5,
             Self::ConfirmationConfirm => 6,
             Self::SaveConflict(index) => 7 + index as u64,
@@ -77,6 +79,29 @@ impl NotoraShell {
         }
         let action_style = ButtonStyle::from_theme(theme);
         let ghost_style = ButtonStyle::ghost(theme.application_theme());
+        if let Some(status) = &self.note_station_status {
+            let dpi = context.dpi;
+            let font_size = ghost_style.font_size_logical * dpi;
+            let content_inset = ghost_style.pad_x_logical * 2.0
+                + super::NOTE_TOOL_ICON_SIZE_LOGICAL
+                + ButtonMetrics::ICON_GAP;
+            let available_width = (status.rect.w - content_inset * dpi).max(0.0);
+            let measure = context.ui_measure.as_deref_mut().unwrap_or(&mut *context.measure);
+            let text = ui::core::text_util::truncate_title_precise(
+                &status.label,
+                available_width,
+                font_size,
+                measure,
+            );
+            specs.push(ChromeButtonSpec {
+                key: ChromeButtonKey::NoteStationStatus,
+                rect: status.rect,
+                text: Some(text),
+                accessibility_label: format!("打开同步中心 · {}", status.label),
+                icon: Some("workflow".into()),
+                style: ghost_style.clone(),
+            });
+        }
         specs.extend([
             ChromeButtonSpec {
                 key: ChromeButtonKey::CompactNavigation,
@@ -293,6 +318,9 @@ impl NotoraShell {
                 Some(NotoraAction::NavigationPaneVisibilityToggled)
             }
             ChromeButtonKey::Settings => Some(NotoraAction::OpenSettings),
+            ChromeButtonKey::NoteStationStatus => {
+                Some(NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter))
+            }
             ChromeButtonKey::ConfirmationCancel => Some(NotoraAction::OverlayDismissed),
             ChromeButtonKey::ConfirmationConfirm => self.confirmation_action.clone(),
             ChromeButtonKey::SaveConflict(index) => {

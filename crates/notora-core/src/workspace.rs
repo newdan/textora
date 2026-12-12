@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -347,7 +347,7 @@ fn write_manifest_atomically(
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) {
-    if let Ok(directory) = File::open(path) {
+    if let Ok(directory) = fs::File::open(path) {
         let _ = directory.sync_all();
     }
 }

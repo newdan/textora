@@ -2,11 +2,16 @@
 //!
 //! 本模块只复用 `ui` 的基础表单控件，不复用 Textora 的 `SettingsView` 业务页面。
 
+mod sync;
+
 use std::collections::HashMap;
 
 use ui::button::ButtonCollection;
 use ui::core::widget::{ControlAction, TextPayload, WidgetId};
-use ui::core::{Dock, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction};
+use ui::core::{
+    Dock, Event, EventCtx, FocusDirection, KeyCode, LayoutCtx, PaintCtx, Rect, Widget,
+    WidgetAction, next_focus_target,
+};
 use ui::form::{FormView, FormViewStyle};
 use ui::label::LabelStyle;
 use ui::modal_frame::SettingsPanelColumns;
@@ -27,7 +32,6 @@ use crate::settings_overlay::{
 
 const CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
 const SETTINGS_FORM_LAYOUT: SettingsFormLayout = SettingsFormLayout::new(240.0);
-#[cfg(test)]
 const TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
 #[cfg(test)]
 const SEGMENT_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(4);
@@ -120,7 +124,13 @@ macro_rules! product_fields {
     };
 }
 
-const CATEGORIES: [ProductCategory; 4] = [
+const SYNC_CATEGORY: ProductCategory = ProductCategory {
+    navigation: SettingsCategorySpec::new(sync::CATEGORY_ID, "同步"),
+    description: "",
+    fields: &[],
+};
+
+const CATEGORIES: [ProductCategory; 5] = [
     ProductCategory {
         navigation: SettingsCategorySpec::new(APPEARANCE_CATEGORY_ID, "外观"),
         description: "选择外观，即时生效。",
@@ -160,6 +170,7 @@ const CATEGORIES: [ProductCategory; 4] = [
             CATALOG_BACKUP_RETENTION_ID: CATALOG_RETENTION, workspace.catalog_backup_retention.to_string() => CatalogBackupRetention;
         ],
     },
+    SYNC_CATEGORY,
 ];
 
 fn field_for_id(id: WidgetId) -> Option<&'static ProductField> {
@@ -193,6 +204,7 @@ pub(super) struct NotoraSettingsView {
     form_rect: Rect,
     form_needs_layout: bool,
     text_drafts: HashMap<WidgetId, String>,
+    sync_draft: sync::SyncDraft,
     validation: Option<FieldValidation>,
     message_rect: Rect,
     settings_theme: SettingsTheme,
@@ -219,6 +231,7 @@ impl NotoraSettingsView {
             form_rect: Rect::ZERO,
             form_needs_layout: true,
             text_drafts: HashMap::new(),
+            sync_draft: sync::SyncDraft::default(),
             validation: None,
             message_rect: Rect::ZERO,
             settings_theme,
@@ -229,7 +242,29 @@ impl NotoraSettingsView {
         if self.input == input {
             return;
         }
-        self.form_needs_layout |= self.input.product_settings != input.product_settings;
+        let previous = &self.input.sync;
+        if previous.workspace_key != input.sync.workspace_key
+            || input.sync.source_changed_from(previous)
+        {
+            self.clear_sync_workspace_drafts();
+        }
+        if input.sync.connected && !input.sync.busy {
+            self.clear_submitted_remember_login();
+        }
+        if self.input.sync.local_changes != input.sync.local_changes {
+            self.clear_local_selection();
+        }
+        if self.input.sync.conflict_review.is_some() != input.sync.conflict_review.is_some()
+            || self.input.sync.detach_preview.is_some() != input.sync.detach_preview.is_some()
+            || self.input.sync.local_changes.is_some() != input.sync.local_changes.is_some()
+            || self.input.sync.recycle_preview.is_some() != input.sync.recycle_preview.is_some()
+        {
+            self.form.reset_scroll();
+        }
+        self.form_needs_layout |= self.input.product_settings != input.product_settings
+            || self.active_category.navigation.id == sync::CATEGORY_ID
+                && (self.input.sync != input.sync
+                    || self.input.current_sync_note != input.current_sync_note);
         let previously_failed = self.retry_is_visible();
         self.input = input;
         match (previously_failed, self.retry_is_visible()) {
@@ -283,6 +318,11 @@ impl NotoraSettingsView {
         event: &Event,
         context: &mut EventCtx<'_>,
     ) -> Option<SettingsOverlayAction> {
+        if let Event::KeyDown(KeyCode::Tab, modifiers) = event {
+            let direction =
+                if modifiers.shift { FocusDirection::Backward } else { FocusDirection::Forward };
+            return self.cycle_focus(direction);
+        }
         let route = fields::SettingsNavigationEvent::route(
             &mut self.panel_buttons,
             self.form.is_capturing(),
@@ -331,21 +371,26 @@ impl NotoraSettingsView {
     }
 
     fn rebuild_form(&mut self, context: &mut LayoutCtx<'_>) {
-        let category = self.active_category;
-        let schema = self.schema();
-        let rows = category
-            .fields
-            .iter()
-            .map(|field| {
-                field.row(
-                    &schema,
-                    &self.input.product_settings,
-                    self.text_drafts.get(&field.id()).map(String::as_str),
-                )
-            })
-            .collect();
-        let section = schema.section(category.navigation.title, category.description, rows);
-        self.form.replace_sections_preserving_state(vec![section], context);
+        let sections = if self.active_category.navigation.id == sync::CATEGORY_ID {
+            self.sync_sections()
+        } else {
+            let category = self.active_category;
+            let schema = self.schema();
+            let rows = category
+                .fields
+                .iter()
+                .map(|field| {
+                    field.row(
+                        &schema,
+                        &self.input.product_settings,
+                        self.text_drafts.get(&field.id()).map(String::as_str),
+                    )
+                })
+                .collect();
+            let section = schema.section(category.navigation.title, category.description, rows);
+            vec![section]
+        };
+        self.form.replace_sections_preserving_state(sections, context);
         self.form_needs_layout = false;
     }
 
@@ -358,6 +403,34 @@ impl NotoraSettingsView {
         .with_description_style(LabelStyle::form_description())
     }
 
+    fn cycle_focus(&mut self, direction: FocusDirection) -> Option<SettingsOverlayAction> {
+        let mut ids = Vec::new();
+        self.panel_buttons.collect_focusable_ids(&mut ids);
+        let retry = ids.last() == Some(&RETRY_PERSISTENCE_ID);
+        if retry {
+            ids.pop();
+        }
+        if !self.form_needs_layout {
+            self.form.collect_focusable_ids(&mut ids);
+        }
+        if retry {
+            ids.push(RETRY_PERSISTENCE_ID);
+        }
+        let focused = self.panel_buttons.focused_id().or(self.form.focused_id());
+        let next = next_focus_target(focused, &ids, direction)?;
+        self.set_control_focus(Some(next));
+        self.form.reveal_focused_control();
+        Some(SettingsOverlayAction::ViewChanged)
+    }
+
+    fn set_control_focus(&mut self, id: Option<WidgetId>) {
+        let panel = id.filter(|id| {
+            self.panel_buttons.buttons().iter().any(|button| button.id() == Some(*id))
+        });
+        self.panel_buttons.set_keyboard_focus(panel);
+        self.form.set_keyboard_focus(id.filter(|_| panel.is_none()));
+    }
+
     fn dispatch_form_event(
         &mut self,
         event: &Event,
@@ -368,6 +441,12 @@ impl NotoraSettingsView {
         self.map_widget_action(action).or(Some(SettingsOverlayAction::ViewChanged))
     }
 
+    fn sync_category_selection(&mut self) {
+        for button in self.panel_buttons.buttons_mut() {
+            button.set_selected(button.id() == Some(self.active_category.navigation.id));
+        }
+    }
+
     fn panel_button_action(&mut self, action: WidgetAction) -> Option<SettingsOverlayAction> {
         match action {
             WidgetAction::Control(ControlAction::Activated { id: RETRY_PERSISTENCE_ID }) => {
@@ -376,21 +455,19 @@ impl NotoraSettingsView {
             WidgetAction::Control(ControlAction::Activated { id }) => {
                 let category = CATEGORIES.iter().find(|category| category.navigation.id == id)?;
                 if self.active_category.navigation.id != id {
+                    if self.active_category.navigation.id == sync::CATEGORY_ID {
+                        self.clear_sync_credentials();
+                    }
                     self.active_category = category;
-                    self.form.set_keyboard_focus(None);
                     self.validation = None;
                     self.form_needs_layout = true;
                     self.form.reset_scroll();
-                    for button in self.panel_buttons.buttons_mut() {
-                        button.set_selected(button.id() == Some(id));
-                    }
+                    self.sync_category_selection();
                 }
+                self.set_control_focus(Some(id));
             }
-            WidgetAction::Control(ControlAction::FocusRequested { id })
-                if id != RETRY_PERSISTENCE_ID =>
-            {
-                self.panel_buttons.set_keyboard_focus(Some(id));
-                self.form.set_keyboard_focus(None);
+            WidgetAction::Control(ControlAction::FocusRequested { id }) => {
+                self.set_control_focus(Some(id));
             }
             _ => {}
         }
@@ -401,6 +478,11 @@ impl NotoraSettingsView {
         let WidgetAction::Control(control_action) = action else {
             return None;
         };
+        if self.active_category.navigation.id == sync::CATEGORY_ID
+            && !matches!(control_action, ControlAction::FocusRequested { .. })
+        {
+            return self.sync_control(control_action);
+        }
         match control_action {
             ControlAction::Activated { id } => {
                 field_for_id(id)?.activate(id).map(SettingsOverlayAction::Update)
@@ -416,8 +498,7 @@ impl NotoraSettingsView {
                 None
             }
             ControlAction::FocusRequested { id } => {
-                self.panel_buttons.set_keyboard_focus(None);
-                self.form.set_keyboard_focus(Some(id));
+                self.set_control_focus(Some(id));
                 Some(SettingsOverlayAction::ViewChanged)
             }
             ControlAction::TextEdited { id, value: TextPayload::Plain(value) } => {
@@ -588,9 +669,10 @@ mod tests {
     }
 
     #[test]
-    fn notora_owns_four_product_categories() {
+    fn notora_owns_product_categories_including_sync() {
         let view = laid_out_view();
-        assert_eq!(view.panel_buttons.buttons().len(), 4);
+        assert_eq!(view.panel_buttons.buttons().len(), 5);
+        assert_eq!(view.panel_buttons.buttons()[4].id(), Some(sync::CATEGORY_ID));
         assert_eq!(view.active_category.navigation.id, APPEARANCE_CATEGORY_ID);
     }
 

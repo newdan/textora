@@ -20,6 +20,55 @@ pub(super) fn editor_view(width: f32, height: f32) -> NotoraSettingsView {
 }
 
 #[test]
+fn keyboard_can_open_sync_settings_and_activate_an_offscreen_control() {
+    let mut input = SettingsOverlayInput::default();
+    input.sync.workspace_open = true;
+    let mut view = NotoraSettingsView::new(input);
+    layout(&mut view, 720.0, 280.0, 1.0);
+    let theme = ui::theme::test_theme();
+    let mut events = EventCtx::new(&theme, 1.0);
+    let tab = Event::KeyDown(KeyCode::Tab, Modifiers::NONE);
+    let back_tab = Event::KeyDown(KeyCode::Tab, Modifiers { shift: true, ..Modifiers::NONE });
+    let enter = Event::KeyDown(KeyCode::Enter, Modifiers::NONE);
+
+    for _ in 0..CATEGORIES.len() {
+        assert_eq!(view.route_event(&tab, &mut events), Some(SettingsOverlayAction::ViewChanged));
+    }
+    assert_eq!(view.route_event(&enter, &mut events), Some(SettingsOverlayAction::ViewChanged));
+    assert_eq!(view.active_category.navigation.id, sync::CATEGORY_ID);
+    layout(&mut view, 720.0, 280.0, 1.0);
+
+    let mut form_controls = Vec::new();
+    view.form.collect_focusable_ids(&mut form_controls);
+    let first = *form_controls.first().expect("同步表单有可聚焦控件");
+    let _ = view.route_event(&tab, &mut events);
+    assert_eq!(view.form.focused_id(), Some(first));
+    let _ = view.route_event(&back_tab, &mut events);
+    assert_eq!(view.panel_buttons.focused_id(), Some(sync::CATEGORY_ID));
+    assert_eq!(view.form.focused_id(), None);
+
+    for id in form_controls {
+        let _ = view.route_event(&tab, &mut events);
+        assert_eq!(view.form.focused_id(), Some(id));
+    }
+    assert!(view.form.scroll_offset() > 0.0, "焦点应滚动到原本不可见的连接按钮");
+    let mut nodes = Vec::new();
+    view.form
+        .collect_accessibility_nodes(&ui::core::AccessibilityContext::new(0.0, 0.0), &mut nodes);
+    let focused = view.form.focused_id().expect("连接按钮已获焦");
+    let control = nodes
+        .iter()
+        .flat_map(|node| &node.children)
+        .find(|node| node.id == focused.into())
+        .expect("能在可见表单中找到连接按钮");
+    assert!(control.bounds.y >= 0.0 && control.bounds.bottom() <= view.form_rect.h);
+    assert!(matches!(
+        view.route_event(&enter, &mut events),
+        Some(SettingsOverlayAction::NoteStation(crate::note_station::SyncAction::Connect { .. }))
+    ));
+}
+
+#[test]
 fn settings_text_inputs_align_with_the_right_edge_of_wide_rows() {
     let theme = ui::theme::test_theme();
     for dpi in [1.0, 1.5, 2.0] {
@@ -60,7 +109,9 @@ fn all_settings_categories_keep_text_out_of_controls_at_each_width_and_scale() {
     for category in &CATEGORIES {
         for width in [412.0, 660.0, 720.0, 1024.0] {
             for dpi in [1.0, 1.5, 2.0] {
-                let mut view = NotoraSettingsView::new(SettingsOverlayInput::default());
+                let mut input = SettingsOverlayInput::default();
+                input.sync.workspace_open = true;
+                let mut view = NotoraSettingsView::new(input);
                 view.active_category = category;
                 layout(&mut view, width, 2400.0, dpi);
                 let mut nodes = Vec::new();

@@ -31,6 +31,7 @@ impl NotoraRuntime {
 
     fn execute_product_effect(&mut self, effect: NotoraEffect) -> Vec<NotoraAction> {
         match effect {
+            NotoraEffect::RunNoteStation(action) => self.run_note_station_action(action),
             NotoraEffect::QueryCards(query) => return self.query_cards(query),
             NotoraEffect::RequestNoteCreation { kind, target } => {
                 return self.request_note_creation(kind, target);

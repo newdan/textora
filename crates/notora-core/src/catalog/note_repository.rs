@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -86,6 +87,78 @@ pub struct NotePathOperation {
 }
 
 impl Catalog {
+    /// Publishes a prepared Markdown file and indexes it under an expected catalog identity.
+    /// The caller records its filesystem intent before entering this short write transaction.
+    pub fn publish_markdown_projection(
+        &self,
+        note: &CatalogNote,
+        body: String,
+        expected_title: Option<&str>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let transaction =
+            Transaction::new_unchecked(self.connection(), rusqlite::TransactionBehavior::Immediate)
+                .map_err(io::Error::other)?;
+        self.verify_projection_identity(note, expected_title)?;
+        let tags = self
+            .tags_for_note(note.note_id)
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(|tag| tag.display_name)
+            .collect();
+        upsert_active_note_on(&transaction, note, NoteEncryption::Unencrypted)
+            .map_err(io::Error::other)?;
+        transaction
+            .execute(
+                "UPDATE notes SET title = ?1, title_revision = title_revision + 1
+             WHERE note_id = ?2 AND title <> ?1",
+                params![note.title, note.note_id.to_string()],
+            )
+            .map_err(io::Error::other)?;
+        replace_search_index_entry(
+            &transaction,
+            &SearchIndexEntry {
+                note_id: note.note_id,
+                title: note.title.clone(),
+                relative_path: note.relative_path.clone(),
+                body,
+                tags,
+            },
+        )
+        .map_err(io::Error::other)?;
+        publish()?;
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    fn verify_projection_identity(
+        &self,
+        note: &CatalogNote,
+        expected_title: Option<&str>,
+    ) -> io::Result<()> {
+        let existing = self.active_note(note.note_id).map_err(io::Error::other)?;
+        let editor = self.note_editor_metadata(note.note_id).map_err(io::Error::other)?;
+        match (existing, editor) {
+            (Some(existing), Some(editor))
+                if existing.relative_path == note.relative_path
+                    && existing.kind == DocumentKind::Markdown
+                    && editor.encryption == NoteEncryption::Unencrypted
+                    && (Some(existing.title.as_str()) == expected_title
+                        || existing.title == note.title) =>
+            {
+                Ok(())
+            }
+            (None, None)
+                if expected_title.is_none()
+                    && self.trash_entry(note.note_id).map_err(io::Error::other)?.is_none() =>
+            {
+                Ok(())
+            }
+            _ => {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "笔记位置、标题或访问方式已变更"))
+            }
+        }
+    }
+
     /// 接受已经在 Finder 中发生的路径变化，并在 basename 改变时反向更新普通笔记标题。
     pub fn apply_external_note_relocation(
         &self,
@@ -565,6 +638,26 @@ impl Catalog {
             .optional()
             .map_err(|source| CatalogError::sql("active note query", source))?;
         stored_note.map(CatalogNote::try_from).transpose()
+    }
+
+    /// 检查相对路径是否已由另一个活动笔记占用。
+    pub fn active_path_belongs_to_another_note(
+        &self,
+        relative_path: &Path,
+        note_id: NoteId,
+    ) -> Result<bool, CatalogError> {
+        self.connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes
+                 WHERE relative_path = ?1 AND lifecycle = ?2 AND note_id <> ?3)",
+                params![
+                    relative_path.to_string_lossy(),
+                    ACTIVE_NOTE_LIFECYCLE,
+                    note_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|source| CatalogError::sql("active path ownership query", source))
     }
 
     /// 读取编辑区需要的星标、时间和持久化文档属性。
@@ -1401,6 +1494,59 @@ mod tests {
             content_hash: vec![1, 2, 3],
             starred: false,
         }
+    }
+
+    #[test]
+    fn catalog_exhaustion_preserves_existing_projection_until_publication_can_retry() {
+        let directory = tempfile::tempdir().expect("创建发布窗口测试目录");
+        let file = directory.path().join("notes.md");
+        std::fs::write(&file, "旧正文").expect("保存上一版正文");
+        let catalog = Catalog::open(&directory.path().join("catalog.sqlite3")).expect("打开目录");
+        let active = catalog_note(NoteId::generate(), "notes.md", "旧标题");
+        catalog.upsert_active_note(&active).expect("登记已有笔记");
+        let candidate =
+            CatalogNote {
+                title: "新标题".into(), content_hash: vec![4, 5, 6], ..active.clone()
+            };
+        let database = catalog.connection();
+        database
+            .execute_batch(
+                "CREATE TABLE fixture_pressure (payload BLOB);
+            CREATE TRIGGER fixture_full AFTER UPDATE OF content_hash ON notes
+            BEGIN INSERT INTO fixture_pressure VALUES (zeroblob(1048576)); END;",
+            )
+            .expect("准备产生真实页增长的测试触发器");
+        let limit: i64 = database
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .expect("读取当前页数");
+        database.pragma_update(None, "max_page_count", limit).expect("禁止继续增长");
+
+        let publish = || {
+            catalog.publish_markdown_projection(
+                &candidate,
+                "新正文".into(),
+                Some("旧标题"),
+                || std::fs::write(&file, "新正文"),
+            )
+        };
+        let error = publish().expect_err("目录空间不足时不能发布新正文");
+        let Some(crate::CatalogError::Sql { source, .. }) =
+            error.get_ref().and_then(|cause| cause.downcast_ref::<crate::CatalogError>())
+        else {
+            panic!("SQLite 空间不足应保留具体原因：{error}");
+        };
+        assert_eq!(source.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        assert_eq!(std::fs::read_to_string(&file).expect("读取旧正文"), "旧正文");
+        assert_eq!(
+            catalog.active_note(active.note_id).expect("读取旧目录项"),
+            Some(active.clone())
+        );
+
+        database.pragma_update(None, "max_page_count", limit + 1024).expect("恢复可用空间");
+        database.execute_batch("DROP TRIGGER fixture_full;").expect("结束故障注入");
+        publish().expect("以同一身份发布暂存内容");
+        assert_eq!(std::fs::read_to_string(file).expect("读取已发布正文"), "新正文");
+        assert_eq!(catalog.active_notes().expect("没有重复笔记"), [candidate]);
     }
 
     #[test]

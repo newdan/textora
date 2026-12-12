@@ -7,6 +7,9 @@ use super::document_runtime::ConflictRetryRevision;
 impl NotoraRuntime {
     pub(super) fn apply_document_completion(&mut self, completion: DocumentCompletion) {
         match completion {
+            DocumentCompletion::SynchronizedNotesLoaded { scope, notes } => {
+                self.queue_synchronized_note_reloads(scope, notes);
+            }
             DocumentCompletion::SystemOpenPathsRequested { paths } => {
                 self.dispatch_action(NotoraAction::ExternalPathsReceived(paths));
             }

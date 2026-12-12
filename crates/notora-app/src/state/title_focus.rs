@@ -29,7 +29,8 @@ impl NotoraState {
             | ToggleSourceViewRequested
             | SemanticEditRequested(_)
             | SaveConflictDetected { .. }
-            | OpenSettings => true,
+            | OpenSettings
+            | NoteStation(crate::note_station::SyncAction::OpenCenter) => true,
             CardActivated(identity) => self.library.selected_card == Some(*identity),
             NavigationTreeLoaded(tree) => !self.navigation_scope_exists(tree),
             BeginDirectoryCreation { parent_relative_path } => {
@@ -153,6 +154,7 @@ impl NotoraState {
             | SplitterDragged { .. }
             | ProductSettingsUpdateRequested(_)
             | RetryProductSettingsPersistence
+            | NoteStation(..)
             | SettingsViewChanged => false,
         }
     }
@@ -165,6 +167,16 @@ mod tests {
     use super::*;
     use crate::state::{SaveConflict, WorkspaceRootState};
     use notora_core::{CatalogNavigationTree, DocumentKind};
+
+    #[test]
+    fn opening_sync_settings_leaves_an_active_title_draft() {
+        let mut state = NotoraState::default();
+        state.layout.focus_target = FocusTarget::EditorTitle;
+        state.library.title_draft = Some("待保存的笔记标题".to_owned());
+        let action = NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter);
+
+        assert!(state.will_leave_title_focus(&action));
+    }
 
     #[test]
     fn title_focus_prediction_matches_reducer_on_focus_and_selection_changes() {

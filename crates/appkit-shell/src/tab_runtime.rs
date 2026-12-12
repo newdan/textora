@@ -60,6 +60,14 @@ impl TabRuntime {
         std::mem::replace(&mut self.plugin, plugin)
     }
 
+    /// Release image caches for both views so rendering can bind the resource scope again.
+    pub fn clear_view_image_resources(&mut self) {
+        self.plugin.set_view_image_resources(None, None);
+        if let Some(plugin) = &mut self.cached_toggle_source {
+            plugin.set_view_image_resources(None, None);
+        }
+    }
+
     pub fn editing_access(&self) -> DocumentEditingAccess {
         self.editing_access
     }

@@ -1,22 +1,27 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use appkit_core::file_safety::DiskRevision;
 use appkit_shell::editor_runtime::{
     EditorFrame, EditorRuntime, EditorSurfacePaint, EmptyFrameTarget, RenderError, RenderResources,
     SurfaceFrameOptions, SurfaceFrameSubmission, WindowCornerClip,
 };
 use appkit_shell::source_spacing;
 use appkit_shell::window_input::ImeCursorAreaCache;
+use notora_core::DocumentIdentity;
+use notora_core::scan::NOTE_STATION_RESOURCES_DIRECTORY;
 use ui::Widget;
 use ui::search_bar::{SearchBarEvent, SearchBarSnapshot, SearchBarWidget};
 
 use crate::NotoraState;
 use crate::autosave::AutoSaveState;
+use crate::editor_pane::EditorPaneMode;
 use crate::render::{EditorPaneState, NotoraRenderCache, NotoraRenderModel, NotoraShell};
 use crate::settings::ProductSettings;
-use crate::settings_overlay::NotoraSettingsPersistenceView;
+use crate::settings_overlay::{CurrentSyncNote, NotoraSettingsPersistenceView};
 use crate::shell::layout::ShellLayout;
 
 use super::document_runtime::DocumentRuntime;
@@ -27,6 +32,22 @@ const SAVE_STATUS_UNSAVED: &str = "未保存";
 const SAVE_STATUS_PENDING: &str = "待保存";
 const SAVE_STATUS_SAVING: &str = "保存中";
 const SAVE_STATUS_FAILED: &str = "保存失败";
+
+fn view_image_directory(
+    workspace_root: &Path,
+    identity: DocumentIdentity,
+    document_path: Option<&Path>,
+) -> Option<Cow<'static, Path>> {
+    match identity {
+        DocumentIdentity::Note(_) => {
+            Some(Cow::Borrowed(Path::new(NOTE_STATION_RESOURCES_DIRECTORY)))
+        }
+        DocumentIdentity::ExternalFile(_) => {
+            crate::note_station::image_resource_directory(workspace_root, document_path?)
+                .map(Cow::Owned)
+        }
+    }
+}
 
 fn refresh_source_spacing_state(editor: &mut EditorRuntime) {
     let Some(tab_id) = editor.active_tab_id() else {
@@ -141,6 +162,7 @@ pub(super) struct FrameInput<'a> {
     pub(super) state: &'a NotoraState,
     pub(super) product_settings: &'a ProductSettings,
     pub(super) persistence_view: NotoraSettingsPersistenceView,
+    pub(super) sync_view: crate::note_station::SyncView,
     pub(super) layout: ShellLayout,
     pub(super) window_width_px: f32,
     pub(super) window_height_px: f32,
@@ -322,6 +344,10 @@ impl FrameRuntime {
         &self.theme
     }
 
+    pub(super) fn focus_note_station_settings(&mut self) {
+        self.shell.focus_note_station_settings();
+    }
+
     pub(super) fn settings(&self) -> &ui::Settings {
         &self.settings
     }
@@ -490,6 +516,7 @@ impl FrameRuntime {
             &mut self.render_model_cache,
         );
         model.settings_overlay.persistence = std::mem::take(&mut input.persistence_view);
+        model.settings_overlay.sync = std::mem::take(&mut input.sync_view);
         model.editor_pane = if model.encrypted_note_unlock.is_some() {
             EditorPaneState::EncryptedUnlock
         } else if input.editor_is_active {
@@ -507,7 +534,25 @@ impl FrameRuntime {
         trace.mark("product_model");
         refresh_source_spacing_state(document_runtime.editor_mut());
         trace.mark("source_spacing");
+        let root = input.state.workspace_root_path.as_deref();
+        let image_directory = (|| {
+            let tab_id = document_runtime.editor().active_tab_id()?;
+            let tab = document_runtime.editor().tab_session(tab_id)?;
+            view_image_directory(
+                root?,
+                document_runtime.identity_for(tab_id)?,
+                tab.document().file_path.as_deref(),
+            )
+        })();
         let editor = document_runtime.editor_mut();
+        if input.editor_is_active {
+            editor.set_active_view_image_resources(
+                root.filter(|_| image_directory.is_some()),
+                image_directory
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(NOTE_STATION_RESOURCES_DIRECTORY)),
+            );
+        }
         let rendered_frame = EditorRuntime::with_frame_for(
             editor,
             |editor| editor,
@@ -674,6 +719,11 @@ impl FrameRuntime {
         );
         model.editor_chrome.header.compact =
             editor_header_is_compact(layout, model.editor_chrome.mode.shows_property_row());
+        model.settings_overlay.current_sync_note = current_sync_note(
+            model,
+            document_runtime.identity_for(tab_id),
+            summary.disk_revision.as_ref(),
+        );
         if model.editor_pane == EditorPaneState::Active {
             model.inspector_panel = document_runtime.editor().active_inspector_panel();
         }
@@ -700,8 +750,48 @@ impl FrameRuntime {
             if plugin_name != ui::plugin::PLUGIN_MINDMAP {
                 crate::render::add_document_search_command(&mut model.editor_chrome.toolbar);
             }
+            if model.settings_overlay.current_sync_note.is_some() {
+                crate::render::add_sync_details_command(&mut model.editor_chrome.toolbar);
+            }
         }
     }
+}
+
+fn current_sync_note(
+    model: &NotoraRenderModel,
+    identity: Option<DocumentIdentity>,
+    disk_revision: Option<&DiskRevision>,
+) -> Option<CurrentSyncNote> {
+    let identity = identity?;
+    let DocumentIdentity::Note(note_id) = identity else { return None };
+    let sync = &model.settings_overlay.sync;
+    if model.editor_pane != EditorPaneState::Active
+        || model.editor_chrome.mode != EditorPaneMode::WorkspaceNote
+        || model.selected_card != Some(identity)
+        || !sync.workspace_open
+    {
+        return None;
+    }
+    let Some(baseline) = sync.baselines.iter().find(|base| base.note_id == note_id) else {
+        if !sync.detached_attachments.contains_key(&note_id)
+            && sync.first_queued_write(note_id).is_none()
+        {
+            return None;
+        }
+        return Some(CurrentSyncNote { note_id, saved_locally_modified: false });
+    };
+    let saved_body_changed = disk_revision.is_some_and(|revision| {
+        revision.content_hash.to_hex().as_str() != baseline.expected_local_markdown()
+    });
+    let saved_title_changed = model
+        .cards
+        .iter()
+        .find(|card| card.identity == identity)
+        .is_some_and(|card| card.title != baseline.expected_local_title());
+    Some(CurrentSyncNote {
+        note_id,
+        saved_locally_modified: saved_body_changed || saved_title_changed,
+    })
 }
 
 fn startup_milestone_label(milestone: StartupMilestone) -> &'static str {
@@ -727,6 +817,191 @@ mod chrome_tests {
     use super::*;
 
     #[test]
+    fn editor_sync_details_follow_the_bound_note_and_its_saved_bytes() {
+        use crate::note_station::{OutboxView, QueuedNote, QueuedNoteState};
+        use notora_core::NoteId;
+        use notora_sync::engine::Baseline;
+        use ui::editor_toolbar::EditorToolbarAction;
+
+        let directory = tempfile::tempdir().expect("创建临时目录");
+        let path = directory.path().join("周会.md");
+        std::fs::write(&path, "原始正文").expect("落盘原始正文");
+        let revision = appkit_core::file_safety::capture_revision(&path).expect("读原始文件修订");
+        let baseline_digest = revision.content_hash.to_hex().to_string();
+        let mut app = super::super::tests::app();
+        let (identity, tab_id) = super::super::tests::install_registered_note(
+            &mut app,
+            path.to_str().expect("临时笔记路径是 UTF-8"),
+            "原始正文",
+        );
+        let DocumentIdentity::Note(note_id) = identity else { panic!("夹具为工作区笔记") };
+        {
+            let mut tab =
+                app.document_runtime.editor_mut().tab_session_mut(tab_id).expect("笔记已打开");
+            tab.document_mut().disk_revision = Some(revision);
+            tab.document_mut().insert_at_cursor("未保存补充".as_bytes());
+        }
+        let mut snapshot = crate::note_station::SyncView {
+            workspace_open: true,
+            baselines: std::sync::Arc::new(vec![Baseline {
+                object_id: "weekly-minutes".into(),
+                notebook_id: "meeting-notes".into(),
+                version: "revision-3".into(),
+                note_id,
+                relative_path: "周会.md".into(),
+                title: "周会".into(),
+                html: baseline_digest.clone(),
+                markdown: "a".repeat(64),
+                local_markdown: Some(baseline_digest.clone()),
+                local_title: None,
+                metadata: baseline_digest.clone(),
+                projection: baseline_digest,
+                converter_version: 1,
+                format_limitations: 0,
+                resources: Vec::new(),
+                local_attachment_aliases: Vec::new(),
+            }]),
+            ..Default::default()
+        };
+        let project = |app: &crate::NotoraApp, snapshot: &crate::note_station::SyncView| {
+            let mut model = NotoraRenderModel::from_state(app.state());
+            model.editor_pane = EditorPaneState::Active;
+            model.settings_overlay.sync = snapshot.clone();
+            FrameRuntime::update_editor_render_model(
+                &app.document_runtime,
+                &mut model,
+                tab_id,
+                app.shell_layout(),
+            );
+            model
+        };
+        let model = project(&app, &snapshot);
+        let selection = model.settings_overlay.current_sync_note.expect("已绑定笔记有同步详情");
+        assert_eq!(selection.note_id, note_id);
+        assert!(!selection.saved_locally_modified, "未保存的编辑不会标记为已保存变更");
+        assert_eq!(model.editor_chrome.header.save_status_text, SAVE_STATUS_UNSAVED);
+        let command = model
+            .editor_chrome
+            .toolbar
+            .groups
+            .iter()
+            .flat_map(|group| &group.commands)
+            .find(|command| command.label == "同步详情")
+            .expect("工具栏提供同步详情");
+        let mut shell = NotoraShell::new();
+        shell.update_model(&model);
+        let action = shell
+            .translate_widget_action(&ui::WidgetAction::EditorToolbar(
+                EditorToolbarAction::CommandInvoked(command.command_key.clone()),
+            ))
+            .expect("同步详情工具栏入口可打开同步设置");
+        assert_eq!(
+            action,
+            crate::action::NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter)
+        );
+        app.dispatch_action(action);
+        assert_eq!(app.state().layout.overlay, crate::OverlayState::Settings);
+
+        std::fs::write(&path, "新保存的正文").expect("保存新正文");
+        let updated = appkit_core::file_safety::capture_revision(&path).expect("读新文件修订");
+        app.document_runtime
+            .editor_mut()
+            .tab_session_mut(tab_id)
+            .expect("笔记仍在打开")
+            .document_mut()
+            .disk_revision = Some(updated);
+        assert!(
+            project(&app, &snapshot)
+                .settings_overlay
+                .current_sync_note
+                .expect("同步详情仍存在")
+                .saved_locally_modified
+        );
+
+        snapshot.baselines = std::sync::Arc::default();
+        let unrelated = project(&app, &snapshot);
+        assert!(unrelated.settings_overlay.current_sync_note.is_none());
+        assert!(
+            !unrelated
+                .editor_chrome
+                .toolbar
+                .groups
+                .iter()
+                .flat_map(|group| &group.commands)
+                .any(|command| command.label == "同步详情")
+        );
+        std::sync::Arc::make_mut(&mut snapshot.detached_attachments).insert(
+            note_id,
+            notora_sync::engine::DetachedNoteAttachments {
+                title: "周会".into(),
+                resources: vec![notora_sync::engine::Resource {
+                    name: "原件.png".into(),
+                    relative_path: "Note Station 资源/原件.png".into(),
+                    digest: "a".repeat(64),
+                    size: 42,
+                }],
+            },
+        );
+        assert_eq!(
+            project(&app, &snapshot)
+                .settings_overlay
+                .current_sync_note
+                .map(|selection| selection.note_id),
+            Some(note_id)
+        );
+        snapshot.detached_attachments = std::sync::Arc::default();
+
+        let queued = |note_id| QueuedNote {
+            operation_id: uuid::Uuid::new_v4(),
+            note_id,
+            notebook_id: "meeting-notes".into(),
+            move_origin_notebook_id: None,
+            title: "周会".into(),
+            state: QueuedNoteState::UnverifiedCreate,
+        };
+        snapshot.outbox = OutboxView::Ready(std::sync::Arc::new(vec![queued(NoteId::generate())]));
+        assert!(project(&app, &snapshot).settings_overlay.current_sync_note.is_none());
+        snapshot.outbox = OutboxView::Ready(std::sync::Arc::new(vec![queued(note_id)]));
+        let pending = project(&app, &snapshot);
+        assert_eq!(
+            pending.settings_overlay.current_sync_note.map(|selection| selection.note_id),
+            Some(note_id)
+        );
+        assert!(
+            pending
+                .editor_chrome
+                .toolbar
+                .groups
+                .iter()
+                .flat_map(|group| &group.commands)
+                .any(|command| command.label == "同步详情")
+        );
+    }
+
+    #[test]
+    fn only_conflict_mirrors_get_an_image_scope_for_external_documents() {
+        let directory = tempfile::tempdir().expect("临时工作区可用");
+        let root = directory.path();
+        let relative = Path::new(NOTE_STATION_RESOURCES_DIRECTORY)
+            .join("同步冲突")
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("a".repeat(64))
+            .join("快照-AbC123xyZ890")
+            .join("本地");
+        let document = root.join(&relative).join("会议/本地.md");
+        std::fs::create_dir_all(document.parent().expect("镜像有父目录")).expect("创建镜像目录");
+        std::fs::write(&document, "镜像正文").expect("创建镜像笔记");
+        let external = DocumentIdentity::ExternalFile(notora_core::ExternalFileId::generate());
+        assert_eq!(
+            view_image_directory(root, external, Some(&document)).as_deref(),
+            Some(relative.as_path())
+        );
+        assert!(
+            view_image_directory(root, external, Some(&root.join("普通外部文档.md"))).is_none()
+        );
+    }
+
+    #[test]
     fn invalid_editor_rect_preserves_frame_resources_for_retry() {
         const CACHED_DOCUMENT_OFFSET: usize = 42;
 
@@ -742,6 +1017,7 @@ mod chrome_tests {
             state: app.action_runtime.state(),
             product_settings: app.persistence_runtime.product_settings(),
             persistence_view: app.persistence_runtime.persistence_view(),
+            sync_view: crate::note_station::SyncView::default(),
             layout,
             window_width_px: 1200.0,
             window_height_px: 800.0,

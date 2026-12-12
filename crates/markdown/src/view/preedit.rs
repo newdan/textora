@@ -134,6 +134,10 @@ pub(super) fn render_replacement(
     let original = &mut engine.document_layout;
     let composition = engine.replacement_preedit.as_mut()?;
     let preview = &mut composition.layout;
+    #[cfg(feature = "rich-markdown")]
+    {
+        preview.local_images.clone_from(&original.local_images);
+    }
     preview.base_font_family.clone_from(&original.base_font_family);
     preview.base_font_size = original.base_font_size;
     preview.base_line_height = original.base_line_height;

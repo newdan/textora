@@ -21,6 +21,9 @@ mod document_completions;
 mod document_runtime;
 #[path = "runtime/frame_runtime.rs"]
 mod frame_runtime;
+#[path = "runtime/note_station_runtime.rs"]
+mod note_station_runtime;
+
 #[path = "runtime/persistence_runtime.rs"]
 mod persistence_runtime;
 #[path = "runtime/product_effects.rs"]
@@ -262,6 +265,7 @@ pub struct NotoraRuntime {
     document_runtime: DocumentRuntime,
     frame_runtime: FrameRuntime,
     product: NotoraProduct,
+    note_station: crate::note_station::SyncRuntime,
     workspace_controller: WorkspaceController,
     workspace_directory_chooser: WorkspaceDirectoryChooser,
     external_file_close_prompt: ExternalFileClosePrompt,
@@ -364,6 +368,7 @@ impl NotoraRuntime {
             ),
             frame_runtime: FrameRuntime::new(settings, theme, startup_trace),
             product,
+            note_station: crate::note_station::SyncRuntime::default(),
             workspace_controller: WorkspaceController::with_catalog_backups_directory_and_retention(
                 catalog_backups_directory,
                 migration_backup_retention,
@@ -720,7 +725,11 @@ impl NotoraRuntime {
 
     pub fn update_editor_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) -> bool {
         let context = self.editor_input_context();
-        self.document_runtime.editor_mut().update_preedit(context, text, cursor)
+        let accepted = self.document_runtime.editor_mut().update_preedit(context, text, cursor);
+        if accepted {
+            self.synchronize_note_station_scope();
+        }
+        accepted
     }
 
     pub(crate) fn commit_editor_text(&mut self, text: String) {
@@ -807,6 +816,16 @@ impl NotoraRuntime {
         self.document_runtime.editor_mut()
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_station_replay_runtime(&mut self) -> &mut crate::note_station::SyncRuntime {
+        &mut self.note_station
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_file_monitor_is_ready(&self) -> bool {
+        self.workspace_controller.file_monitor_is_ready()
+    }
+
     pub(crate) fn input_latency_started_at(&self) -> Option<Instant> {
         self.input_latency.as_ref().map(|_| Instant::now())
     }
@@ -891,6 +910,8 @@ impl NotoraRuntime {
 
     pub(crate) fn process_due_scheduled_work(&mut self) {
         let now = Instant::now();
+        self.synchronize_note_station_scope();
+        self.note_station.tick(now);
         self.process_due_autosaves();
         if let Some(request) = self.take_due_search_request(now) {
             self.dispatch_action(NotoraAction::SearchCommitted {
@@ -909,6 +930,7 @@ impl NotoraRuntime {
             self.next_autosave_deadline(),
             self.next_search_deadline(),
             self.persistence_runtime.next_deadline(),
+            self.note_station.deadline(),
             self.next_text_cursor_blink_at(),
             self.editor_cursor_blink_phase().map(|phase| phase.next_transition_at),
         ]
@@ -941,7 +963,13 @@ impl NotoraRuntime {
     }
 
     pub(crate) fn drain_runtime_save_completions(&mut self) {
-        for outcome in self.document_runtime.drain_save_completions() {
+        let workspace = self.workspace_controller.active_workspace();
+        for mut outcome in self.document_runtime.drain_save_completions() {
+            if outcome.workspace_note_saved.is_some()
+                && self.workspace_controller.active_workspace() != workspace
+            {
+                outcome.workspace_note_saved = None;
+            }
             self.apply_document_outcome(outcome);
         }
     }
@@ -1161,10 +1189,13 @@ impl NotoraRuntime {
                     self.complete_session_workspace_restore(completion);
                 }
                 NotoraProductEvent::Workspace(event) => {
-                    self.apply_workspace_completion(event.completion);
+                    self.apply_workspace_completion(event);
                 }
                 NotoraProductEvent::Document(completion) => {
                     self.apply_document_completion(completion);
+                }
+                NotoraProductEvent::NoteStationWake => {
+                    self.drain_note_station_updates();
                 }
                 NotoraProductEvent::Persistence(completion) => {
                     match self.persistence_runtime.apply_completion(completion) {
@@ -1178,6 +1209,7 @@ impl NotoraRuntime {
                 }
             }
         }
+        self.synchronize_note_station_scope();
         self.apply_shell_effect(shell_effect);
     }
 
@@ -1299,6 +1331,7 @@ impl NotoraRuntime {
             state: self.action_runtime.state(),
             product_settings: self.persistence_runtime.product_settings(),
             persistence_view: self.persistence_runtime.persistence_view(),
+            sync_view: self.note_station.view().clone(),
             layout,
             window_width_px,
             window_height_px,
@@ -1351,6 +1384,7 @@ impl NotoraRuntime {
 
     pub(crate) fn shutdown(&mut self) {
         self.stop_frame_pacing();
+        self.note_station.stop();
         self.finish_saves_and_snapshot_dirty_documents();
         self.flush_pending_catalog_backup();
         let final_session = self.capture_product_session();
@@ -1608,6 +1642,14 @@ impl NotoraRuntime {
     }
 
     fn apply_document_outcome(&mut self, outcome: DocumentOutcome) {
+        if let Some(saved) = outcome.workspace_note_saved {
+            self.synchronize_note_station_scope();
+            self.observe_note_station_editor_save(
+                saved.note_id,
+                &saved.absolute_path,
+                saved.digest,
+            );
+        }
         for notification in &outcome.notifications {
             self.handle_editor_notification(notification);
         }
@@ -1640,6 +1682,7 @@ impl NotoraRuntime {
                 self.document_runtime.touch_tab(*tab_id);
             }
             EditorNotification::ContentChanged { tab_id, content_revision } => {
+                self.synchronize_note_station_scope();
                 self.document_runtime.clear_save_failure(*tab_id);
                 self.promote_preview_for_tab(*tab_id);
                 if let Some(origin) = self.document_origin_for_tab(*tab_id)
@@ -2334,6 +2377,7 @@ impl NotoraRuntime {
     }
 
     fn prepare_document(&mut self, request: DocumentLoadRequest) -> Vec<NotoraAction> {
+        self.synchronize_note_station_scope();
         let identity = request.identity;
         if let DocumentIdentity::ExternalFile(external_file_id) = identity {
             self.prepare_external_document(request, external_file_id);

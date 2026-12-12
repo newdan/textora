@@ -19,9 +19,9 @@ use crate::shell::layout::ShellLayout;
 
 use super::buttons::ChromeButtonKey;
 use super::{
-    EditorPaneState, NOTE_TOOL_ICON_SIZE_LOGICAL, NewNoteControlState, NoteToolbarButtonInput,
-    NotoraRenderModel, NotoraShell, RenderedToolbarButton, SEARCH_ICON_AREA_WIDTH_LOGICAL,
-    SIDEBAR_ICON_SIZE_LOGICAL,
+    EditorPaneState, NOTE_TOOL_ICON_SIZE_LOGICAL, NewNoteControlState, NoteStationStatus,
+    NoteToolbarButtonInput, NotoraRenderModel, NotoraShell, RenderedToolbarButton,
+    SEARCH_ICON_AREA_WIDTH_LOGICAL, SIDEBAR_ICON_SIZE_LOGICAL,
 };
 
 pub(super) const NEW_NOTE_BUTTON_WIDTH_LOGICAL: f32 =
@@ -39,6 +39,7 @@ const CARD_HEADER_WRAPPED_CONTENT_TOP_LOGICAL: f32 = 80.0;
 pub(super) const SEARCH_BAR_HEIGHT_LOGICAL: f32 = 32.0;
 pub(super) const SHELL_PADDING_LOGICAL: f32 = 12.0;
 const SIDEBAR_CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
+const SIDEBAR_STATUS_GAP_LOGICAL: f32 = 4.0;
 const COMPACT_NAVIGATION_BUTTON_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(3);
 const COMPACT_BACK_BUTTON_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(2);
 const NAVIGATION_VISIBILITY_BUTTON_SIZE_LOGICAL: f32 = 28.0;
@@ -111,11 +112,14 @@ impl NotoraShell {
             (layout.navigation_rect.w - padding * 2.0).max(0.0),
             SIDEBAR_CONTROL_HEIGHT_LOGICAL * dpi,
         );
+        self.note_station_status = note_station_status(model, search_rect, settings_rect, dpi);
+        let footer_top =
+            self.note_station_status.as_ref().map_or(settings_rect.y, |status| status.rect.y);
         let tree_rect = Rect::new(
             layout.navigation_rect.x + padding,
             search_rect.bottom() + padding,
             (layout.navigation_rect.w - padding * 2.0).max(0.0),
-            (settings_rect.y - search_rect.bottom() - padding * 2.0).max(0.0),
+            (footer_top - search_rect.bottom() - padding * 2.0).max(0.0),
         );
         self.navigation_tree_rect = tree_rect;
         self.search_rect = search_rect;
@@ -287,6 +291,7 @@ impl NotoraShell {
                 if self.navigation_collapse_rect != Rect::ZERO {
                     self.paint_chrome_button(context, ChromeButtonKey::NavigationCollapse);
                 }
+                self.paint_chrome_button(context, ChromeButtonKey::NoteStationStatus);
                 self.paint_chrome_button(context, ChromeButtonKey::Settings);
             }
             self.paint_navigation_splitter(context, layout);
@@ -619,8 +624,29 @@ impl NotoraShell {
             application_theme.text_secondary,
         );
         self.navigation_tree.paint(context);
+        self.paint_chrome_button(context, ChromeButtonKey::NoteStationStatus);
         self.paint_chrome_button(context, ChromeButtonKey::Settings);
     }
+}
+
+fn note_station_status(
+    model: &NotoraRenderModel,
+    search: Rect,
+    settings: Rect,
+    dpi: f32,
+) -> Option<NoteStationStatus> {
+    let overlay = &model.settings_overlay;
+    if !overlay.product_settings.interface.show_status_bar || settings.w <= 0.0 {
+        return None;
+    }
+    let y = settings.y - settings.h - SIDEBAR_STATUS_GAP_LOGICAL * dpi;
+    if y < search.bottom() + SHELL_PADDING_LOGICAL * dpi * 2.0 {
+        return None;
+    }
+    Some(NoteStationStatus {
+        rect: Rect::new(settings.x, y, settings.w, settings.h),
+        label: overlay.sync.short_status()?,
+    })
 }
 
 pub(super) fn layout_note_toolbar(

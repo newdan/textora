@@ -12,6 +12,7 @@ use crate::action::NotoraAction;
 use crate::{FocusTarget, OverlayState, Pane};
 
 use super::NotoraShell;
+use super::buttons::ChromeButtonKey;
 use super::widget_actions::{
     encrypted_note_dialog_action_to_notora_action, encrypted_note_unlock_action_to_notora_action,
     new_document_menu_action, new_workspace_dialog_action_to_notora_action,
@@ -255,6 +256,16 @@ impl NotoraShell {
                     label: "展开笔记库".to_owned(),
                     target_rect: self.navigation_expand_rect,
                 })
+            })
+            .or_else(|| {
+                let status = self.note_station_status.as_ref()?;
+                (status.rect.contains(px, py)
+                    && self.chrome_button_available(
+                        ChromeButtonKey::NoteStationStatus,
+                        None,
+                        Some((px, py)),
+                    ))
+                .then(|| TooltipHint { label: status.label.clone(), target_rect: status.rect })
             })
             .or_else(|| self.navigation_tree.tooltip_at(px, py))
             .or_else(|| self.card_list.tooltip_at(px, py))

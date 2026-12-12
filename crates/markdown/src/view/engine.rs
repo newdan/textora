@@ -81,9 +81,22 @@ impl<S: BlockSource> BlockViewLayout<S> {
             edit_ctx: None,
             edit_source: None,
             source_generation: 0,
+            #[cfg(feature = "rich-markdown")]
+            local_images: None,
+            #[cfg(feature = "rich-markdown")]
+            local_image_revision: None,
             cursor_visible: true,
             standalone_preedit_cursor_advance: None,
         }
+    }
+
+    #[cfg(feature = "rich-markdown")]
+    pub(in crate::view) fn invalidate_local_image_layout(&mut self) {
+        if !matches!(self.dirty, EngineDirty::SourceChanged) {
+            self.dirty = EngineDirty::StyleChanged;
+        }
+        self.cached_dl = None;
+        self.cached_vertices = None;
     }
 
     /// Mark the engine cache as dirty (source changed). Full rebuild.
@@ -236,6 +249,10 @@ impl<S: BlockSource> BlockViewLayout<S> {
         layout.set_source_snapshot(self.edit_source.clone());
         layout.set_edit_ctx(self.edit_ctx.clone());
         layout.set_selection_range(self.byte_selection_range().map(|(start, end)| start..end));
+        #[cfg(feature = "rich-markdown")]
+        {
+            layout.local_images = self.local_images.clone();
+        }
         layout
     }
 
@@ -446,6 +463,19 @@ impl<S: BlockSource> BlockViewLayout<S> {
         doc_view: &dyn textora_core::document::DocView,
         mode: LayoutMaterializationMode,
     ) -> (DrawList, bool) {
+        #[cfg(feature = "rich-markdown")]
+        {
+            let revision =
+                self.local_images.as_ref().map(crate::local_images::LocalImages::revision);
+            if revision != self.local_image_revision {
+                self.local_image_revision = revision;
+                if let Some(layout) = &mut self.lazy {
+                    layout.invalidate_pending_local_images();
+                }
+                self.cached_dl = None;
+                self.cached_vertices = None;
+            }
+        }
         let perf_total_started_at = Instant::now();
         let mut perf_build_doc_us = 0;
         let mut perf_rebuild_us = 0;

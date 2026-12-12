@@ -552,6 +552,22 @@ impl<'a> TabSessionMut<'a> {
         self.runtime.plugin.set_view_text_spacing_mode(mode);
     }
 
+    pub(crate) fn set_view_image_resources(
+        &mut self,
+        workspace_root: Option<&std::path::Path>,
+        resource_directory: &std::path::Path,
+        wake: Option<ui::plugin::ViewResourceWake>,
+    ) {
+        let resources = workspace_root.zip(self.document.file_path.as_deref()).map(
+            |(workspace_root, document_path)| ui::plugin::ViewImageResources {
+                document_path,
+                workspace_root,
+                resource_directory,
+            },
+        );
+        self.runtime.plugin.set_view_image_resources(resources, wake);
+    }
+
     pub fn scroll_to_search_match(&mut self, query: &str, match_case: bool, active_idx: usize) {
         if let Some(search) = self.runtime.plugin.search_mut() {
             search.scroll_to_search_match(query, match_case, active_idx);
