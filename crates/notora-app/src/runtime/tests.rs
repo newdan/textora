@@ -3,8 +3,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::document_runtime::{
-    DocumentCommand, PendingExternalSaveAs, PendingNoteMove, PendingTabOperation,
-    PendingTitleUpdate, PendingTrashMove, initial_title_from_document,
+    AfterSave, DocumentCommand, PendingExternalSaveAs, PendingTabOperation,
+    initial_title_from_document,
 };
 use super::frame_runtime::{FontSystemPreparation, StartupMilestone};
 use super::{
@@ -314,7 +314,7 @@ fn encrypted_note_requires_password_after_runtime_restart() {
         matches!(
             &reopening_app.action_runtime.state().encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Editing {
-                error_message: Some(message),
+                draft: crate::state::PasswordDraft { error_message: Some(message), .. },
                 ..
             } if message == "密码错误"
         )
@@ -3357,18 +3357,21 @@ fn pending_note_move_prevents_a_concurrent_title_update_for_the_same_tab() {
         note_id,
         relative_path: "note.md".into(),
     };
-    let move_outcome = app.document_runtime.prepare_note_move(
-        notora_core::note_command::MoveNoteRequest { note_id, target_directory: "archive".into() },
+    let move_outcome = app.document_runtime.prepare_after_save(
+        AfterSave::Move(notora_core::note_command::MoveNoteRequest {
+            note_id,
+            target_directory: "archive".into(),
+        }),
         Some(origin.clone()),
     );
     assert!(matches!(move_outcome.commands.as_slice(), [DocumentCommand::ProcessDueAutosaves]));
 
-    let title_outcome = app.document_runtime.prepare_title_update(
-        notora_core::UpdateNoteTitleRequest {
+    let title_outcome = app.document_runtime.prepare_after_save(
+        AfterSave::UpdateTitle(notora_core::UpdateNoteTitleRequest {
             note_id,
             expected_title_revision: 0,
             title: "新标题".to_owned(),
-        },
+        }),
         Some(origin),
     );
 
@@ -3398,13 +3401,13 @@ fn editing_before_a_scheduled_move_save_releases_the_stale_operation() {
     documents
         .start_pending_operation(
             tab_id,
-            PendingTabOperation::RelocateNote(PendingNoteMove {
-                request: notora_core::note_command::MoveNoteRequest {
+            PendingTabOperation::AfterSave {
+                action: AfterSave::Move(notora_core::note_command::MoveNoteRequest {
                     note_id,
                     target_directory: "archive".into(),
-                },
+                }),
                 content_revision,
-            }),
+            },
         )
         .expect("the move should reserve its tab workflow");
     documents.request_immediate_workspace_note_save(
@@ -3443,13 +3446,24 @@ fn pending_trash_move_rejects_a_document_changed_after_its_save_started() {
         }
     })
     .expect("created note should install a preview tab");
-    let pending_move = PendingTrashMove { note_id, content_revision: saved_revision };
-    assert!(app.pending_trash_move_has_current_saved_document(tab_id, pending_move));
-
+    let action = AfterSave::MoveToTrash(note_id);
+    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    app.document_runtime
+        .start_pending_operation(
+            tab_id,
+            PendingTabOperation::AfterSave { action, content_revision: saved_revision },
+        )
+        .expect("install pending operation");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.pending_trash_move_has_current_saved_document(tab_id, pending_move));
+    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    let outcome = app
+        .document_runtime
+        .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
+    assert!(app.document_runtime.pending_operation(tab_id).is_none());
+    assert!(matches!(outcome.actions.as_slice(), [NotoraAction::TrashOperationFailed(_)]));
+    assert!(outcome.commands.is_empty());
 }
 
 #[test]
@@ -3475,19 +3489,27 @@ fn pending_note_move_rejects_a_document_changed_after_its_save_started() {
         }
     })
     .expect("created note should install a preview tab");
-    let pending_move = PendingNoteMove {
-        request: notora_core::note_command::MoveNoteRequest {
-            note_id,
-            target_directory: std::path::PathBuf::from("archive"),
-        },
-        content_revision: saved_revision,
-    };
-    assert!(app.pending_note_move_has_current_saved_document(tab_id, &pending_move));
-
+    let action = AfterSave::Move(notora_core::note_command::MoveNoteRequest {
+        note_id,
+        target_directory: "archive".into(),
+    });
+    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    app.document_runtime
+        .start_pending_operation(
+            tab_id,
+            PendingTabOperation::AfterSave { action, content_revision: saved_revision },
+        )
+        .expect("install pending operation");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.pending_note_move_has_current_saved_document(tab_id, &pending_move));
+    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    let outcome = app
+        .document_runtime
+        .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
+    assert!(app.document_runtime.pending_operation(tab_id).is_none());
+    assert!(matches!(outcome.actions.as_slice(), [NotoraAction::NoteCommandFailed(_)]));
+    assert!(outcome.commands.is_empty());
 }
 
 #[test]
@@ -3513,20 +3535,61 @@ fn pending_title_update_rejects_a_document_changed_after_its_save_started() {
         }
     })
     .expect("created note should install a preview tab");
-    let pending_update = PendingTitleUpdate {
-        request: notora_core::UpdateNoteTitleRequest {
-            note_id,
-            expected_title_revision: 0,
-            title: "新标题".to_owned(),
-        },
-        content_revision: saved_revision,
-    };
-    assert!(app.pending_title_update_has_current_saved_document(tab_id, &pending_update));
-
+    let action = AfterSave::UpdateTitle(notora_core::UpdateNoteTitleRequest {
+        note_id,
+        expected_title_revision: 0,
+        title: "新标题".to_owned(),
+    });
+    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    app.document_runtime
+        .start_pending_operation(
+            tab_id,
+            PendingTabOperation::AfterSave { action, content_revision: saved_revision },
+        )
+        .expect("install pending operation");
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.pending_title_update_has_current_saved_document(tab_id, &pending_update));
+    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    let outcome = app
+        .document_runtime
+        .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
+    assert!(app.document_runtime.pending_operation(tab_id).is_none());
+    assert!(
+        matches!(outcome.commands.as_slice(), [DocumentCommand::RetryTitleUpdate(retry)] if retry.note_id == note_id)
+    );
+}
+
+#[test]
+fn editing_before_a_scheduled_title_save_retries_the_original_request_once() {
+    let mut app = app();
+    let (identity, tab_id) = install_registered_note(&mut app, "note.md", "正文");
+    let DocumentIdentity::Note(note_id) = identity else {
+        panic!("registered document should be a note");
+    };
+    let origin = notora_core::DocumentOrigin::Note {
+        workspace_id: notora_core::WorkspaceId::generate(),
+        note_id,
+        relative_path: "note.md".into(),
+    };
+    let request = notora_core::UpdateNoteTitleRequest {
+        note_id,
+        expected_title_revision: 7,
+        title: "新标题".into(),
+    };
+    let documents = &mut app.document_runtime;
+    documents.editor_mut().commit_text(active_editor_input_context(), "编辑".into());
+    let revision = documents.editor().document_summary(tab_id).expect("open note").content_revision;
+    let queued =
+        documents.prepare_after_save(AfterSave::UpdateTitle(request.clone()), Some(origin.clone()));
+    assert!(matches!(queued.commands.as_slice(), [DocumentCommand::ProcessDueAutosaves]));
+    let outcome = documents.schedule_autosave(&origin, tab_id, revision + 1).expect("retry");
+    assert!(
+        matches!(outcome.commands.as_slice(), [DocumentCommand::RetryTitleUpdate(retry)] if retry == &request)
+    );
+    assert!(outcome.actions.is_empty());
+    assert!(documents.pending_operation(tab_id).is_none());
+    assert!(documents.schedule_autosave(&origin, tab_id, revision + 2).is_none());
 }
 
 #[test]
@@ -3551,10 +3614,10 @@ fn redundant_autosave_dispatches_pending_title_update_for_saved_revision() {
     app.document_runtime
         .start_pending_operation(
             tab_id,
-            PendingTabOperation::UpdateTitle(PendingTitleUpdate {
-                request: title_request.clone(),
+            PendingTabOperation::AfterSave {
+                action: AfterSave::UpdateTitle(title_request.clone()),
                 content_revision,
-            }),
+            },
         )
         .expect("title operation should be installed on its tab");
 

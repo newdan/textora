@@ -248,12 +248,7 @@ impl WorkspaceController {
         &self,
         command: NoteCommand,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::ExecuteNoteCommand(command))
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::ExecuteNoteCommand(command))
     }
 
     /// 将目录变更交由活动工作区的后台 worker 执行。
@@ -261,12 +256,7 @@ impl WorkspaceController {
         &self,
         command: notora_core::WorkspaceDirectoryCommand,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::ExecuteDirectoryCommand(command))
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::ExecuteDirectoryCommand(command))
     }
 
     /// 将星标和标签变更交由活动工作区的唯一 catalog owner 执行。
@@ -274,12 +264,7 @@ impl WorkspaceController {
         &self,
         mutation: MetadataMutation,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::ExecuteMetadataMutation(mutation))
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::ExecuteMetadataMutation(mutation))
     }
 
     /// 向唯一 catalog owner 提交异步一致性备份；调用线程绝不复制数据库文件。
@@ -288,12 +273,7 @@ impl WorkspaceController {
         directory: PathBuf,
         retention: notora_core::BackupRetention,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::CreateCatalogBackup { directory, retention })
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::CreateCatalogBackup { directory, retention })
     }
 
     /// 将回收站的文件系统与 catalog 事务交给工作区后台 worker。
@@ -301,12 +281,7 @@ impl WorkspaceController {
         &self,
         operation: TrashOperation,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::ExecuteTrashOperation(operation))
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::ExecuteTrashOperation(operation))
     }
 
     /// 将已选择文档的磁盘读取交由活动工作区后台 worker。
@@ -339,22 +314,17 @@ impl WorkspaceController {
         unlock_request: crate::action::EncryptedNoteUnlockRequest,
         trashed: bool,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
         let source = if trashed {
             WorkspaceDocumentSource::TrashedNote
         } else {
             WorkspaceDocumentSource::ActiveNote
         };
-        session
-            .indexer
-            .send(IndexWorkerCommand::UnlockEncryptedDocument {
-                request: unlock_request.request,
-                password: unlock_request.password,
-                generation: unlock_request.generation,
-                source,
-            })
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::UnlockEncryptedDocument {
+            request: unlock_request.request,
+            password: unlock_request.password,
+            generation: unlock_request.generation,
+            source,
+        })
     }
 
     fn prepare_workspace_document(
@@ -363,31 +333,16 @@ impl WorkspaceController {
         source: WorkspaceDocumentSource,
         cached_session: Option<std::sync::Arc<textora_encryption::UnlockedNoteSession>>,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::PrepareDocument { request, source, cached_session })
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::PrepareDocument { request, source, cached_session })
     }
 
     pub fn query_cards(&self, query: CardQuery) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::QueryCards(query))
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::QueryCards(query))
     }
 
     /// 读取预计算的导航树；仅 worker 持有 catalog connection。
     pub fn query_navigation_tree(&self) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
-            .indexer
-            .send(IndexWorkerCommand::QueryNavigationTree)
-            .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
+        self.submit(IndexWorkerCommand::QueryNavigationTree)
     }
 
     /// 保存成功后的派生 catalog 字段由既有 worker 重建，绝不在主线程读取正文或执行 SQL。
@@ -395,11 +350,15 @@ impl WorkspaceController {
         &self,
         relative_path: Option<PathBuf>,
     ) -> Result<(), WorkspaceControllerError> {
-        let session =
-            self.active_session.as_ref().ok_or(WorkspaceControllerError::NoActiveWorkspace)?;
-        session
+        self.submit(IndexWorkerCommand::ReindexCatalog { relative_path })
+    }
+
+    fn submit(&self, command: IndexWorkerCommand) -> Result<(), WorkspaceControllerError> {
+        self.active_session
+            .as_ref()
+            .ok_or(WorkspaceControllerError::NoActiveWorkspace)?
             .indexer
-            .send(IndexWorkerCommand::ReindexCatalog { relative_path })
+            .send(command)
             .map_err(|_| WorkspaceControllerError::CommandWorkerDisconnected)
     }
 

@@ -3,6 +3,7 @@
 
 pub mod list;
 pub mod popup_menu;
+mod pressable;
 pub mod scrollbar;
 pub mod search_bar;
 pub mod sidebar;
@@ -16,6 +17,7 @@ pub mod table_picker;
 pub mod tag_editor;
 pub mod text_box;
 pub mod title_bar;
+mod toggle;
 pub mod tooltip;
 
 pub mod button;

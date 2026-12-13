@@ -1,16 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use textora_sync::{DeviceId, FolderId, RemoteDeviceSpec};
 
 const LIBRARY_METADATA_FILE_NAME: &str = "libraries.toml";
-const LIBRARY_METADATA_TEMP_PREFIX: &str = ".libraries.toml.tmp";
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum LibraryOrigin {
@@ -288,17 +284,9 @@ impl LibraryRegistry {
         let contents = toml::to_string_pretty(&persisted).map_err(|error| {
             LibraryRegistryError::InvalidMetadata { message: error.to_string() }
         })?;
-        fs::create_dir_all(&self.config_dir).map_err(|source| LibraryRegistryError::Io {
-            operation: "create metadata directory",
-            source,
-        })?;
-        let temporary_path = temporary_path(&self.path());
-        write_temporary_file(&temporary_path, contents.as_bytes())?;
-        if let Err(source) = fs::rename(&temporary_path, self.path()) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(LibraryRegistryError::Io { operation: "replace metadata", source });
-        }
-        Ok(())
+        appkit_core::persistence::atomic_write_metadata(&self.path(), contents.as_bytes()).map_err(
+            |error| LibraryRegistryError::Io { operation: error.operation, source: error.source },
+        )
     }
 }
 
@@ -498,24 +486,6 @@ fn stable_library_id(root: &Path) -> String {
 fn stable_folder_id(root: &Path) -> String {
     let library_id = stable_library_id(root);
     format!("textora-{}", &library_id["library-".len()..])
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    path.with_file_name(format!("{LIBRARY_METADATA_TEMP_PREFIX}-{}-{sequence}", std::process::id()))
-}
-
-fn write_temporary_file(path: &Path, contents: &[u8]) -> Result<(), LibraryRegistryError> {
-    let mut file =
-        OpenOptions::new().write(true).create_new(true).open(path).map_err(|source| {
-            LibraryRegistryError::Io { operation: "create temporary metadata", source }
-        })?;
-    file.write_all(contents).map_err(|source| LibraryRegistryError::Io {
-        operation: "write temporary metadata",
-        source,
-    })?;
-    file.sync_all()
-        .map_err(|source| LibraryRegistryError::Io { operation: "sync temporary metadata", source })
 }
 
 #[cfg(test)]

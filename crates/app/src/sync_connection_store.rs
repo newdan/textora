@@ -1,16 +1,12 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use textora_sync::LoopbackEndpoint;
 
 const METADATA_FILE_NAME: &str = "sync.toml";
-const TEMP_FILE_PREFIX: &str = ".sync.toml.tmp";
 const KEYCHAIN_SERVICE: &str = "com.textora.syncthing-api-key";
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const SYNC_KEYCHAIN_SERVICE: &str = KEYCHAIN_SERVICE;
 
@@ -113,24 +109,12 @@ impl SyncConnectionStore {
         let contents = toml::to_string_pretty(&persisted).map_err(|error| {
             SyncConnectionStoreError::Serialization { message: error.to_string() }
         })?;
-        fs::create_dir_all(&self.config_dir).map_err(|source| SyncConnectionStoreError::Io {
-            operation: "create metadata directory",
-            source,
-        })?;
-
-        let path = self.path();
-        let temporary_path = temporary_path(&path);
-        let write_result = write_temporary_file(&temporary_path, contents.as_bytes());
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error);
-        }
-
-        if let Err(source) = fs::rename(&temporary_path, &path) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(SyncConnectionStoreError::Io { operation: "replace metadata", source });
-        }
-        Ok(())
+        appkit_core::persistence::atomic_write_metadata(&self.path(), contents.as_bytes()).map_err(
+            |error| SyncConnectionStoreError::Io {
+                operation: error.operation,
+                source: error.source,
+            },
+        )
     }
 }
 
@@ -144,27 +128,6 @@ fn validate_keychain_account(account: &str) -> Result<(), SyncConnectionStoreErr
         });
     }
     Ok(())
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let filename = format!("{TEMP_FILE_PREFIX}-{}-{sequence}", std::process::id());
-    path.with_file_name(filename)
-}
-
-fn write_temporary_file(path: &Path, contents: &[u8]) -> Result<(), SyncConnectionStoreError> {
-    let mut file =
-        OpenOptions::new().write(true).create_new(true).open(path).map_err(|source| {
-            SyncConnectionStoreError::Io { operation: "create temporary metadata", source }
-        })?;
-    file.write_all(contents).map_err(|source| SyncConnectionStoreError::Io {
-        operation: "write temporary metadata",
-        source,
-    })?;
-    file.sync_all().map_err(|source| SyncConnectionStoreError::Io {
-        operation: "sync temporary metadata",
-        source,
-    })
 }
 
 #[cfg(test)]

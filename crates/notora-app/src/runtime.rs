@@ -77,17 +77,13 @@ use crate::{
     NotoraPaths, NotoraPathsError, NotoraState, WorkspaceCommand, WorkspaceCommandResult,
     WorkspaceController, WorkspaceControllerError,
 };
-use notora_core::note_command::{
-    ConfiguredCreateNoteRequest, CreateNoteStorage, MoveNoteRequest, NoteCommand,
-};
+use notora_core::note_command::{ConfiguredCreateNoteRequest, CreateNoteStorage, NoteCommand};
 use notora_core::{DocumentIdentity, DocumentKind};
 
 use self::action_runtime::ActionRuntime;
 use self::document_runtime::{
     DocumentOutcome, DocumentRuntime, DocumentSelection, TitleCommitContext,
 };
-#[cfg(test)]
-use self::document_runtime::{PendingNoteMove, PendingTitleUpdate, PendingTrashMove};
 use self::frame_runtime::{FrameInput, FrameRuntime, StartupTrace};
 #[cfg(test)]
 use self::persistence_runtime::SettingsPersistenceState;
@@ -1758,36 +1754,6 @@ impl NotoraRuntime {
         self.apply_document_outcome(outcome);
     }
 
-    #[cfg(test)]
-    fn pending_trash_move_has_current_saved_document(
-        &self,
-        tab_id: appkit_core::tab_set::types::TabId,
-        pending_trash_move: PendingTrashMove,
-    ) -> bool {
-        self.document_runtime
-            .pending_trash_move_has_current_saved_document(tab_id, pending_trash_move)
-    }
-
-    #[cfg(test)]
-    fn pending_note_move_has_current_saved_document(
-        &self,
-        tab_id: appkit_core::tab_set::types::TabId,
-        pending_note_move: &PendingNoteMove,
-    ) -> bool {
-        self.document_runtime
-            .pending_note_move_has_current_saved_document(tab_id, pending_note_move)
-    }
-
-    #[cfg(test)]
-    fn pending_title_update_has_current_saved_document(
-        &self,
-        tab_id: appkit_core::tab_set::types::TabId,
-        pending_title_update: &PendingTitleUpdate,
-    ) -> bool {
-        self.document_runtime
-            .pending_title_update_has_current_saved_document(tab_id, pending_title_update)
-    }
-
     fn save_untitled_external_file(
         &mut self,
         tab_id: appkit_core::tab_set::types::TabId,
@@ -2243,14 +2209,6 @@ impl NotoraRuntime {
         ExternalFileCloseOutcome::Closed
     }
 
-    fn execute_note_command(&mut self, command: notora_core::note_command::NoteCommand) {
-        if let NoteCommand::Move(request) = command {
-            self.submit_or_defer_note_move(request);
-            return;
-        }
-        self.submit_note_command(command);
-    }
-
     fn execute_directory_command(&mut self, command: notora_core::WorkspaceDirectoryCommand) {
         if let Err(error) = self.workspace_controller.execute_directory_command(command) {
             self.dispatch_action(NotoraAction::DirectoryCreationFailed(error.to_string()));
@@ -2307,21 +2265,6 @@ impl NotoraRuntime {
             return vec![NotoraAction::MetadataMutationFailed(error.to_string())];
         }
         Vec::new()
-    }
-
-    fn execute_trash_operation(&mut self, operation: crate::action::TrashOperation) {
-        let origin = match operation {
-            crate::action::TrashOperation::MoveToTrash { note_id } => self
-                .document_runtime
-                .tab_for(DocumentIdentity::Note(note_id))
-                .and_then(|tab_id| self.document_origin_for_tab(tab_id)),
-            crate::action::TrashOperation::Restore { .. }
-            | crate::action::TrashOperation::RestoreWithRenamedPath { .. }
-            | crate::action::TrashOperation::PermanentlyDelete { .. }
-            | crate::action::TrashOperation::Empty => None,
-        };
-        let outcome = self.document_runtime.prepare_trash_operation(operation, origin);
-        self.apply_document_outcome(outcome);
     }
 
     fn relock_conflicted_document(
@@ -2509,24 +2452,6 @@ impl NotoraRuntime {
         if let Err(error) = self.workspace_controller.execute_note_command(command) {
             self.dispatch_action(NotoraAction::NoteCommandFailed(error.to_string()));
         }
-    }
-
-    fn submit_or_defer_note_move(&mut self, request: MoveNoteRequest) {
-        let origin = self
-            .document_runtime
-            .tab_for(DocumentIdentity::Note(request.note_id))
-            .and_then(|tab_id| self.document_origin_for_tab(tab_id));
-        let outcome = self.document_runtime.prepare_note_move(request, origin);
-        self.apply_document_outcome(outcome);
-    }
-
-    fn submit_or_defer_title_update(&mut self, request: notora_core::UpdateNoteTitleRequest) {
-        let origin = self
-            .document_runtime
-            .tab_for(DocumentIdentity::Note(request.note_id))
-            .and_then(|tab_id| self.document_origin_for_tab(tab_id));
-        let outcome = self.document_runtime.prepare_title_update(request, origin);
-        self.apply_document_outcome(outcome);
     }
 
     fn enqueue_product_settings_persistence(&mut self) {

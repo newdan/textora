@@ -7,20 +7,19 @@ use std::time::Duration;
 
 use semver::Version;
 use textora_sync::{
-    ApiKey, DeviceConfig, EventCursor, FolderConfig, FolderId, InstanceInfo, LoopbackEndpoint,
-    PendingFolder, RemoteDeviceSpec, SYNCTHING_DYNAMIC_ADDRESS, SyncCommand, SyncError, SyncEvent,
-    SyncResult, SyncService,
+    ApiKey, DeviceConfig, EventCursor, FolderConfig, InstanceInfo, LoopbackEndpoint, PendingFolder,
+    RemoteDeviceSpec, SYNCTHING_DYNAMIC_ADDRESS, SyncCommand, SyncError, SyncEvent, SyncResult,
+    SyncService,
 };
 
 use crate::library_registry::{
-    LibraryRecord, LibraryRegistrationState, LibraryRegistry, ProvisioningStage,
+    LibraryOrigin, LibraryRecord, LibraryRegistrationState, LibraryRegistry, ProvisioningStage,
 };
-use crate::sync_connection_store::{
-    StoredSyncConnection, SyncConnectionStore, SyncConnectionStoreError,
-};
-use crate::sync_secret_store::{MacKeychainSecretStore, SyncSecretStore, SyncSecretStoreError};
+use crate::sync_connection_store::{StoredSyncConnection, SyncConnectionStore};
+use crate::sync_secret_store::{MacKeychainSecretStore, SyncSecretStore};
 
 const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONTROLLER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -73,16 +72,24 @@ impl std::error::Error for SyncControllerError {}
 
 enum ControllerCommand {
     Initialize { request_id: RequestId },
-    TestConnection { request_id: RequestId, endpoint: LoopbackEndpoint, api_key: String },
-    Configure { request_id: RequestId, endpoint: LoopbackEndpoint, new_api_key: String },
-    PublishLibrary { request_id: RequestId, root: PathBuf, remote: RemoteDeviceSpec },
-    AcceptRemoteLibrary { request_id: RequestId, invitation: PendingFolder, empty_root: PathBuf },
-    RepairLibrary { request_id: RequestId, library_id: String },
-    ScanLibrary { request_id: RequestId, library_id: String },
-    PauseLibrary { request_id: RequestId, library_id: String, paused: bool },
-    RemoveLibraryMapping { request_id: RequestId, library_id: String },
-    UnregisterLibrary { request_id: RequestId, library_id: String },
+    Request { request_id: RequestId, request: SyncRequest },
     Shutdown,
+}
+
+pub(crate) enum SyncRequest {
+    TestConnection { endpoint: LoopbackEndpoint, api_key: String },
+    Configure { endpoint: LoopbackEndpoint, api_key: String },
+    Library(LibraryCommand),
+}
+
+pub(crate) enum LibraryCommand {
+    Publish { root: PathBuf, remote: RemoteDeviceSpec },
+    Accept { invitation: PendingFolder, empty_root: PathBuf },
+    Repair(String),
+    Scan(String),
+    Pause { library_id: String, paused: bool },
+    RemoveMapping(String),
+    Unregister(String),
 }
 
 enum ControllerResult {
@@ -92,7 +99,7 @@ enum ControllerResult {
     PendingFolders { folders: Vec<PendingFolder> },
     Event(SyncEvent),
     Registry { libraries: Vec<LibraryRecord> },
-    Library { request_id: RequestId, record: Option<LibraryRecord> },
+    Library { request_id: RequestId, record: LibraryRecord },
     LibraryError { request_id: RequestId, message: String },
 }
 
@@ -150,141 +157,23 @@ impl SyncController {
         controller
     }
 
-    pub(crate) fn configure_connection(
+    pub(crate) fn submit(
         &mut self,
-        endpoint: LoopbackEndpoint,
-        new_api_key: String,
+        request: SyncRequest,
     ) -> Result<RequestId, SyncControllerError> {
-        ApiKey::new(new_api_key.clone()).map_err(|_| SyncControllerError::InvalidApiKey)?;
+        if let SyncRequest::TestConnection { api_key, .. }
+        | SyncRequest::Configure { api_key, .. } = &request
+        {
+            ApiKey::new(api_key.clone()).map_err(|_| SyncControllerError::InvalidApiKey)?;
+        }
+        let configuring = matches!(request, SyncRequest::Configure { .. });
         let request_id = self.allocate_request_id();
         self.command_sender
-            .send(ControllerCommand::Configure { request_id, endpoint, new_api_key })
+            .send(ControllerCommand::Request { request_id, request })
             .map_err(|_| SyncControllerError::WorkerUnavailable)?;
-        self.snapshot.connection = SyncConnectionState::Connecting;
-        self.snapshot.last_request_id = Some(request_id);
-        Ok(request_id)
-    }
-
-    pub(crate) fn test_connection(
-        &mut self,
-        endpoint: LoopbackEndpoint,
-        api_key: String,
-    ) -> Result<RequestId, SyncControllerError> {
-        ApiKey::new(api_key.clone()).map_err(|_| SyncControllerError::InvalidApiKey)?;
-        let request_id = self.allocate_request_id();
-        self.command_sender
-            .send(ControllerCommand::TestConnection { request_id, endpoint, api_key })
-            .map_err(|_| SyncControllerError::WorkerUnavailable)?;
-        self.snapshot.last_request_id = Some(request_id);
-        Ok(request_id)
-    }
-
-    pub(crate) fn publish_library(
-        &mut self,
-        root: PathBuf,
-        remote: RemoteDeviceSpec,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::PublishLibrary {
-            request_id: RequestId(0),
-            root,
-            remote,
-        })
-    }
-
-    pub(crate) fn accept_remote_library(
-        &mut self,
-        invitation: PendingFolder,
-        empty_root: PathBuf,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::AcceptRemoteLibrary {
-            request_id: RequestId(0),
-            invitation,
-            empty_root,
-        })
-    }
-
-    pub(crate) fn repair_library(
-        &mut self,
-        library_id: String,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::RepairLibrary {
-            request_id: RequestId(0),
-            library_id,
-        })
-    }
-
-    pub(crate) fn scan_library(
-        &mut self,
-        library_id: String,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::ScanLibrary {
-            request_id: RequestId(0),
-            library_id,
-        })
-    }
-
-    pub(crate) fn pause_library(
-        &mut self,
-        library_id: String,
-        paused: bool,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::PauseLibrary {
-            request_id: RequestId(0),
-            library_id,
-            paused,
-        })
-    }
-
-    pub(crate) fn remove_library_mapping(
-        &mut self,
-        library_id: String,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::RemoveLibraryMapping {
-            request_id: RequestId(0),
-            library_id,
-        })
-    }
-
-    pub(crate) fn unregister_library(
-        &mut self,
-        library_id: String,
-    ) -> Result<RequestId, SyncControllerError> {
-        self.submit_library_command(ControllerCommand::UnregisterLibrary {
-            request_id: RequestId(0),
-            library_id,
-        })
-    }
-
-    fn submit_library_command(
-        &mut self,
-        command: ControllerCommand,
-    ) -> Result<RequestId, SyncControllerError> {
-        let request_id = self.allocate_request_id();
-        let command = match command {
-            ControllerCommand::PublishLibrary { root, remote, .. } => {
-                ControllerCommand::PublishLibrary { request_id, root, remote }
-            }
-            ControllerCommand::AcceptRemoteLibrary { invitation, empty_root, .. } => {
-                ControllerCommand::AcceptRemoteLibrary { request_id, invitation, empty_root }
-            }
-            ControllerCommand::RepairLibrary { library_id, .. } => {
-                ControllerCommand::RepairLibrary { request_id, library_id }
-            }
-            ControllerCommand::ScanLibrary { library_id, .. } => {
-                ControllerCommand::ScanLibrary { request_id, library_id }
-            }
-            ControllerCommand::PauseLibrary { library_id, paused, .. } => {
-                ControllerCommand::PauseLibrary { request_id, library_id, paused }
-            }
-            ControllerCommand::RemoveLibraryMapping { library_id, .. } => {
-                ControllerCommand::RemoveLibraryMapping { request_id, library_id }
-            }
-            ControllerCommand::UnregisterLibrary { library_id, .. } => {
-                ControllerCommand::UnregisterLibrary { request_id, library_id }
-            }
-            _ => return Err(SyncControllerError::WorkerUnavailable),
-        };
-        self.command_sender.send(command).map_err(|_| SyncControllerError::WorkerUnavailable)?;
+        if configuring {
+            self.snapshot.connection = SyncConnectionState::Connecting;
+        }
         self.snapshot.last_request_id = Some(request_id);
         Ok(request_id)
     }
@@ -318,9 +207,7 @@ impl SyncController {
                     self.snapshot.libraries = libraries;
                 }
                 ControllerResult::Library { request_id, record } => {
-                    if let Some(record) = record {
-                        replace_library(&mut self.snapshot.libraries, record);
-                    }
+                    replace_library(&mut self.snapshot.libraries, record);
                     self.snapshot.last_request_id = Some(request_id);
                 }
                 ControllerResult::LibraryError { request_id, message } => {
@@ -381,6 +268,53 @@ impl Drop for SyncController {
     }
 }
 
+struct ControllerOutput {
+    sender: mpsc::Sender<ControllerResult>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ControllerOutput {
+    fn send(&self, result: ControllerResult) {
+        if self.sender.send(result).is_ok() {
+            (self.wake)();
+        }
+    }
+
+    fn registry(&self, registry: &LibraryRegistry) {
+        self.send(ControllerResult::Registry { libraries: registry.records().cloned().collect() });
+    }
+
+    fn library(&self, request_id: RequestId, record: LibraryRecord) {
+        self.send(ControllerResult::Library { request_id, record });
+    }
+
+    fn library_error(&self, request_id: RequestId, error: impl fmt::Display) {
+        self.send(ControllerResult::LibraryError { request_id, message: error.to_string() });
+    }
+
+    fn state(&self, request_id: RequestId, state: SyncConnectionState) {
+        self.send(ControllerResult::State { request_id, state });
+    }
+
+    fn probe(&self, request_id: RequestId, outcome: Result<InstanceInfo, SyncError>) {
+        self.send(ControllerResult::Probe { request_id, outcome });
+    }
+
+    fn metadata(&self, endpoint: Option<String>, has_api_key: bool) {
+        self.send(ControllerResult::Metadata { endpoint, has_api_key });
+    }
+}
+
+struct ControllerWorker {
+    store: SyncConnectionStore,
+    secret_store: Arc<dyn SyncSecretStore>,
+    output: ControllerOutput,
+    registry: LibraryRegistry,
+    service: Option<SyncService>,
+    instance: Option<InstanceInfo>,
+    next_service_request_id: u64,
+}
+
 fn controller_worker(
     store: SyncConnectionStore,
     secret_store: Arc<dyn SyncSecretStore>,
@@ -388,499 +322,531 @@ fn controller_worker(
     sender: mpsc::Sender<ControllerResult>,
     wake: Arc<dyn Fn() + Send + Sync + 'static>,
 ) {
-    let mut service: Option<SyncService> = None;
-    let mut registry = match LibraryRegistry::load(store.config_dir()) {
-        Ok(registry) => registry,
-        Err(error) => {
-            send_result(
-                &sender,
-                &wake,
-                ControllerResult::LibraryError {
-                    request_id: RequestId(0),
-                    message: error.to_string(),
-                },
-            );
-            LibraryRegistry::new(store.config_dir())
-        }
+    let output = ControllerOutput { sender, wake };
+    let registry = LibraryRegistry::load(store.config_dir()).unwrap_or_else(|error| {
+        output.library_error(RequestId(0), error);
+        LibraryRegistry::new(store.config_dir())
+    });
+    output.registry(&registry);
+    let mut worker = ControllerWorker {
+        store,
+        secret_store,
+        output,
+        registry,
+        service: None,
+        instance: None,
+        next_service_request_id: 1,
     };
-    send_result(
-        &sender,
-        &wake,
-        ControllerResult::Registry { libraries: registry.records().cloned().collect() },
-    );
-    let mut instance = None;
-    let mut next_service_request_id = 1_u64;
     loop {
         match receiver.recv_timeout(CONTROLLER_POLL_INTERVAL) {
-            Ok(command) => {
-                if handle_controller_command(
-                    &store,
-                    &secret_store,
-                    &sender,
-                    &wake,
-                    &mut service,
-                    &mut registry,
-                    &mut instance,
-                    &mut next_service_request_id,
-                    command,
-                ) {
-                    break;
-                }
+            Ok(ControllerCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(ControllerCommand::Initialize { request_id }) => {
+                worker.initialize_connection(request_id)
+            }
+            Ok(ControllerCommand::Request { request_id, request }) => {
+                worker.execute(request_id, request)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        drain_service(&mut service, &sender, &wake, &mut instance);
+        worker.drain_service();
     }
-    drain_service(&mut service, &sender, &wake, &mut instance);
-    if let Some(service) = service {
+    worker.drain_service();
+    if let Some(service) = worker.service {
         service.shutdown();
     }
 }
 
-fn handle_controller_command(
-    store: &SyncConnectionStore,
-    secret_store: &Arc<dyn SyncSecretStore>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-    command: ControllerCommand,
-) -> bool {
-    match command {
-        ControllerCommand::Initialize { request_id } => {
-            initialize_connection(store, secret_store, sender, wake, service, request_id);
-            false
-        }
-        ControllerCommand::TestConnection { request_id, endpoint, api_key } => {
-            test_connection(sender, wake, request_id, endpoint, api_key);
-            false
-        }
-        ControllerCommand::Configure { request_id, endpoint, new_api_key } => {
-            configure_connection(
-                store,
-                secret_store,
-                sender,
-                wake,
-                service,
-                request_id,
-                endpoint,
-                new_api_key,
-            );
-            false
-        }
-        ControllerCommand::PublishLibrary { request_id, root, remote } => {
-            publish_library(
-                service,
-                registry,
-                instance,
-                sender,
-                wake,
-                request_id,
-                root,
-                remote,
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::AcceptRemoteLibrary { request_id, invitation, empty_root } => {
-            accept_remote_library(
-                service,
-                registry,
-                instance,
-                sender,
-                wake,
-                request_id,
-                invitation,
-                empty_root,
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::RepairLibrary { request_id, library_id } => {
-            repair_library(
-                service,
-                registry,
-                instance,
-                sender,
-                wake,
-                request_id,
-                &library_id,
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::ScanLibrary { request_id, library_id } => {
-            operate_on_library(
-                service,
-                registry,
-                sender,
-                wake,
-                request_id,
-                &library_id,
-                LibraryOperation::Scan,
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::PauseLibrary { request_id, library_id, paused } => {
-            operate_on_library(
-                service,
-                registry,
-                sender,
-                wake,
-                request_id,
-                &library_id,
-                LibraryOperation::Pause { paused },
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::RemoveLibraryMapping { request_id, library_id } => {
-            remove_library_mapping(registry, sender, wake, request_id, &library_id);
-            false
-        }
-        ControllerCommand::UnregisterLibrary { request_id, library_id } => {
-            unregister_library(
-                service,
-                registry,
-                sender,
-                wake,
-                request_id,
-                &library_id,
-                next_service_request_id,
-            );
-            false
-        }
-        ControllerCommand::Shutdown => true,
-    }
+fn unavailable(error: impl fmt::Display) -> SyncConnectionState {
+    SyncConnectionState::Unavailable { message: error.to_string() }
 }
 
-fn initialize_connection(
-    store: &SyncConnectionStore,
-    secret_store: &Arc<dyn SyncSecretStore>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    service: &mut Option<SyncService>,
-    request_id: RequestId,
-) {
-    let stored = match store.load() {
-        Ok(Some(stored)) => stored,
-        Ok(None) => {
-            send_metadata(sender, wake, None, false);
-            send_state(sender, wake, request_id, SyncConnectionState::NotConfigured);
-            return;
-        }
-        Err(error) => {
-            send_metadata(sender, wake, None, false);
-            send_state(sender, wake, request_id, unavailable_from_store_error(error));
-            return;
-        }
-    };
-    let endpoint = stored.endpoint.as_str().to_owned();
-    let api_key = match secret_store.load_api_key(&stored.keychain_account) {
-        Ok(Some(api_key)) => api_key,
-        Ok(None) => {
-            send_metadata(sender, wake, Some(endpoint), false);
-            send_state(sender, wake, request_id, SyncConnectionState::AuthenticationRequired);
-            return;
-        }
-        Err(error) => {
-            send_metadata(sender, wake, Some(endpoint), false);
-            send_state(sender, wake, request_id, unavailable_from_secret_error(error));
-            return;
-        }
-    };
-    send_metadata(sender, wake, Some(endpoint), true);
-    start_service(service, sender, wake, request_id, stored.endpoint, api_key);
-}
-
-fn configure_connection(
-    store: &SyncConnectionStore,
-    secret_store: &Arc<dyn SyncSecretStore>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    service: &mut Option<SyncService>,
-    request_id: RequestId,
-    endpoint: LoopbackEndpoint,
-    new_api_key: String,
-) {
-    let connection = StoredSyncConnection {
-        endpoint: endpoint.clone(),
-        keychain_account: DEFAULT_KEYCHAIN_ACCOUNT.to_owned(),
-    };
-    if let Err(error) = secret_store.save_api_key(&connection.keychain_account, &new_api_key) {
-        send_state(sender, wake, request_id, unavailable_from_secret_error(error));
-        return;
-    }
-    if let Err(error) = store.save(&connection) {
-        let _ = secret_store.delete_api_key(&connection.keychain_account);
-        send_state(sender, wake, request_id, unavailable_from_store_error(error));
-        return;
-    }
-    send_metadata(sender, wake, Some(endpoint.as_str().to_owned()), true);
-    let api_key = match ApiKey::new(new_api_key) {
-        Ok(api_key) => api_key,
-        Err(_) => {
-            send_state(sender, wake, request_id, SyncConnectionState::AuthenticationRequired);
-            return;
-        }
-    };
-    start_service(service, sender, wake, request_id, endpoint, api_key);
-}
-
-fn test_connection(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    endpoint: LoopbackEndpoint,
-    api_key: String,
-) {
-    let outcome = ApiKey::new(api_key)
-        .map_err(|_| SyncError::Authentication)
-        .and_then(|api_key| textora_sync::SyncthingClient::new(endpoint, api_key)?.probe());
-    send_probe(sender, wake, request_id, outcome);
-}
-
-fn start_service(
-    service: &mut Option<SyncService>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    endpoint: LoopbackEndpoint,
-    api_key: ApiKey,
-) {
-    if let Some(old_service) = service.take() {
-        old_service.shutdown();
-    }
-    let client = match textora_sync::SyncthingClient::new(endpoint, api_key) {
-        Ok(client) => client,
-        Err(error) => {
-            send_probe(sender, wake, request_id, Err(error));
-            return;
-        }
-    };
-    let new_service = SyncService::spawn(client, || {});
-    if let Err(error) = new_service.submit(SyncCommand::Probe { request_id: request_id.0 }) {
-        send_probe(sender, wake, request_id, Err(error));
-        new_service.shutdown();
-        return;
-    }
-    let _ = new_service.submit(SyncCommand::ReadPendingFolders { request_id: request_id.0 });
-    send_state(sender, wake, request_id, SyncConnectionState::Connecting);
-    *service = Some(new_service);
-}
-
-fn drain_service(
-    service: &mut Option<SyncService>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-) {
-    let Some(service) = service else { return };
-    while let Some(result) = service.try_recv() {
-        match result {
-            SyncResult::Probe { request_id, outcome } => {
-                if let Ok(probed_instance) = &outcome {
-                    *instance = Some(probed_instance.clone());
-                }
-                send_probe(sender, wake, RequestId(request_id), outcome);
+impl ControllerWorker {
+    fn execute(&mut self, request_id: RequestId, request: SyncRequest) {
+        match request {
+            SyncRequest::Configure { endpoint, api_key } => {
+                self.configure_connection(request_id, endpoint, api_key)
             }
-            SyncResult::Refresh { request_id, outcome: _ } => {
-                send_state(sender, wake, RequestId(request_id), SyncConnectionState::Connecting)
+            SyncRequest::TestConnection { endpoint, api_key } => {
+                let outcome = ApiKey::new(api_key)
+                    .map_err(|_| SyncError::Authentication)
+                    .and_then(|key| textora_sync::SyncthingClient::new(endpoint, key)?.probe());
+                self.output.probe(request_id, outcome);
             }
-            SyncResult::DeviceConfigured { .. }
-            | SyncResult::FolderConfigured { .. }
-            | SyncResult::DeviceConfigRead { .. }
-            | SyncResult::FolderConfigRead { .. }
-            | SyncResult::IgnoresEnsured { .. }
-            | SyncResult::IgnoresRepaired { .. }
-            | SyncResult::FolderRemoved { .. }
-            | SyncResult::FolderPaused { .. }
-            | SyncResult::DevicePaused { .. }
-            | SyncResult::FolderScanned { .. } => {}
-            SyncResult::PendingFoldersRead { outcome, .. } => {
-                if let Ok(folders) = outcome {
-                    send_result(sender, wake, ControllerResult::PendingFolders { folders });
+            SyncRequest::Library(command) => {
+                if let Err(error) = self.execute_library(request_id, command) {
+                    self.output.library_error(request_id, error);
                 }
             }
         }
     }
-    while let Some(event) = service.try_recv_event() {
-        send_result(sender, wake, ControllerResult::Event(event));
-    }
-}
 
-enum LibraryOperation {
-    Scan,
-    Pause { paused: bool },
-}
-
-fn publish_library(
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    instance: &mut Option<InstanceInfo>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    root: PathBuf,
-    remote: RemoteDeviceSpec,
-    next_service_request_id: &mut u64,
-) {
-    let Some(service) = service.as_ref() else {
-        send_library_error(sender, wake, request_id, "Syncthing connection is unavailable");
-        return;
-    };
-    let record = match registry.register_published(root, &remote) {
-        Ok(record) => record,
-        Err(error) => {
-            send_library_error(sender, wake, request_id, &error.to_string());
-            return;
-        }
-    };
-    let library_id = record.library_id.clone();
-    if let Err(error) = registry.save() {
-        send_library_error(sender, wake, request_id, &error.to_string());
-        let _ = registry.remove(&library_id);
-        return;
-    }
-    send_library(sender, wake, request_id, record.clone());
-
-    let local_instance =
-        match ensure_instance(service, instance, sender, wake, next_service_request_id) {
-            Ok(instance) => instance,
+    fn initialize_connection(&mut self, request_id: RequestId) {
+        let stored = match self.store.load() {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
+                self.output.metadata(None, false);
+                self.output.state(request_id, SyncConnectionState::NotConfigured);
+                return;
+            }
             Err(error) => {
-                fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
+                self.output.metadata(None, false);
+                self.output.state(request_id, unavailable(error));
                 return;
             }
         };
-    let expected_device = DeviceConfig::new(
-        remote.device_id.clone(),
-        remote.name.clone(),
-        remote.addresses.iter().map(|address| address.as_str().to_owned()).collect(),
-        false,
-    );
-    let existing_device = match read_device_config(
-        service,
-        &remote.device_id,
-        sender,
-        wake,
-        instance,
-        next_service_request_id,
-    ) {
-        Ok(device) => device,
-        Err(error) => {
-            fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-            return;
-        }
-    };
-    if existing_device.is_some() {
-        fail_library(
-            registry,
-            sender,
-            wake,
-            request_id,
-            &library_id,
-            "remote device already exists; explicit configuration confirmation is required"
-                .to_owned(),
-        );
-        return;
-    }
-    if let Err(error) =
-        configure_device(service, expected_device, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Err(error) = update_library(
-        registry,
-        &library_id,
-        Some(ProvisioningStage::RegisteringFolder),
-        Some(true),
-        None,
-    ) {
-        fail_library(registry, sender, wake, request_id, &library_id, error);
-        return;
+        let endpoint = stored.endpoint.as_str().to_owned();
+        let api_key = match self.secret_store.load_api_key(&stored.keychain_account) {
+            Ok(Some(api_key)) => api_key,
+            Ok(None) => {
+                self.output.metadata(Some(endpoint), false);
+                self.output.state(request_id, SyncConnectionState::AuthenticationRequired);
+                return;
+            }
+            Err(error) => {
+                self.output.metadata(Some(endpoint), false);
+                self.output.state(request_id, unavailable(error));
+                return;
+            }
+        };
+        self.output.metadata(Some(endpoint), true);
+        self.start_service(request_id, stored.endpoint, api_key);
     }
 
-    let folder_id = registry
-        .get(&library_id)
-        .map(|record| record.folder_id.clone())
-        .expect("registered library should remain available");
-    let expected_folder = FolderConfig::new(
-        folder_id.clone(),
-        folder_label(&record.root, &library_id),
-        record.root.clone(),
-        false,
-        vec![local_instance.device_id.clone(), remote.device_id.clone()],
-    );
-    let existing_folder = match read_folder_config(
-        service,
-        &folder_id,
-        sender,
-        wake,
-        instance,
-        next_service_request_id,
+    fn configure_connection(
+        &mut self,
+        request_id: RequestId,
+        endpoint: LoopbackEndpoint,
+        new_api_key: String,
     ) {
-        Ok(folder) => folder,
-        Err(error) => {
-            fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
+        let connection = StoredSyncConnection {
+            endpoint: endpoint.clone(),
+            keychain_account: DEFAULT_KEYCHAIN_ACCOUNT.to_owned(),
+        };
+        if let Err(error) =
+            self.secret_store.save_api_key(&connection.keychain_account, &new_api_key)
+        {
+            self.output.state(request_id, unavailable(error));
             return;
         }
-    };
-    if existing_folder.is_some() {
-        fail_library(
-            registry,
-            sender,
-            wake,
+        if let Err(error) = self.store.save(&connection) {
+            let _ = self.secret_store.delete_api_key(&connection.keychain_account);
+            self.output.state(request_id, unavailable(error));
+            return;
+        }
+        self.output.metadata(Some(endpoint.as_str().to_owned()), true);
+        let api_key = match ApiKey::new(new_api_key) {
+            Ok(api_key) => api_key,
+            Err(_) => {
+                self.output.state(request_id, SyncConnectionState::AuthenticationRequired);
+                return;
+            }
+        };
+        self.start_service(request_id, endpoint, api_key);
+    }
+
+    fn start_service(
+        &mut self,
+        request_id: RequestId,
+        endpoint: LoopbackEndpoint,
+        api_key: ApiKey,
+    ) {
+        if let Some(old_service) = self.service.take() {
+            old_service.shutdown();
+        }
+        let client = match textora_sync::SyncthingClient::new(endpoint, api_key) {
+            Ok(client) => client,
+            Err(error) => {
+                self.output.probe(request_id, Err(error));
+                return;
+            }
+        };
+        let new_service = SyncService::spawn(client, || {});
+        if let Err(error) = new_service.submit(SyncCommand::Probe { request_id: request_id.0 }) {
+            self.output.probe(request_id, Err(error));
+            new_service.shutdown();
+            return;
+        }
+        let _ = new_service.submit(SyncCommand::ReadPendingFolders { request_id: request_id.0 });
+        self.output.state(request_id, SyncConnectionState::Connecting);
+        self.service = Some(new_service);
+    }
+
+    fn drain_service(&mut self) {
+        let Some(service) = &self.service else { return };
+        while let Some(result) = service.try_recv() {
+            match result {
+                SyncResult::Probe { request_id, outcome } => {
+                    if let Ok(probed_instance) = &outcome {
+                        self.instance = Some(probed_instance.clone());
+                    }
+                    self.output.probe(RequestId(request_id), outcome);
+                }
+                SyncResult::Refresh { request_id, .. } => {
+                    self.output.state(RequestId(request_id), SyncConnectionState::Connecting)
+                }
+                SyncResult::DeviceConfigured { .. }
+                | SyncResult::FolderConfigured { .. }
+                | SyncResult::DeviceConfigRead { .. }
+                | SyncResult::FolderConfigRead { .. }
+                | SyncResult::IgnoresEnsured { .. }
+                | SyncResult::IgnoresRepaired { .. }
+                | SyncResult::FolderRemoved { .. }
+                | SyncResult::FolderPaused { .. }
+                | SyncResult::DevicePaused { .. }
+                | SyncResult::FolderScanned { .. } => {}
+                SyncResult::PendingFoldersRead { outcome, .. } => {
+                    if let Ok(folders) = outcome {
+                        self.output.send(ControllerResult::PendingFolders { folders });
+                    }
+                }
+            }
+        }
+        while let Some(event) = service.try_recv_event() {
+            self.output.send(ControllerResult::Event(event));
+        }
+    }
+
+    fn library_job(&mut self, request_id: RequestId) -> LibraryResult<LibraryJob<'_>> {
+        Ok(LibraryJob {
+            service: self.service.as_ref().ok_or("Syncthing connection is unavailable")?,
+            registry: &mut self.registry,
+            instance: &mut self.instance,
+            next_id: &mut self.next_service_request_id,
+            output: &self.output,
             request_id,
-            &library_id,
-            "folder ID already exists; explicit configuration confirmation is required".to_owned(),
+        })
+    }
+
+    fn execute_library(
+        &mut self,
+        request_id: RequestId,
+        command: LibraryCommand,
+    ) -> LibraryResult<()> {
+        match command {
+            LibraryCommand::Publish { root, remote } => {
+                let mut job = self.library_job(request_id)?;
+                let record = job.registry.register_published(root, &remote)?;
+                job.register(record, Provision::Publish)
+            }
+            LibraryCommand::Accept { invitation, empty_root } => {
+                let mut job = self.library_job(request_id)?;
+                let record = job.accept_invitation(invitation, empty_root)?;
+                job.register(record, Provision::Accept)
+            }
+            LibraryCommand::Repair(id) => {
+                let mut job = self.library_job(request_id)?;
+                job.update(job.lookup(&id)?, |job, record| job.provision(record, Provision::Repair))
+            }
+            LibraryCommand::Scan(id) => {
+                let mut job = self.library_job(request_id)?;
+                job.update(job.lookup(&id)?, |job, record| {
+                    job.scan(record, EventDelivery::Deferred)?;
+                    Ok(LibraryRegistrationState::Active)
+                })
+            }
+            LibraryCommand::Pause { library_id, paused } => {
+                let mut job = self.library_job(request_id)?;
+                job.update(job.lookup(&library_id)?, |job, record| job.pause(record, paused))
+            }
+            LibraryCommand::Unregister(id) => {
+                self.library_job(request_id)?.unregister(&id)?;
+                self.remove_mapping(&id)
+            }
+            LibraryCommand::RemoveMapping(id) => self.remove_mapping(&id),
+        }
+    }
+
+    fn remove_mapping(&mut self, id: &str) -> LibraryResult<()> {
+        self.registry.remove(id).ok_or(MISSING_LIBRARY)?;
+        self.registry.save()?;
+        self.output.registry(&self.registry);
+        Ok(())
+    }
+}
+
+const MISSING_LIBRARY: &str = "library mapping was not found";
+type LibraryResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Provision {
+    Publish,
+    Accept,
+    Repair,
+}
+
+#[derive(PartialEq)]
+enum EventDelivery {
+    Forward,
+    Deferred,
+}
+
+struct LibraryJob<'a> {
+    service: &'a SyncService,
+    registry: &'a mut LibraryRegistry,
+    instance: &'a mut Option<InstanceInfo>,
+    next_id: &'a mut u64,
+    output: &'a ControllerOutput,
+    request_id: RequestId,
+}
+
+// Pair each command with its typed reply and reject results from other requests.
+macro_rules! exchange {
+    ($job:expr, $delivery:expr, $command:ident { $($field:ident),* } => $reply:ident) => {{
+        let id = $job.submit(|request_id| SyncCommand::$command { request_id, $($field),* })?;
+        $job.wait($delivery, |reply| match reply {
+            SyncResult::$reply { request_id, outcome } if request_id == id => Some(outcome),
+            _ => None,
+        })
+    }};
+}
+
+impl LibraryJob<'_> {
+    fn submit(&mut self, build: impl FnOnce(u64) -> SyncCommand) -> Result<u64, SyncError> {
+        let id = *self.next_id;
+        *self.next_id = id.saturating_add(1);
+        self.service.submit(build(id))?;
+        Ok(id)
+    }
+
+    fn wait<T>(
+        &self,
+        delivery: EventDelivery,
+        extract: impl Fn(SyncResult) -> Option<Result<T, SyncError>>,
+    ) -> Result<T, SyncError> {
+        loop {
+            if let Some(reply) = self.service.try_recv() {
+                if let Some(outcome) = extract(reply) {
+                    return outcome;
+                }
+                continue;
+            }
+            if delivery == EventDelivery::Forward
+                && let Some(event) = self.service.try_recv_event()
+            {
+                self.output.send(ControllerResult::Event(event));
+                continue;
+            }
+            thread::sleep(SERVICE_POLL_INTERVAL);
+        }
+    }
+
+    fn lookup(&self, id: &str) -> LibraryResult<LibraryRecord> {
+        Ok(self.registry.get(id).ok_or(MISSING_LIBRARY)?.clone())
+    }
+
+    fn accept_invitation(
+        &mut self,
+        invitation: PendingFolder,
+        empty_root: PathBuf,
+    ) -> LibraryResult<LibraryRecord> {
+        let root = self.registry.canonical_empty_root(&empty_root)?;
+        let offers =
+            exchange!(self, EventDelivery::Forward, ReadPendingFolders {} => PendingFoldersRead)?;
+        let folder_id = invitation.folder_id;
+        let offer = find_invitation(&offers, folder_id.as_str(), invitation.offered_by.as_str())
+            .ok_or("remote folder invitation was not found")?;
+        let remote = RemoteDeviceSpec {
+            device_id: offer.offered_by.clone(),
+            name: offer.label.clone().unwrap_or_else(|| folder_id.as_str().to_owned()),
+            addresses: Vec::new(),
+        };
+        Ok(self.registry.register_accepted_remote(root, folder_id, &remote)?)
+    }
+
+    fn register(&mut self, record: LibraryRecord, mode: Provision) -> LibraryResult<()> {
+        if let Err(error) = self.registry.save() {
+            self.registry.remove(&record.library_id);
+            return Err(error.into());
+        }
+        self.output.library(self.request_id, record.clone());
+        self.update(record, |job, record| job.provision(record, mode))
+    }
+
+    fn checkpoint(&mut self, record: &LibraryRecord) -> LibraryResult<()> {
+        let saved = self
+            .registry
+            .get_mut(&record.library_id)
+            .ok_or("library mapping disappeared during provisioning")?;
+        saved.clone_from(record);
+        self.registry.save()?;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        mut record: LibraryRecord,
+        operation: impl FnOnce(&mut Self, &mut LibraryRecord) -> LibraryResult<LibraryRegistrationState>,
+    ) -> LibraryResult<()> {
+        let outcome = operation(self, &mut record).and_then(|state| {
+            record.state = state;
+            self.checkpoint(&record)
+        });
+        if let Err(error) = &outcome {
+            self.fail(&record.library_id, error);
+        } else {
+            self.output.library(self.request_id, record);
+        }
+        outcome
+    }
+
+    fn fail(&mut self, id: &str, error: &dyn fmt::Display) {
+        if let Some(record) = self.registry.get_mut(id) {
+            record.state = LibraryRegistrationState::Error { message: error.to_string() };
+            let failed = record.clone();
+            let _ = self.registry.save();
+            self.output.library(self.request_id, failed);
+        }
+    }
+
+    fn provision(
+        &mut self,
+        record: &mut LibraryRecord,
+        mode: Provision,
+    ) -> LibraryResult<LibraryRegistrationState> {
+        let local = self.local_instance()?;
+        self.prepare_device(record, mode)?;
+        self.prepare_folder(record, mode, local)?;
+        let folder_id = record.folder_id.clone();
+        if mode == Provision::Repair {
+            exchange!(self, EventDelivery::Deferred, RepairManagedIgnores { folder_id } => IgnoresRepaired)?;
+        } else {
+            exchange!(self, EventDelivery::Forward, EnsureManagedIgnores { folder_id } => IgnoresEnsured)?;
+        }
+        self.scan(record, EventDelivery::Forward)?;
+        if mode == Provision::Accept {
+            // Persist the scanned mapping before marking the invitation active.
+            self.checkpoint(record)?;
+        }
+        Ok(match record.origin {
+            LibraryOrigin::Published => LibraryRegistrationState::Provisioning {
+                stage: ProvisioningStage::AwaitingRemoteAcceptance,
+            },
+            LibraryOrigin::AcceptedRemote => LibraryRegistrationState::Active,
+        })
+    }
+
+    fn local_instance(&mut self) -> Result<InstanceInfo, SyncError> {
+        if let Some(instance) = self.instance.as_ref() {
+            return Ok(instance.clone());
+        }
+        let instance = exchange!(self, EventDelivery::Forward, Probe {} => Probe)?;
+        *self.instance = Some(instance.clone());
+        Ok(instance)
+    }
+
+    fn prepare_device(&mut self, record: &mut LibraryRecord, mode: Provision) -> LibraryResult<()> {
+        if mode != Provision::Repair {
+            let device_id = record.remote.device_id.clone();
+            let existing = exchange!(
+                self, EventDelivery::Forward, ReadDeviceConfig { device_id } => DeviceConfigRead
+            )?;
+            if mode == Provision::Accept {
+                record.remote.addresses = existing
+                    .as_ref()
+                    .map(|device| device.addresses.clone())
+                    .unwrap_or_else(|| vec![SYNCTHING_DYNAMIC_ADDRESS.to_owned()]);
+                self.checkpoint(record)?;
+                if existing.is_some() {
+                    return Ok(());
+                }
+            } else if existing.is_some() {
+                return Err(
+                    "remote device already exists; explicit configuration confirmation is required"
+                        .into(),
+                );
+            }
+        }
+        let remote = &record.remote;
+        let config = DeviceConfig::new(
+            remote.device_id.clone(),
+            remote.name.clone(),
+            remote.addresses.clone(),
+            false,
         );
-        return;
+        exchange!(self, EventDelivery::Forward, ConfigureDevice { config } => DeviceConfigured)?;
+        if mode == Provision::Repair {
+            return Ok(());
+        }
+        record.device_created_by_textora = true;
+        if mode == Provision::Publish {
+            record.state = LibraryRegistrationState::Provisioning {
+                stage: ProvisioningStage::RegisteringFolder,
+            };
+        }
+        self.checkpoint(record)
     }
-    if let Err(error) =
-        configure_folder(service, expected_folder, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
+
+    fn prepare_folder(
+        &mut self,
+        record: &mut LibraryRecord,
+        mode: Provision,
+        local: InstanceInfo,
+    ) -> LibraryResult<()> {
+        if mode != Provision::Repair {
+            let folder_id = record.folder_id.clone();
+            let existing = exchange!(
+                self, EventDelivery::Forward, ReadFolderConfig { folder_id } => FolderConfigRead
+            )?;
+            if existing.is_some() {
+                let message = if mode == Provision::Publish {
+                    "folder ID already exists; explicit configuration confirmation is required"
+                } else {
+                    "folder already exists locally; explicit configuration confirmation is required"
+                };
+                return Err(message.into());
+            }
+        }
+        let label = if mode == Provision::Accept {
+            record.remote.name.clone()
+        } else {
+            folder_label(&record.root, &record.library_id)
+        };
+        let config = FolderConfig::new(
+            record.folder_id.clone(),
+            label,
+            record.root.clone(),
+            false,
+            vec![local.device_id, record.remote.device_id.clone()],
+        );
+        exchange!(self, EventDelivery::Forward, ConfigureFolder { config } => FolderConfigured)?;
+        if mode == Provision::Publish {
+            record.folder_created_by_textora = true;
+            record.state = LibraryRegistrationState::Provisioning {
+                stage: ProvisioningStage::ConfiguringIgnores,
+            };
+            self.checkpoint(record)?;
+        }
+        Ok(())
     }
-    if let Err(error) = update_library(
-        registry,
-        &library_id,
-        Some(ProvisioningStage::ConfiguringIgnores),
-        None,
-        Some(true),
-    ) {
-        fail_library(registry, sender, wake, request_id, &library_id, error);
-        return;
+
+    fn scan(&mut self, record: &LibraryRecord, delivery: EventDelivery) -> Result<(), SyncError> {
+        let folder_id = record.folder_id.clone();
+        exchange!(self, delivery, ScanFolder { folder_id } => FolderScanned)
     }
-    if let Err(error) =
-        ensure_ignores(service, &folder_id, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
+
+    fn pause(
+        &mut self,
+        record: &LibraryRecord,
+        paused: bool,
+    ) -> LibraryResult<LibraryRegistrationState> {
+        let folder_id = record.folder_id.clone();
+        exchange!(self, EventDelivery::Deferred, PauseFolder { folder_id, paused } => FolderPaused)?;
+        Ok(if paused { LibraryRegistrationState::Paused } else { LibraryRegistrationState::Active })
     }
-    if let Err(error) =
-        scan_folder(service, &folder_id, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Err(error) = update_library(
-        registry,
-        &library_id,
-        Some(ProvisioningStage::AwaitingRemoteAcceptance),
-        None,
-        None,
-    ) {
-        fail_library(registry, sender, wake, request_id, &library_id, error);
-        return;
-    }
-    if let Some(record) = registry.get(&library_id).cloned() {
-        send_library(sender, wake, request_id, record);
+
+    fn unregister(&mut self, id: &str) -> LibraryResult<()> {
+        let folder_id = self.lookup(id)?.folder_id;
+        // A submission failure leaves the mapping alone. A failed remote removal marks it in error.
+        let submitted =
+            self.submit(|request_id| SyncCommand::RemoveFolder { request_id, folder_id })?;
+        self.wait(EventDelivery::Deferred, |reply| match reply {
+            SyncResult::FolderRemoved { request_id, outcome } if request_id == submitted => {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .inspect_err(|error| self.fail(id, error))?;
+        Ok(())
     }
 }
 
@@ -892,712 +858,6 @@ pub(crate) fn find_invitation<'a>(
     offers.iter().find(|offer| {
         offer.folder_id.as_str() == folder_id && offer.offered_by.as_str() == offered_by
     })
-}
-
-fn accept_remote_library(
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    instance: &mut Option<InstanceInfo>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    invitation: PendingFolder,
-    empty_root: PathBuf,
-    next_service_request_id: &mut u64,
-) {
-    let Some(service) = service.as_ref() else {
-        send_library_error(sender, wake, request_id, "Syncthing connection is unavailable");
-        return;
-    };
-    let root = match registry.canonical_empty_root(&empty_root) {
-        Ok(root) => root,
-        Err(error) => {
-            send_library_error(sender, wake, request_id, &error.to_string());
-            return;
-        }
-    };
-    let pending_folders =
-        match read_pending_folders(service, sender, wake, instance, next_service_request_id) {
-            Ok(folders) => folders,
-            Err(error) => {
-                send_library_error(sender, wake, request_id, &error.to_string());
-                return;
-            }
-        };
-    let folder_id = invitation.folder_id;
-    let Some(pending) =
-        find_invitation(&pending_folders, folder_id.as_str(), invitation.offered_by.as_str())
-    else {
-        send_library_error(sender, wake, request_id, "remote folder invitation was not found");
-        return;
-    };
-    let remote = RemoteDeviceSpec {
-        device_id: pending.offered_by.clone(),
-        name: pending.label.clone().unwrap_or_else(|| folder_id.as_str().to_owned()),
-        addresses: Vec::new(),
-    };
-    let record = match registry.register_accepted_remote(root, folder_id.clone(), &remote) {
-        Ok(record) => record,
-        Err(error) => {
-            send_library_error(sender, wake, request_id, &error.to_string());
-            return;
-        }
-    };
-    let library_id = record.library_id.clone();
-    if let Err(error) = registry.save() {
-        send_library_error(sender, wake, request_id, &error.to_string());
-        let _ = registry.remove(&library_id);
-        return;
-    }
-    send_library(sender, wake, request_id, record.clone());
-
-    let local_instance =
-        match ensure_instance(service, instance, sender, wake, next_service_request_id) {
-            Ok(instance) => instance,
-            Err(error) => {
-                fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-                return;
-            }
-        };
-    let existing_device = match read_device_config(
-        service,
-        &remote.device_id,
-        sender,
-        wake,
-        instance,
-        next_service_request_id,
-    ) {
-        Ok(device) => device,
-        Err(error) => {
-            fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-            return;
-        }
-    };
-    let remote_addresses = existing_device
-        .as_ref()
-        .map(|device| device.addresses.clone())
-        .unwrap_or_else(|| vec![SYNCTHING_DYNAMIC_ADDRESS.to_owned()]);
-    if let Some(saved_record) = registry.get_mut(&library_id) {
-        saved_record.remote.addresses = remote_addresses;
-    }
-    if let Err(error) = registry.save() {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if existing_device.is_none() {
-        let expected_device = DeviceConfig::new(
-            remote.device_id.clone(),
-            remote.name.clone(),
-            vec![SYNCTHING_DYNAMIC_ADDRESS.to_owned()],
-            false,
-        );
-        if let Err(error) = configure_device(
-            service,
-            expected_device,
-            sender,
-            wake,
-            instance,
-            next_service_request_id,
-        ) {
-            fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-            return;
-        }
-        if let Err(error) = update_library(registry, &library_id, None, Some(true), None) {
-            fail_library(registry, sender, wake, request_id, &library_id, error);
-            return;
-        }
-    }
-    let expected_folder = FolderConfig::new(
-        folder_id.clone(),
-        remote.name.clone(),
-        record.root.clone(),
-        false,
-        vec![local_instance.device_id, remote.device_id],
-    );
-    let existing_folder = match read_folder_config(
-        service,
-        &folder_id,
-        sender,
-        wake,
-        instance,
-        next_service_request_id,
-    ) {
-        Ok(folder) => folder,
-        Err(error) => {
-            fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-            return;
-        }
-    };
-    if existing_folder.is_some() {
-        fail_library(
-            registry,
-            sender,
-            wake,
-            request_id,
-            &library_id,
-            "folder already exists locally; explicit configuration confirmation is required"
-                .to_owned(),
-        );
-        return;
-    }
-    if let Err(error) =
-        configure_folder(service, expected_folder, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Err(error) =
-        ensure_ignores(service, &folder_id, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Err(error) =
-        scan_folder(service, &folder_id, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Err(error) = update_library(registry, &library_id, None, None, None) {
-        fail_library(registry, sender, wake, request_id, &library_id, error);
-        return;
-    }
-    if let Some(record) = registry.get_mut(&library_id) {
-        record.state = LibraryRegistrationState::Active;
-    }
-    if let Err(error) = registry.save() {
-        fail_library(registry, sender, wake, request_id, &library_id, error.to_string());
-        return;
-    }
-    if let Some(record) = registry.get(&library_id).cloned() {
-        send_library(sender, wake, request_id, record);
-    }
-}
-
-fn repair_library(
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    instance: &mut Option<InstanceInfo>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    library_id: &str,
-    next_service_request_id: &mut u64,
-) {
-    let Some(service) = service.as_ref() else {
-        send_library_error(sender, wake, request_id, "Syncthing connection is unavailable");
-        return;
-    };
-    let Some(record) = registry.get(library_id).cloned() else {
-        send_library_error(sender, wake, request_id, "library mapping was not found");
-        return;
-    };
-    let local_instance =
-        match ensure_instance(service, instance, sender, wake, next_service_request_id) {
-            Ok(instance) => instance,
-            Err(error) => {
-                fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-                return;
-            }
-        };
-    let expected_device = DeviceConfig::new(
-        record.remote.device_id.clone(),
-        record.remote.name.clone(),
-        record.remote.addresses.clone(),
-        false,
-    );
-    if let Err(error) =
-        configure_device(service, expected_device, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    let expected_folder = FolderConfig::new(
-        record.folder_id.clone(),
-        folder_label(&record.root, library_id),
-        record.root.clone(),
-        false,
-        vec![local_instance.device_id, record.remote.device_id.clone()],
-    );
-    if let Err(error) =
-        configure_folder(service, expected_folder, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    let service_request_id = allocate_service_request_id(next_service_request_id);
-    if let Err(error) = service.submit(SyncCommand::RepairManagedIgnores {
-        request_id: service_request_id,
-        folder_id: record.folder_id.clone(),
-    }) {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    let ignore_result =
-        wait_for_result_without_forwarding(service, service_request_id, |result| match result {
-            SyncResult::IgnoresRepaired { request_id: result_id, outcome }
-                if result_id == service_request_id =>
-            {
-                Some(outcome)
-            }
-            _ => None,
-        });
-    if let Err(error) = ignore_result {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    if let Err(error) =
-        scan_folder(service, &record.folder_id, sender, wake, instance, next_service_request_id)
-    {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    if let Some(record) = registry.get_mut(library_id) {
-        record.state = match record.origin {
-            crate::library_registry::LibraryOrigin::Published => {
-                LibraryRegistrationState::Provisioning {
-                    stage: ProvisioningStage::AwaitingRemoteAcceptance,
-                }
-            }
-            crate::library_registry::LibraryOrigin::AcceptedRemote => {
-                LibraryRegistrationState::Active
-            }
-        };
-    }
-    if let Err(error) = registry.save() {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    if let Some(record) = registry.get(library_id).cloned() {
-        send_library(sender, wake, request_id, record);
-    }
-}
-
-fn ensure_instance(
-    service: &SyncService,
-    instance: &mut Option<InstanceInfo>,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    next_service_request_id: &mut u64,
-) -> Result<InstanceInfo, SyncError> {
-    if let Some(instance) = instance.clone() {
-        return Ok(instance);
-    }
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::Probe { request_id })?;
-    let instance_result =
-        wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-            SyncResult::Probe { request_id: result_id, outcome } if result_id == request_id => {
-                Some(outcome)
-            }
-            _ => None,
-        })?;
-    *instance = Some(instance_result.clone());
-    Ok(instance_result)
-}
-
-fn read_device_config(
-    service: &SyncService,
-    device_id: &textora_sync::DeviceId,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<Option<DeviceConfig>, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ReadDeviceConfig { request_id, device_id: device_id.clone() })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::DeviceConfigRead { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn read_folder_config(
-    service: &SyncService,
-    folder_id: &FolderId,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<Option<FolderConfig>, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ReadFolderConfig { request_id, folder_id: folder_id.clone() })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::FolderConfigRead { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn read_pending_folders(
-    service: &SyncService,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<Vec<textora_sync::PendingFolder>, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ReadPendingFolders { request_id })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::PendingFoldersRead { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn configure_device(
-    service: &SyncService,
-    config: DeviceConfig,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<DeviceConfig, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ConfigureDevice { request_id, config })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::DeviceConfigured { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn configure_folder(
-    service: &SyncService,
-    config: FolderConfig,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<FolderConfig, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ConfigureFolder { request_id, config })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::FolderConfigured { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn ensure_ignores(
-    service: &SyncService,
-    folder_id: &FolderId,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<Vec<String>, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service
-        .submit(SyncCommand::EnsureManagedIgnores { request_id, folder_id: folder_id.clone() })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::IgnoresEnsured { request_id: result_id, outcome }
-            if result_id == request_id =>
-        {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn scan_folder(
-    service: &SyncService,
-    folder_id: &FolderId,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    instance: &mut Option<InstanceInfo>,
-    next_service_request_id: &mut u64,
-) -> Result<(), SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ScanFolder { request_id, folder_id: folder_id.clone() })?;
-    wait_for_sync_result(service, request_id, sender, wake, instance, |result| match result {
-        SyncResult::FolderScanned { request_id: result_id, outcome } if result_id == request_id => {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn wait_for_sync_result<T, Extract>(
-    service: &SyncService,
-    _request_id: u64,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    _instance: &mut Option<InstanceInfo>,
-    mut extract: Extract,
-) -> Result<T, SyncError>
-where
-    Extract: FnMut(SyncResult) -> Option<Result<T, SyncError>>,
-{
-    loop {
-        if let Some(result) = service.try_recv() {
-            if let Some(outcome) = extract(result) {
-                return outcome;
-            }
-            continue;
-        }
-        if let Some(event) = service.try_recv_event() {
-            send_result(sender, wake, ControllerResult::Event(event));
-            continue;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn allocate_service_request_id(counter: &mut u64) -> u64 {
-    let request_id = *counter;
-    *counter = counter.saturating_add(1);
-    request_id
-}
-
-fn update_library(
-    registry: &mut LibraryRegistry,
-    library_id: &str,
-    stage: Option<ProvisioningStage>,
-    device_created: Option<bool>,
-    folder_created: Option<bool>,
-) -> Result<(), String> {
-    let record = registry
-        .get_mut(library_id)
-        .ok_or_else(|| "library mapping disappeared during provisioning".to_owned())?;
-    if let Some(stage) = stage {
-        record.state = LibraryRegistrationState::Provisioning { stage };
-    }
-    if let Some(created) = device_created {
-        record.device_created_by_textora = created;
-    }
-    if let Some(created) = folder_created {
-        record.folder_created_by_textora = created;
-    }
-    registry.save().map_err(|error| error.to_string())
-}
-
-fn operate_on_library(
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    library_id: &str,
-    operation: LibraryOperation,
-    next_service_request_id: &mut u64,
-) {
-    let Some(service) = service.as_ref() else {
-        send_library_error(sender, wake, request_id, "Syncthing connection is unavailable");
-        return;
-    };
-    let Some(record) = registry.get(library_id).cloned() else {
-        send_library_error(sender, wake, request_id, "library mapping was not found");
-        return;
-    };
-    let outcome = match operation {
-        LibraryOperation::Scan => {
-            scan_folder_sync(service, &record.folder_id, next_service_request_id)
-        }
-        LibraryOperation::Pause { paused } => {
-            pause_folder_sync(service, &record.folder_id, paused, next_service_request_id)
-                .map(|_| ())
-        }
-    };
-    if let Err(error) = outcome {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    if let Some(record) = registry.get_mut(library_id) {
-        record.state = match operation_state(&operation) {
-            Some(true) => LibraryRegistrationState::Paused,
-            Some(false) => LibraryRegistrationState::Active,
-            None => LibraryRegistrationState::Active,
-        };
-    }
-    if let Err(error) = registry.save() {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    if let Some(record) = registry.get(library_id).cloned() {
-        send_library(sender, wake, request_id, record);
-    }
-}
-
-fn operation_state(operation: &LibraryOperation) -> Option<bool> {
-    match operation {
-        LibraryOperation::Scan => None,
-        LibraryOperation::Pause { paused } => Some(*paused),
-    }
-}
-
-fn scan_folder_sync(
-    service: &SyncService,
-    folder_id: &FolderId,
-    next_service_request_id: &mut u64,
-) -> Result<(), SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::ScanFolder { request_id, folder_id: folder_id.clone() })?;
-    wait_for_result_without_forwarding(service, request_id, |result| match result {
-        SyncResult::FolderScanned { request_id: result_id, outcome } if result_id == request_id => {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn pause_folder_sync(
-    service: &SyncService,
-    folder_id: &FolderId,
-    paused: bool,
-    next_service_request_id: &mut u64,
-) -> Result<FolderConfig, SyncError> {
-    let request_id = allocate_service_request_id(next_service_request_id);
-    service.submit(SyncCommand::PauseFolder {
-        request_id,
-        folder_id: folder_id.clone(),
-        paused,
-    })?;
-    wait_for_result_without_forwarding(service, request_id, |result| match result {
-        SyncResult::FolderPaused { request_id: result_id, outcome } if result_id == request_id => {
-            Some(outcome)
-        }
-        _ => None,
-    })
-}
-
-fn wait_for_result_without_forwarding<T, Extract>(
-    service: &SyncService,
-    _request_id: u64,
-    mut extract: Extract,
-) -> Result<T, SyncError>
-where
-    Extract: FnMut(SyncResult) -> Option<Result<T, SyncError>>,
-{
-    loop {
-        if let Some(result) = service.try_recv() {
-            if let Some(outcome) = extract(result) {
-                return outcome;
-            }
-            continue;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn remove_library_mapping(
-    registry: &mut LibraryRegistry,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    library_id: &str,
-) {
-    if registry.remove(library_id).is_none() {
-        send_library_error(sender, wake, request_id, "library mapping was not found");
-        return;
-    }
-    if let Err(error) = registry.save() {
-        send_library_error(sender, wake, request_id, &error.to_string());
-        return;
-    }
-    send_result(
-        sender,
-        wake,
-        ControllerResult::Registry { libraries: registry.records().cloned().collect() },
-    );
-}
-
-fn unregister_library(
-    service: &mut Option<SyncService>,
-    registry: &mut LibraryRegistry,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    library_id: &str,
-    next_service_request_id: &mut u64,
-) {
-    let Some(service) = service.as_ref() else {
-        send_library_error(sender, wake, request_id, "Syncthing connection is unavailable");
-        return;
-    };
-    let Some(record) = registry.get(library_id).cloned() else {
-        send_library_error(sender, wake, request_id, "library mapping was not found");
-        return;
-    };
-    let service_request_id = allocate_service_request_id(next_service_request_id);
-    if let Err(error) = service.submit(SyncCommand::RemoveFolder {
-        request_id: service_request_id,
-        folder_id: record.folder_id,
-    }) {
-        send_library_error(sender, wake, request_id, &error.to_string());
-        return;
-    }
-    let outcome =
-        wait_for_result_without_forwarding(service, service_request_id, |result| match result {
-            SyncResult::FolderRemoved { request_id: result_id, outcome }
-                if result_id == service_request_id =>
-            {
-                Some(outcome)
-            }
-            _ => None,
-        });
-    if let Err(error) = outcome {
-        fail_library(registry, sender, wake, request_id, library_id, error.to_string());
-        return;
-    }
-    remove_library_mapping(registry, sender, wake, request_id, library_id);
-}
-
-fn fail_library(
-    registry: &mut LibraryRegistry,
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    library_id: &str,
-    message: String,
-) {
-    let record = registry.get_mut(library_id).map(|record| {
-        record.state = LibraryRegistrationState::Error { message: message.clone() };
-        record.clone()
-    });
-    let _ = registry.save();
-    if let Some(record) = record {
-        send_library(sender, wake, request_id, record);
-    }
-    send_library_error(sender, wake, request_id, &message);
-}
-
-fn send_library(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    record: LibraryRecord,
-) {
-    send_result(sender, wake, ControllerResult::Library { request_id, record: Some(record) });
-}
-
-fn send_library_error(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    message: &str,
-) {
-    send_result(
-        sender,
-        wake,
-        ControllerResult::LibraryError { request_id, message: message.to_owned() },
-    );
 }
 
 fn folder_label(root: &std::path::Path, fallback: &str) -> String {
@@ -1618,50 +878,8 @@ fn replace_library(libraries: &mut Vec<LibraryRecord>, record: LibraryRecord) {
     }
 }
 
-fn send_probe(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    outcome: Result<InstanceInfo, SyncError>,
-) {
-    send_result(sender, wake, ControllerResult::Probe { request_id, outcome });
-}
-
-fn send_state(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    request_id: RequestId,
-    state: SyncConnectionState,
-) {
-    send_result(sender, wake, ControllerResult::State { request_id, state });
-}
-
-fn send_metadata(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    endpoint: Option<String>,
-    has_api_key: bool,
-) {
-    send_result(sender, wake, ControllerResult::Metadata { endpoint, has_api_key });
-}
-
-fn send_result(
-    sender: &mpsc::Sender<ControllerResult>,
-    wake: &Arc<dyn Fn() + Send + Sync + 'static>,
-    result: ControllerResult,
-) {
-    if sender.send(result).is_ok() {
-        wake();
-    }
-}
-
-fn unavailable_from_store_error(error: SyncConnectionStoreError) -> SyncConnectionState {
-    SyncConnectionState::Unavailable { message: error.to_string() }
-}
-
-fn unavailable_from_secret_error(error: SyncSecretStoreError) -> SyncConnectionState {
-    SyncConnectionState::Unavailable { message: error.to_string() }
-}
+#[cfg(test)]
+mod workflow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1671,7 +889,7 @@ mod tests {
 
     use textora_sync::{ApiKey, LoopbackEndpoint, SyncError};
 
-    use super::{SyncConnectionState, SyncController, SyncControllerError};
+    use super::{SyncConnectionState, SyncController, SyncControllerError, SyncRequest};
     use crate::sync_connection_store::{StoredSyncConnection, SyncConnectionStore};
     use crate::sync_secret_store::{SyncSecretStore, SyncSecretStoreError};
 
@@ -1687,6 +905,16 @@ mod tests {
         let device = offers[1].offered_by.as_str();
         assert_eq!(super::find_invitation(&offers, "shared", device), Some(&offers[1]));
         assert_eq!(super::find_invitation(&offers[..1], "shared", device), None);
+    }
+
+    impl SyncController {
+        pub(crate) fn for_test(directory: &tempfile::TempDir) -> Self {
+            Self::new(
+                SyncConnectionStore::new(directory.path().into()),
+                Arc::new(FakeSecretStore::empty()),
+                || {},
+            )
+        }
     }
 
     struct FakeSecretStore {
@@ -1757,17 +985,18 @@ mod tests {
     #[test]
     fn invalid_api_key_is_rejected_before_background_submission() {
         let directory = tempfile::tempdir().expect("temporary config directory should exist");
-        let store = SyncConnectionStore::new(directory.path().to_owned());
-        let secret_store = Arc::new(FakeSecretStore::empty());
-        let mut controller = SyncController::new(store, secret_store, || {});
+        let mut controller = SyncController::for_test(&directory);
 
-        let error = controller
-            .configure_connection(
-                LoopbackEndpoint::parse("http://127.0.0.1:8384").expect("endpoint should parse"),
-                "   ".to_owned(),
-            )
-            .expect_err("blank API key should be rejected");
-        assert!(matches!(error, SyncControllerError::InvalidApiKey));
+        let endpoint =
+            LoopbackEndpoint::parse("http://127.0.0.1:8384").expect("endpoint should parse");
+        for request in [
+            SyncRequest::Configure { endpoint: endpoint.clone(), api_key: "   ".into() },
+            SyncRequest::TestConnection { endpoint, api_key: String::new() },
+        ] {
+            let error = controller.submit(request).expect_err("blank API key should be rejected");
+            assert!(matches!(error, SyncControllerError::InvalidApiKey));
+            assert_eq!(controller.snapshot().last_request_id, None);
+        }
         controller.shutdown();
     }
 

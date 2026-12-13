@@ -1,16 +1,12 @@
 //! Button Widget — icon + optional text label.
 //! Icon and text are both optional; whichever is set gets drawn.
 
-use crate::core::interactive::{ControlPointer, PointerRelease, focus_on_press, paint_focus_ring};
+use super::pressable::{PressBehavior, PressMode, Pressable};
+use crate::core::interactive::paint_focus_ring;
 use crate::core::text_layout::UiTextLayout;
 use crate::core::widget::{ControlAction, WidgetId};
-use crate::core::{
-    AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, Event, EventCtx, LayoutCtx, MouseButton, PaintCtx, Rect,
-    Widget, WidgetAction,
-};
+use crate::core::{AccessibilityNode, AccessibilityRole, PaintCtx, Rect};
 use crate::widgets::icon::draw_icon;
-use std::any::Any;
 use std::sync::Arc;
 
 mod collection;
@@ -21,73 +17,56 @@ pub use collection::ButtonCollection;
 pub use metrics::ButtonMetrics;
 pub use style::{ButtonStyle, ButtonVisualState};
 
-pub struct Button {
-    id: WidgetId,
-    rect: Rect,
+pub type Button = Pressable<ButtonContent>;
+
+pub struct ButtonContent {
     icon: Option<String>,
     icon_size_logical: f32,
     text: Option<String>,
-    accessibility_label: Option<String>,
     style: ButtonStyle,
-    pointer: ControlPointer,
-    enabled: bool,
-    focused: bool,
     selected: bool,
 }
 
 impl Button {
     pub fn new(id: WidgetId, style: ButtonStyle) -> Self {
-        Self {
+        Self::with_content(
             id,
-            rect: Rect::ZERO,
-            icon: None,
-            icon_size_logical: crate::constants::BUTTON_SIZE,
-            text: None,
-            accessibility_label: None,
-            style,
-            pointer: ControlPointer::default(),
-            enabled: true,
-            focused: false,
-            selected: false,
-        }
+            ButtonContent {
+                icon: None,
+                icon_size_logical: crate::constants::BUTTON_SIZE,
+                text: None,
+                style,
+                selected: false,
+            },
+        )
     }
 
     pub fn set_icon(&mut self, name: Option<String>) {
-        self.icon = name;
+        self.content.icon = name;
     }
     pub fn set_text(&mut self, text: Option<String>) {
-        self.text = text;
-    }
-    pub fn set_accessibility_label(&mut self, label: Option<String>) {
-        self.accessibility_label = label;
+        self.content.text = text;
     }
     pub fn set_selected(&mut self, selected: bool) {
-        self.selected = selected;
+        self.content.selected = selected;
     }
     pub fn set_active(&mut self, active: bool) {
         self.set_selected(active);
     }
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.pointer = ControlPointer::default();
-            self.focused = false;
-        }
+    pub fn set_icon_size(&mut self, size: f32) {
+        self.content.icon_size_logical = size;
     }
-    pub fn set_icon_size(&mut self, sz: f32) {
-        self.icon_size_logical = sz;
-    }
-    pub fn set_style(&mut self, s: ButtonStyle) {
-        self.style = s;
+    pub fn set_style(&mut self, style: ButtonStyle) {
+        self.content.style = style;
     }
     pub fn rect(&self) -> Rect {
         self.rect
     }
 
     fn visual_state(&self) -> ButtonVisualState {
-        if !self.enabled {
+        if !self.is_enabled() {
             ButtonVisualState::Disabled
-        } else if self.selected {
+        } else if self.content.selected {
             ButtonVisualState::Selected
         } else if self.pointer.pressed.is_some() {
             ButtonVisualState::Pressed
@@ -99,27 +78,38 @@ impl Button {
     }
 }
 
-impl Widget for Button {
-    fn set_rect(&mut self, rect: Rect, _ctx: &mut LayoutCtx) {
-        self.rect = rect;
+impl PressBehavior for Button {
+    const ROLE: AccessibilityRole = AccessibilityRole::Button;
+    const MODE: PressMode = PressMode::Activate;
+
+    fn describe(&self, mut node: AccessibilityNode) -> AccessibilityNode {
+        if node.name.is_none() {
+            node.name = self.content.text.clone();
+        }
+        node.with_selected(self.content.selected)
     }
 
-    fn paint(&self, ctx: &mut PaintCtx) {
+    fn activate(&mut self) -> ControlAction {
+        ControlAction::Activated { id: self.id }
+    }
+
+    fn render(&self, ctx: &mut PaintCtx) {
+        let content = &self.content;
         let dpi = ctx.dpi;
-        let corner_radius = self.style.corner_radius_logical * dpi;
-        let fg = self.style.paint(ctx, self.rect, self.visual_state());
-        let font_size = self.style.font_size_logical * dpi;
-        let icon_size = self.icon_size_logical * dpi;
-        let pad_x = self.style.pad_x_logical * dpi;
-        if self.focused && self.enabled {
+        let corner_radius = content.style.corner_radius_logical * dpi;
+        let fg = content.style.paint(ctx, self.rect, self.visual_state());
+        let font_size = content.style.font_size_logical * dpi;
+        let icon_size = content.icon_size_logical * dpi;
+        let pad_x = content.style.pad_x_logical * dpi;
+        if self.focused() {
             paint_focus_ring(ctx, self.rect, corner_radius);
         }
 
         let icon_gap = ButtonMetrics::ICON_GAP * dpi;
         let mut cursor_x = self.rect.x + pad_x;
 
-        if let Some(ref icon_name) = self.icon {
-            if self.text.is_none() {
+        if let Some(ref icon_name) = content.icon {
+            if content.text.is_none() {
                 cursor_x = self.rect.x + (self.rect.w - icon_size) * 0.5;
             }
             let icon_y = self.rect.y + (self.rect.h - icon_size) * 0.5;
@@ -127,7 +117,7 @@ impl Widget for Button {
             cursor_x += icon_size + icon_gap;
         }
 
-        if let Some(ref text) = self.text {
+        if let Some(ref text) = content.text {
             let baseline = self.rect.y + self.rect.h * 0.5 + font_size * 0.35;
             if let Some(ref mut shaper) = ctx.shaper {
                 let layout = UiTextLayout::new(
@@ -140,7 +130,7 @@ impl Widget for Button {
                     shaper,
                 );
                 if let Some(layout) = layout {
-                    let text_x = if self.icon.is_some() {
+                    let text_x = if content.icon.is_some() {
                         cursor_x
                     } else {
                         self.rect.x + (self.rect.w - layout.shaped.width) * 0.5
@@ -150,117 +140,12 @@ impl Widget for Button {
             }
         }
     }
-
-    fn hit(&self, px: f32, py: f32) -> bool {
-        self.rect.contains(px, py)
-    }
-
-    fn id(&self) -> Option<WidgetId> {
-        Some(self.id)
-    }
-
-    fn is_focusable(&self) -> bool {
-        self.enabled
-    }
-
-    fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.focused = self.enabled && focused_id == Some(self.id);
-    }
-
-    fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let mut node = AccessibilityNode::new(
-            AccessibilityId::from(self.id),
-            AccessibilityRole::Button,
-            ctx.screen_bounds(self.rect),
-        )
-        .with_disabled(!self.enabled)
-        .with_focused(self.focused)
-        .with_selected(self.selected);
-        if let Some(name) = self.accessibility_label.as_ref().or(self.text.as_ref()) {
-            node = node.with_name(name.clone());
-        }
-        if self.enabled {
-            node = node
-                .with_action(AccessibilityAction::Focus)
-                .with_action(AccessibilityAction::Activate);
-        }
-        Some(node)
-    }
-
-    fn on_accessibility_action(
-        &mut self,
-        request: &AccessibilityActionRequest,
-    ) -> Option<WidgetAction> {
-        if !self.enabled || request.target != AccessibilityId::from(self.id) {
-            return None;
-        }
-        match request.action {
-            AccessibilityAction::Focus => {
-                Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
-            }
-            AccessibilityAction::Activate => {
-                Some(WidgetAction::Control(ControlAction::Activated { id: self.id }))
-            }
-            _ => None,
-        }
-    }
-
-    fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        if !self.enabled {
-            return None;
-        }
-        match ev {
-            Event::MouseMove { px, py } => self
-                .pointer
-                .update_hover(self.rect.contains(*px, *py).then_some(()), ctx)
-                .then_some(WidgetAction::Consumed),
-            Event::PointerLeave => self.pointer.leave(),
-            Event::MouseDown { px, py, button: MouseButton::Left }
-                if self.rect.contains(*px, *py) =>
-            {
-                self.pointer.pressed = Some(());
-                Some(focus_on_press(self.id, self.focused))
-            }
-            Event::MouseUp { px, py, button: MouseButton::Left } => {
-                match self.pointer.release_at(self.rect.contains(*px, *py).then_some(())) {
-                    PointerRelease::Activated(()) => {
-                        Some(WidgetAction::Control(ControlAction::Activated { id: self.id }))
-                    }
-                    PointerRelease::Cancelled => Some(WidgetAction::Consumed),
-                    PointerRelease::Uncaptured => None,
-                }
-            }
-            Event::InteractionCancel => self.pointer.cancel(),
-            Event::KeyDown(key, modifiers)
-                if self.enabled
-                    && self.focused
-                    && *modifiers == crate::core::Modifiers::NONE
-                    && matches!(
-                        key,
-                        crate::core::KeyCode::Enter | crate::core::KeyCode::Char(' ')
-                    ) =>
-            {
-                Some(WidgetAction::Control(ControlAction::Activated { id: self.id }))
-            }
-            _ => None,
-        }
-    }
-
-    fn is_capturing(&self) -> bool {
-        self.pointer.pressed.is_some()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{Event, EventCtx, MouseButton, Widget, WidgetAction};
 
     use crate::core::measure::NoopMeasure;
     use crate::core::paint::{DrawCmd, DrawList};
@@ -295,6 +180,41 @@ mod tests {
 
     fn make_button(id: WidgetId) -> Button {
         make_button_with_rect(id, Rect::new(0.0, 0.0, 100.0, 28.0))
+    }
+
+    #[test]
+    fn buttons_and_toggles_keep_distinct_keyboard_and_release_rules() {
+        use crate::widgets::{checkbox::Checkbox, switch::Switch};
+        let theme = crate::theme::test_theme();
+        let mut measure = NoopMeasure;
+        let mut layout =
+            LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 };
+        let id = WidgetId(93);
+        let mut button = make_button(id);
+        let mut checkbox = Checkbox::new(id, false);
+        let mut switch = Switch::new(id, false);
+        let controls: [&mut dyn Widget; 3] = [&mut button, &mut checkbox, &mut switch];
+        for control in controls {
+            let is_button = control.as_any().is::<Button>();
+            control.set_rect(Rect::new(0.0, 0.0, 20.0, 20.0), &mut layout);
+            control.set_keyboard_focus(Some(id));
+            let mut ctx = EventCtx::new(&theme, 1.0);
+            let enter = Event::KeyDown(KeyCode::Enter, Modifiers::NONE);
+            assert_eq!(
+                control.on_event(&enter, &mut ctx),
+                is_button.then_some(WidgetAction::Control(ControlAction::Activated { id }))
+            );
+            let down = Event::MouseDown { px: 10.0, py: 10.0, button: MouseButton::Left };
+            let outside = Event::MouseUp { px: 30.0, py: 10.0, button: MouseButton::Left };
+            assert_eq!(control.on_event(&down, &mut ctx), Some(WidgetAction::Consumed));
+            assert_eq!(ctx.cursor_hint.is_some(), !is_button);
+            assert_eq!(
+                control.on_event(&outside, &mut ctx),
+                is_button.then_some(WidgetAction::Consumed)
+            );
+            assert!(!control.is_capturing());
+        }
+        assert!(!checkbox.checked() && !switch.checked());
     }
 
     fn mouse_down(button: &mut Button, px: f32, py: f32) -> Option<WidgetAction> {
@@ -348,12 +268,12 @@ mod tests {
         button.set_selected(true);
         mouse_down(&mut button, 10.0, 10.0);
         assert_eq!(
-            button.style.background_color(button.visual_state(), 1.0),
-            button.style.selected_background
+            button.content.style.background_color(button.visual_state(), 1.0),
+            button.content.style.selected_background
         );
         assert_eq!(
-            button.style.foreground_color(button.visual_state(), 1.0),
-            button.style.selected_foreground
+            button.content.style.foreground_color(button.visual_state(), 1.0),
+            button.content.style.selected_foreground
         );
     }
 

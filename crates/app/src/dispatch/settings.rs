@@ -4,6 +4,8 @@ use crate::app::App;
 use crate::app_effect::AppEffect;
 use crate::dispatch::chrome::SettingsDispatchAction;
 #[cfg(feature = "sync")]
+use crate::sync_controller::{LibraryCommand, SyncControllerError, SyncRequest, find_invitation};
+#[cfg(feature = "sync")]
 use crate::sync_settings_types::SyncSettingsAction;
 #[cfg(feature = "sync")]
 use textora_sync::{DeviceId, LoopbackEndpoint, RemoteDeviceSpec, StaticSyncAddress};
@@ -56,12 +58,10 @@ fn parse_sync_remote_device(
 }
 
 #[cfg(feature = "sync")]
-fn sync_controller_error_notice(
-    error: &crate::sync_controller::SyncControllerError,
-) -> &'static str {
+fn sync_controller_error_notice(error: SyncControllerError) -> &'static str {
     match error {
-        crate::sync_controller::SyncControllerError::InvalidApiKey => SYNC_INVALID_API_KEY_NOTICE,
-        crate::sync_controller::SyncControllerError::WorkerUnavailable => "同步服务暂不可用",
+        SyncControllerError::InvalidApiKey => SYNC_INVALID_API_KEY_NOTICE,
+        SyncControllerError::WorkerUnavailable => "同步服务暂不可用",
     }
 }
 
@@ -127,145 +127,86 @@ impl App {
         action: SyncSettingsAction,
         pick_folder: &mut dyn FnMut() -> Option<std::path::PathBuf>,
     ) -> AppEffect {
-        match action {
-            SyncSettingsAction::TestConnection { endpoint, api_key } => {
-                let endpoint = match parse_sync_endpoint(&endpoint) {
-                    Ok(endpoint) => endpoint,
-                    Err(message) => return self.report_sync_settings_error(message),
-                };
-                let api_key = api_key.expose().to_owned();
-                let result = self
-                    .sync_controller_mut()
-                    .map(|controller| controller.test_connection(endpoint, api_key))
-                    .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
-                self.finish_sync_controller_action(result)
+        self.submit_sync_settings_action(action, pick_folder).unwrap_or_else(|message| {
+            if let Some(controller) = self.sync_controller_mut() {
+                controller.push_local_error(message.to_owned());
+            } else {
+                eprintln!("[sync] {message}");
             }
-            SyncSettingsAction::ConfigureConnection { endpoint, api_key } => {
-                let endpoint = match parse_sync_endpoint(&endpoint) {
-                    Ok(endpoint) => endpoint,
-                    Err(message) => return self.report_sync_settings_error(message),
-                };
-                let api_key = api_key.expose().to_owned();
-                let result = self
-                    .sync_controller_mut()
-                    .map(|controller| controller.configure_connection(endpoint, api_key))
-                    .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
-                self.finish_sync_controller_action(result)
-            }
-            SyncSettingsAction::PublishLibrary {
-                remote_device_id,
-                remote_name,
-                remote_addresses,
-            } => {
-                let Some(root) = pick_folder() else {
-                    return AppEffect::NONE;
-                };
-                let remote = match parse_sync_remote_device(
+            AppEffect::REDRAW
+        })
+    }
+
+    #[cfg(feature = "sync")]
+    fn submit_sync_settings_action(
+        &mut self,
+        action: SyncSettingsAction,
+        pick_folder: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<AppEffect, &'static str> {
+        use LibraryCommand::*;
+        use SyncRequest::Library;
+        use SyncSettingsAction::*;
+
+        let request = match action {
+            TestConnection { endpoint, api_key } => SyncRequest::TestConnection {
+                endpoint: parse_sync_endpoint(&endpoint)?,
+                api_key: api_key.expose().to_owned(),
+            },
+            ConfigureConnection { endpoint, api_key } => SyncRequest::Configure {
+                endpoint: parse_sync_endpoint(&endpoint)?,
+                api_key: api_key.expose().to_owned(),
+            },
+            PublishLibrary { remote_device_id, remote_name, remote_addresses } => {
+                let Some(root) = pick_folder() else { return Ok(AppEffect::NONE) };
+                let remote = parse_sync_remote_device(
                     remote_device_id,
                     remote_name,
                     remote_addresses.join(","),
-                ) {
-                    Ok(remote) => remote,
-                    Err(message) => return self.report_sync_settings_error(message),
-                };
-                let result = self
-                    .sync_controller_mut()
-                    .map(|controller| controller.publish_library(root, remote))
-                    .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
-                self.finish_sync_controller_action(result)
+                )?;
+                Library(Publish { root, remote })
             }
-            SyncSettingsAction::AcceptRemoteLibrary { folder_id, offered_by } => {
-                let invitation = self.sync_controller().and_then(|controller| {
-                    crate::sync_controller::find_invitation(
-                        &controller.snapshot().pending_folders,
-                        &folder_id,
-                        &offered_by,
-                    )
+            AcceptRemoteLibrary { folder_id, offered_by } => {
+                let invitation = self
+                    .sync_controller()
+                    .and_then(|controller| {
+                        find_invitation(
+                            &controller.snapshot().pending_folders,
+                            &folder_id,
+                            &offered_by,
+                        )
+                    })
                     .cloned()
-                });
-                let Some(invitation) = invitation else {
-                    return self.report_sync_settings_error(SYNC_PENDING_FOLDER_NOT_FOUND_NOTICE);
-                };
-                let Some(empty_root) = pick_folder() else {
-                    return AppEffect::NONE;
-                };
-                let result = self
-                    .sync_controller_mut()
-                    .map(|controller| controller.accept_remote_library(invitation, empty_root))
-                    .unwrap_or(Err(crate::sync_controller::SyncControllerError::WorkerUnavailable));
-                self.finish_sync_controller_action(result)
+                    .ok_or(SYNC_PENDING_FOLDER_NOT_FOUND_NOTICE)?;
+                let Some(empty_root) = pick_folder() else { return Ok(AppEffect::NONE) };
+                Library(Accept { invitation, empty_root })
             }
-            SyncSettingsAction::ScanLibrary { library_id } => self
-                .dispatch_library_controller_action(
-                    library_id,
-                    crate::sync_controller::SyncController::scan_library,
-                ),
-            SyncSettingsAction::SetLibraryPaused { library_id, paused } => self
-                .dispatch_library_controller_action(library_id, |controller, id| {
-                    controller.pause_library(id, paused)
-                }),
-            SyncSettingsAction::RepairLibrary { library_id } => self
-                .dispatch_library_controller_action(
-                    library_id,
-                    crate::sync_controller::SyncController::repair_library,
-                ),
-            SyncSettingsAction::RemoveLibraryMapping { library_id } => self
-                .dispatch_library_controller_action(
-                    library_id,
-                    crate::sync_controller::SyncController::remove_library_mapping,
-                ),
-            SyncSettingsAction::UnregisterLibrary { library_id } => self
-                .dispatch_library_controller_action(
-                    library_id,
-                    crate::sync_controller::SyncController::unregister_library,
-                ),
-        }
-    }
-
-    #[cfg(feature = "sync")]
-    fn dispatch_library_controller_action(
-        &mut self,
-        library_id: String,
-        operation: impl FnOnce(
-            &mut crate::sync_controller::SyncController,
-            String,
-        ) -> Result<
-            crate::sync_controller::RequestId,
-            crate::sync_controller::SyncControllerError,
-        >,
-    ) -> AppEffect {
-        let Some(controller) = self.sync_controller_mut() else {
-            return self.report_sync_settings_error(SYNC_LIBRARY_NOT_FOUND_NOTICE);
+            ScanLibrary { library_id } => Library(Scan(self.validated_library_id(library_id)?)),
+            SetLibraryPaused { library_id, paused } => {
+                Library(Pause { library_id: self.validated_library_id(library_id)?, paused })
+            }
+            RepairLibrary { library_id } => Library(Repair(self.validated_library_id(library_id)?)),
+            RemoveLibraryMapping { library_id } => {
+                Library(RemoveMapping(self.validated_library_id(library_id)?))
+            }
+            UnregisterLibrary { library_id } => {
+                Library(Unregister(self.validated_library_id(library_id)?))
+            }
         };
-        if !controller.snapshot().libraries.iter().any(|library| library.library_id == library_id) {
-            return self.report_sync_settings_error(SYNC_LIBRARY_NOT_FOUND_NOTICE);
-        }
-        let result = operation(controller, library_id);
-        self.finish_sync_controller_action(result)
+        self.sync_controller_mut()
+            .ok_or(SyncControllerError::WorkerUnavailable)
+            .and_then(|controller| controller.submit(request))
+            .map(|_| AppEffect::REDRAW)
+            .map_err(sync_controller_error_notice)
     }
 
     #[cfg(feature = "sync")]
-    fn finish_sync_controller_action(
-        &mut self,
-        result: Result<
-            crate::sync_controller::RequestId,
-            crate::sync_controller::SyncControllerError,
-        >,
-    ) -> AppEffect {
-        match result {
-            Ok(_) => AppEffect::REDRAW,
-            Err(error) => self.report_sync_settings_error(sync_controller_error_notice(&error)),
-        }
-    }
-
-    #[cfg(feature = "sync")]
-    fn report_sync_settings_error(&mut self, message: &'static str) -> AppEffect {
-        if let Some(controller) = self.sync_controller_mut() {
-            controller.push_local_error(message.to_owned());
-        } else {
-            eprintln!("[sync] {message}");
-        }
-        AppEffect::REDRAW
+    fn validated_library_id(&self, id: String) -> Result<String, &'static str> {
+        self.sync_controller()
+            .filter(|controller| {
+                controller.snapshot().libraries.iter().any(|library| library.library_id == id)
+            })
+            .map(|_| id)
+            .ok_or(SYNC_LIBRARY_NOT_FOUND_NOTICE)
     }
 }
 
@@ -354,6 +295,40 @@ mod tests {
 
         let effect = app.reduce_action(AppAction::Sync(sync_action), None);
         assert!(effect.redraw);
+    }
+
+    #[test]
+    #[cfg(feature = "sync")]
+    fn stale_sync_actions_do_not_prompt_or_submit_commands() {
+        use crate::sync_controller::{SyncController, SyncNotice};
+        let directory = tempfile::tempdir().expect("empty connection directory");
+        let mut app = App::new(None);
+        app.set_sync_controller(SyncController::for_test(&directory));
+        let missing = || "missing".to_owned();
+        for action in [
+            SyncSettingsAction::ScanLibrary { library_id: missing() },
+            SyncSettingsAction::SetLibraryPaused { library_id: missing(), paused: true },
+            SyncSettingsAction::RepairLibrary { library_id: missing() },
+            SyncSettingsAction::RemoveLibraryMapping { library_id: missing() },
+            SyncSettingsAction::UnregisterLibrary { library_id: missing() },
+            SyncSettingsAction::AcceptRemoteLibrary { folder_id: missing(), offered_by: missing() },
+        ] {
+            let message = if matches!(action, SyncSettingsAction::AcceptRemoteLibrary { .. }) {
+                SYNC_PENDING_FOLDER_NOT_FOUND_NOTICE
+            } else {
+                SYNC_LIBRARY_NOT_FOUND_NOTICE
+            };
+            let effect = app.dispatch_sync_settings_action_with_folder_picker(action, &mut || {
+                panic!("stale selection")
+            });
+            assert_eq!(effect, AppEffect::REDRAW);
+            let controller = app.sync_controller_mut().expect("installed controller");
+            assert_eq!(controller.snapshot().last_request_id, None);
+            assert_eq!(
+                controller.drain_notices(),
+                [SyncNotice::LocalError { message: message.into() }]
+            );
+        }
     }
 
     #[test]

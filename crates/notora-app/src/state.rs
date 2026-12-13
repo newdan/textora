@@ -9,6 +9,7 @@ use notora_core::{
     NavigationScope, NoteEditorMetadata, TagSummary, TagWithActiveNoteCount,
 };
 use serde::{Deserialize, Serialize};
+use textora_encryption::EncryptionPassword;
 use ui::core::widget::SensitiveText;
 
 use crate::action::{
@@ -144,66 +145,109 @@ pub enum WorkspaceTransitionState {
     },
 }
 
-/// 加密笔记创建中的唯一敏感草稿；离开弹窗时整体销毁。
+pub type EncryptedNoteCreationState = PasswordFlow<NoteCreationTarget, true>;
+pub type EncryptedConflictCopyState = PasswordFlow<ConflictCopyTarget, true>;
+pub type EncryptedNoteUnlockState = PasswordFlow<UnlockTarget, false>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictCopyTarget {
+    identity: DocumentIdentity,
+    pub(crate) target_path: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlockTarget {
+    pub(crate) request: DocumentLoadRequest,
+    pub(crate) title: String,
+}
+
+/// 敏感草稿仅在编辑阶段存在。等待后台结果时只保留目标和提交代次。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum EncryptedNoteCreationState {
+pub enum PasswordFlow<T, const CONFIRM: bool> {
     #[default]
     Inactive,
     Editing {
-        target: NoteCreationTarget,
-        password: SensitiveText,
-        confirmation: SensitiveText,
-        error_message: Option<String>,
-        failure_generation: u64,
-        next_generation: u64,
+        target: T,
+        draft: PasswordDraft,
     },
     Submitting {
-        target: NoteCreationTarget,
+        target: T,
         generation: u64,
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum EncryptedNoteUnlockState {
-    #[default]
-    Inactive,
-    Editing {
-        request: DocumentLoadRequest,
-        title: String,
-        metadata: NoteEditorMetadata,
-        tags: Vec<TagSummary>,
-        password: SensitiveText,
-        error_message: Option<String>,
-        failure_generation: u64,
-        next_generation: u64,
-    },
-    Submitting {
-        request: DocumentLoadRequest,
-        title: String,
-        metadata: NoteEditorMetadata,
-        tags: Vec<TagSummary>,
-        generation: u64,
-    },
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasswordDraft {
+    pub(crate) password: SensitiveText,
+    pub(crate) confirmation: Option<SensitiveText>,
+    pub(crate) error_message: Option<String>,
+    pub(crate) failure_generation: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum EncryptedConflictCopyState {
-    #[default]
-    Inactive,
-    Editing {
-        identity: DocumentIdentity,
-        target_path: std::path::PathBuf,
-        password: SensitiveText,
-        confirmation: SensitiveText,
-        error_message: Option<String>,
-        failure_generation: u64,
-        next_generation: u64,
-    },
-    Submitting {
-        identity: DocumentIdentity,
-        target_path: std::path::PathBuf,
-        generation: u64,
-    },
+impl PasswordDraft {
+    fn validate(&self) -> Result<EncryptionPassword, String> {
+        let minimum = EncryptionPassword::MINIMUM_CHARACTERS;
+        if self.password.expose().chars().count() < minimum {
+            return Err(format!("密码至少需要 {minimum} 个字符"));
+        }
+        if self.confirmation.as_ref().is_some_and(|value| value != &self.password) {
+            return Err("两次输入的密码不一致".into());
+        }
+        EncryptionPassword::new(self.password.expose().to_owned())
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl<T, const CONFIRM: bool> PasswordFlow<T, CONFIRM> {
+    fn editing(target: T, failure_generation: u64, error_message: Option<String>) -> Self {
+        let draft = PasswordDraft {
+            password: SensitiveText::new(String::new()),
+            confirmation: CONFIRM.then(|| SensitiveText::new(String::new())),
+            error_message,
+            failure_generation,
+        };
+        Self::Editing { target, draft }
+    }
+
+    fn draft_mut(&mut self) -> Option<&mut PasswordDraft> {
+        match self {
+            Self::Editing { draft, .. } => Some(draft),
+            _ => None,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        build: impl FnOnce(&T, EncryptionPassword, u64) -> NotoraEffect,
+    ) -> Vec<NotoraEffect> {
+        let previous = std::mem::take(self);
+        let Self::Editing { target, mut draft } = previous else {
+            *self = previous;
+            return vec![NotoraEffect::Redraw];
+        };
+        let password = match draft.validate() {
+            Ok(password) => password,
+            Err(message) => {
+                draft.error_message = Some(message);
+                *self = Self::Editing { target, draft };
+                return vec![NotoraEffect::Redraw];
+            }
+        };
+        let generation = draft.failure_generation.wrapping_add(1);
+        let effect = build(&target, password, generation);
+        *self = Self::Submitting { target, generation };
+        vec![effect, NotoraEffect::Redraw]
+    }
+
+    fn fail(&mut self, message: &str) -> bool {
+        let previous = std::mem::take(self);
+        let Self::Submitting { target, generation } = previous else {
+            *self = previous;
+            return false;
+        };
+        *self = Self::editing(target, generation, Some(message.to_owned()));
+        true
+    }
 }
 
 /// 只包含产品导航、选择和卡片查询状态；编辑会话保留在 EditorRuntime。
@@ -494,46 +538,21 @@ impl NotoraState {
             return vec![NotoraEffect::Redraw];
         };
         self.library.last_command_error = None;
-        self.encrypted_note_creation = EncryptedNoteCreationState::Editing {
-            target,
-            password: SensitiveText::new(String::new()),
-            confirmation: SensitiveText::new(String::new()),
-            error_message: None,
-            failure_generation: 0,
-            next_generation: 1,
-        };
+        self.encrypted_note_creation = EncryptedNoteCreationState::editing(target, 0, None);
         self.layout.overlay = OverlayState::EncryptedNoteDialog;
         self.layout.focus_target = FocusTarget::Overlay;
         vec![NotoraEffect::Redraw]
     }
 
     fn update_encrypted_note_password(&mut self, password: SensitiveText) -> Vec<NotoraEffect> {
-        if let EncryptedNoteCreationState::Editing {
-            password: current_password,
-            error_message,
-            ..
-        } = &mut self.encrypted_note_creation
+        if let Some(draft) = self
+            .encrypted_note_creation
+            .draft_mut()
+            .or_else(|| self.encrypted_note_unlock.draft_mut())
+            .or_else(|| self.encrypted_conflict_copy.draft_mut())
         {
-            *current_password = password;
-            *error_message = None;
-            return vec![NotoraEffect::Redraw];
-        }
-        if let EncryptedNoteUnlockState::Editing {
-            password: current_password, error_message, ..
-        } = &mut self.encrypted_note_unlock
-        {
-            *current_password = password;
-            *error_message = None;
-            return vec![NotoraEffect::Redraw];
-        }
-        if let EncryptedConflictCopyState::Editing {
-            password: current_password,
-            error_message,
-            ..
-        } = &mut self.encrypted_conflict_copy
-        {
-            *current_password = password;
-            *error_message = None;
+            draft.password = password;
+            draft.error_message = None;
         }
         vec![NotoraEffect::Redraw]
     }
@@ -542,147 +561,48 @@ impl NotoraState {
         &mut self,
         confirmation: SensitiveText,
     ) -> Vec<NotoraEffect> {
-        if let EncryptedNoteCreationState::Editing {
-            confirmation: current_confirmation,
-            error_message,
-            ..
-        } = &mut self.encrypted_note_creation
+        if let Some(draft) = self
+            .encrypted_note_creation
+            .draft_mut()
+            .or_else(|| self.encrypted_conflict_copy.draft_mut())
         {
-            *current_confirmation = confirmation;
-            *error_message = None;
-            return vec![NotoraEffect::Redraw];
-        }
-        if let EncryptedConflictCopyState::Editing {
-            confirmation: current_confirmation,
-            error_message,
-            ..
-        } = &mut self.encrypted_conflict_copy
-        {
-            *current_confirmation = confirmation;
-            *error_message = None;
+            draft.confirmation = Some(confirmation);
+            draft.error_message = None;
         }
         vec![NotoraEffect::Redraw]
     }
 
-    fn submit_encrypted_note_creation(&mut self) -> Vec<NotoraEffect> {
-        let EncryptedNoteCreationState::Editing {
-            target,
-            password,
-            confirmation,
-            failure_generation,
-            next_generation,
-            ..
-        } = std::mem::take(&mut self.encrypted_note_creation)
-        else {
-            return vec![NotoraEffect::Redraw];
-        };
-        let validation_error = validate_password_confirmation(&password, &confirmation);
-        if let Some(error_message) = validation_error {
-            self.encrypted_note_creation = EncryptedNoteCreationState::Editing {
-                target,
-                password,
-                confirmation,
-                error_message: Some(error_message),
-                failure_generation,
-                next_generation,
-            };
-            return vec![NotoraEffect::Redraw];
-        }
-        let encryption_password =
-            match textora_encryption::EncryptionPassword::new(password.expose().to_owned()) {
-                Ok(password) => password,
-                Err(error) => {
-                    self.encrypted_note_creation = EncryptedNoteCreationState::Editing {
-                        target,
-                        password,
-                        confirmation,
-                        error_message: Some(error.to_string()),
-                        failure_generation,
-                        next_generation,
-                    };
-                    return vec![NotoraEffect::Redraw];
-                }
-            };
-        self.encrypted_note_creation = EncryptedNoteCreationState::Submitting {
-            target: target.clone(),
-            generation: next_generation,
-        };
-        vec![
-            NotoraEffect::ExecuteNoteCommand(
-                notora_core::note_command::NoteCommand::CreateConfigured(
+    fn submit_encrypted_note_dialog(&mut self) -> Vec<NotoraEffect> {
+        if matches!(self.encrypted_note_creation, PasswordFlow::Editing { .. }) {
+            return self.encrypted_note_creation.submit(|target, password, _| {
+                NotoraEffect::ExecuteNoteCommand(notora_core::NoteCommand::CreateConfigured(
                     notora_core::ConfiguredCreateNoteRequest {
                         kind: DocumentKind::Markdown,
-                        target_directory: target.directory,
-                        storage: notora_core::CreateNoteStorage::encrypted(encryption_password),
+                        target_directory: target.directory.clone(),
+                        storage: notora_core::CreateNoteStorage::encrypted(password),
                     },
-                ),
-            ),
-            NotoraEffect::Redraw,
-        ]
-    }
-
-    fn fail_encrypted_note_creation(&mut self, message: String) -> bool {
-        let EncryptedNoteCreationState::Submitting { target, generation } =
-            std::mem::take(&mut self.encrypted_note_creation)
-        else {
-            return false;
-        };
-        self.encrypted_note_creation = EncryptedNoteCreationState::Editing {
-            target,
-            password: SensitiveText::new(String::new()),
-            confirmation: SensitiveText::new(String::new()),
-            error_message: Some(message),
-            failure_generation: generation,
-            next_generation: generation.wrapping_add(1),
-        };
-        true
-    }
-
-    fn fail_encrypted_note_unlock(&mut self, message: String) -> bool {
-        let EncryptedNoteUnlockState::Submitting { request, title, metadata, tags, generation } =
-            std::mem::take(&mut self.encrypted_note_unlock)
-        else {
-            return false;
-        };
-        self.encrypted_note_unlock = EncryptedNoteUnlockState::Editing {
-            request,
-            title,
-            metadata,
-            tags,
-            password: SensitiveText::new(String::new()),
-            error_message: Some(message),
-            failure_generation: generation,
-            next_generation: generation.wrapping_add(1),
-        };
-        true
-    }
-
-    fn fail_encrypted_conflict_copy(&mut self, message: String) -> bool {
-        let EncryptedConflictCopyState::Submitting { identity, target_path, generation } =
-            std::mem::take(&mut self.encrypted_conflict_copy)
-        else {
-            return false;
-        };
-        self.encrypted_conflict_copy = EncryptedConflictCopyState::Editing {
-            identity,
-            target_path,
-            password: SensitiveText::new(String::new()),
-            confirmation: SensitiveText::new(String::new()),
-            error_message: Some(message),
-            failure_generation: generation,
-            next_generation: generation.wrapping_add(1),
-        };
-        true
-    }
-
-    fn submit_encrypted_note_dialog(&mut self) -> Vec<NotoraEffect> {
-        if matches!(self.encrypted_note_creation, EncryptedNoteCreationState::Editing { .. }) {
-            return self.submit_encrypted_note_creation();
+                ))
+            });
         }
-        if matches!(self.encrypted_conflict_copy, EncryptedConflictCopyState::Editing { .. }) {
-            return self.submit_encrypted_conflict_copy();
+        if matches!(self.encrypted_conflict_copy, PasswordFlow::Editing { .. }) {
+            return self.encrypted_conflict_copy.submit(|target, password, generation| {
+                NotoraEffect::SaveEncryptedConflictCopy(
+                    crate::action::EncryptedConflictCopyRequest {
+                        identity: target.identity,
+                        target_path: target.target_path.clone(),
+                        password: std::sync::Arc::new(password),
+                        generation,
+                    },
+                )
+            });
         }
-        self.submit_encrypted_note_unlock()
+        self.encrypted_note_unlock.submit(|target, password, generation| {
+            NotoraEffect::UnlockEncryptedNote(EncryptedNoteUnlockRequest {
+                request: target.request,
+                password: std::sync::Arc::new(password),
+                generation,
+            })
+        })
     }
 
     fn require_encrypted_conflict_copy(
@@ -693,81 +613,13 @@ impl NotoraState {
         if self.library.save_conflict.map(|conflict| conflict.identity) != Some(identity) {
             return vec![NotoraEffect::Redraw];
         }
-        self.encrypted_conflict_copy = EncryptedConflictCopyState::Editing {
-            identity,
-            target_path,
-            password: SensitiveText::new(String::new()),
-            confirmation: SensitiveText::new(String::new()),
-            error_message: None,
-            failure_generation: 0,
-            next_generation: 1,
-        };
+        self.encrypted_conflict_copy = EncryptedConflictCopyState::editing(
+            ConflictCopyTarget { identity, target_path },
+            0,
+            None,
+        );
         self.layout.overlay = OverlayState::EncryptedNoteDialog;
         self.layout.focus_target = FocusTarget::Overlay;
-        vec![NotoraEffect::Redraw]
-    }
-
-    fn submit_encrypted_conflict_copy(&mut self) -> Vec<NotoraEffect> {
-        let EncryptedConflictCopyState::Editing {
-            identity,
-            target_path,
-            password,
-            confirmation,
-            failure_generation,
-            next_generation,
-            ..
-        } = std::mem::take(&mut self.encrypted_conflict_copy)
-        else {
-            return vec![NotoraEffect::Redraw];
-        };
-        let validation_error = validate_password_confirmation(&password, &confirmation);
-        let Ok(encryption_password) =
-            textora_encryption::EncryptionPassword::new(password.expose().to_owned())
-        else {
-            return self.restore_invalid_conflict_copy(EncryptedConflictCopyState::Editing {
-                identity,
-                target_path,
-                password,
-                confirmation,
-                error_message: Some(
-                    validation_error.unwrap_or_else(|| "密码不符合要求".to_owned()),
-                ),
-                failure_generation,
-                next_generation,
-            });
-        };
-        if let Some(message) = validation_error {
-            return self.restore_invalid_conflict_copy(EncryptedConflictCopyState::Editing {
-                identity,
-                target_path,
-                password,
-                confirmation,
-                error_message: Some(message),
-                failure_generation,
-                next_generation,
-            });
-        }
-        self.encrypted_conflict_copy = EncryptedConflictCopyState::Submitting {
-            identity,
-            target_path: target_path.clone(),
-            generation: next_generation,
-        };
-        vec![
-            NotoraEffect::SaveEncryptedConflictCopy(crate::action::EncryptedConflictCopyRequest {
-                identity,
-                target_path,
-                password: std::sync::Arc::new(encryption_password),
-                generation: next_generation,
-            }),
-            NotoraEffect::Redraw,
-        ]
-    }
-
-    fn restore_invalid_conflict_copy(
-        &mut self,
-        editing: EncryptedConflictCopyState,
-    ) -> Vec<NotoraEffect> {
-        self.encrypted_conflict_copy = editing;
         vec![NotoraEffect::Redraw]
     }
 
@@ -784,83 +636,14 @@ impl NotoraState {
         self.library.active_editor_metadata = Some(ActiveEditorMetadata {
             identity: request.identity,
             selection_generation: request.selection_generation,
-            metadata: metadata.clone(),
-            tags: tags.clone(),
-        });
-        self.encrypted_note_unlock = EncryptedNoteUnlockState::Editing {
-            request,
-            title,
             metadata,
             tags,
-            password: SensitiveText::new(String::new()),
-            error_message: None,
-            failure_generation: 0,
-            next_generation: 1,
-        };
+        });
+        self.encrypted_note_unlock =
+            EncryptedNoteUnlockState::editing(UnlockTarget { request, title }, 0, None);
         self.layout.overlay = OverlayState::None;
         self.layout.focus_target = FocusTarget::Editor;
         vec![NotoraEffect::Redraw]
-    }
-
-    fn submit_encrypted_note_unlock(&mut self) -> Vec<NotoraEffect> {
-        let EncryptedNoteUnlockState::Editing {
-            request,
-            title,
-            metadata,
-            tags,
-            password,
-            failure_generation,
-            next_generation,
-            ..
-        } = std::mem::take(&mut self.encrypted_note_unlock)
-        else {
-            return vec![NotoraEffect::Redraw];
-        };
-        if let Some(error_message) = validate_password_minimum(&password) {
-            self.encrypted_note_unlock = EncryptedNoteUnlockState::Editing {
-                request,
-                title,
-                metadata,
-                tags,
-                password,
-                error_message: Some(error_message),
-                failure_generation,
-                next_generation,
-            };
-            return vec![NotoraEffect::Redraw];
-        }
-        let encryption_password =
-            match textora_encryption::EncryptionPassword::new(password.expose().to_owned()) {
-                Ok(password) => password,
-                Err(error) => {
-                    self.encrypted_note_unlock = EncryptedNoteUnlockState::Editing {
-                        request,
-                        title,
-                        metadata,
-                        tags,
-                        password,
-                        error_message: Some(error.to_string()),
-                        failure_generation,
-                        next_generation,
-                    };
-                    return vec![NotoraEffect::Redraw];
-                }
-            };
-        self.encrypted_note_unlock = EncryptedNoteUnlockState::Submitting {
-            request,
-            title,
-            metadata,
-            tags,
-            generation: next_generation,
-        };
-        vec![
-            NotoraEffect::UnlockEncryptedNote(EncryptedNoteUnlockRequest {
-                request,
-                password: std::sync::Arc::new(encryption_password),
-                generation: next_generation,
-            }),
-            NotoraEffect::Redraw,
-        ]
     }
 
     fn request_title_update(&mut self, title: String) -> Vec<NotoraEffect> {
@@ -1868,22 +1651,6 @@ fn creation_target(scope: &NavigationScope) -> Option<NoteCreationTarget> {
         | NavigationScope::WorkspaceRoot
         | NavigationScope::Starred => Some(NoteCreationTarget { directory: None }),
     }
-}
-
-fn validate_password_confirmation(
-    password: &SensitiveText,
-    confirmation: &SensitiveText,
-) -> Option<String> {
-    if let Some(error_message) = validate_password_minimum(password) {
-        return Some(error_message);
-    }
-    (password != confirmation).then(|| "两次输入的密码不一致".to_owned())
-}
-
-fn validate_password_minimum(password: &SensitiveText) -> Option<String> {
-    let minimum_characters = textora_encryption::EncryptionPassword::MINIMUM_CHARACTERS;
-    (password.expose().chars().count() < minimum_characters)
-        .then(|| format!("密码至少需要 {minimum_characters} 个字符"))
 }
 
 #[cfg(test)]

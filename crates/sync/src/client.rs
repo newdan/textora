@@ -433,7 +433,7 @@ impl SyncthingClient {
         request.send().map_err(|error| map_request_error(operation, error))
     }
 
-    fn set_device_paused(
+    pub(crate) fn set_device_paused(
         &self,
         device_id: &DeviceId,
         paused: bool,
@@ -640,26 +640,23 @@ fn map_request_error(operation: &'static str, error: reqwest::Error) -> SyncErro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_server {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread::{self, JoinHandle};
 
-    use super::SyncthingClient;
-    use crate::{
-        ApiKey, DeviceId, EventCursor, FolderId, FolderPhase, LoopbackEndpoint, SyncError,
-        SyncEvent, SyncEventKind,
-    };
+    use crate::{ApiKey, LoopbackEndpoint, SyncthingClient};
 
-    const DEVICE_ID: &str = "ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG";
+    pub(crate) const DEVICE_ID: &str =
+        "ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG-ABCDEFG";
 
-    struct MockServer {
+    pub(crate) struct MockServer {
         endpoint: LoopbackEndpoint,
         thread: JoinHandle<Vec<String>>,
     }
 
     impl MockServer {
-        fn start(responses: Vec<(u16, String)>) -> Self {
+        pub(crate) fn start(responses: Vec<(u16, String)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("mock server should bind");
             let address = listener.local_addr().expect("mock server should expose address");
             let thread = thread::spawn(move || {
@@ -677,11 +674,11 @@ mod tests {
             Self { endpoint, thread }
         }
 
-        fn client(&self) -> SyncthingClient {
+        pub(crate) fn client(&self) -> SyncthingClient {
             self.client_with_key("test-api-key")
         }
 
-        fn client_with_key(&self, secret: &str) -> SyncthingClient {
+        pub(crate) fn client_with_key(&self, secret: &str) -> SyncthingClient {
             SyncthingClient::new(
                 self.endpoint.clone(),
                 ApiKey::new(secret.to_owned()).expect("test key should parse"),
@@ -689,7 +686,7 @@ mod tests {
             .expect("client should initialize")
         }
 
-        fn join(self) -> Vec<String> {
+        pub(crate) fn join(self) -> Vec<String> {
             self.thread.join().expect("mock server should stop cleanly")
         }
     }
@@ -722,7 +719,7 @@ mod tests {
         String::from_utf8(request).expect("mock request should be UTF-8")
     }
 
-    fn request_body(request: &str) -> &str {
+    pub(crate) fn request_body(request: &str) -> &str {
         request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or("")
     }
 
@@ -734,6 +731,14 @@ mod tests {
         );
         stream.write_all(response.as_bytes()).expect("mock server should write");
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_server::{DEVICE_ID, MockServer, request_body};
+    use crate::{
+        DeviceId, EventCursor, FolderId, FolderPhase, SyncError, SyncEvent, SyncEventKind,
+    };
 
     #[test]
     fn regression_scan_folder_encodes_id_as_one_query_value() {
@@ -1034,11 +1039,7 @@ mod tests {
             (204, String::new()),
             (404, r#"{"error":"not found"}"#.to_owned()),
         ]);
-        let client = SyncthingClient::new(
-            folder_server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = folder_server.client();
         let folder = crate::FolderId::new("notes".to_owned()).expect("folder ID should parse");
         client.remove_folder(&folder).expect("missing folder removal should be idempotent");
         let requests = folder_server.join();
@@ -1053,22 +1054,14 @@ mod tests {
                 ),
             ),
         ]);
-        let client = SyncthingClient::new(
-            device_server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = device_server.client();
         let device = DeviceId::parse(DEVICE_ID.to_owned()).expect("device ID should parse");
         client.pause_device(&device).expect("device should pause");
         let requests = device_server.join();
         assert!(requests[0].starts_with("POST /rest/system/pause?device="));
 
         let scan_server = MockServer::start(vec![(200, String::new())]);
-        let client = SyncthingClient::new(
-            scan_server.endpoint.clone(),
-            ApiKey::new("test-api-key".to_owned()).expect("test key should parse"),
-        )
-        .expect("client should build");
+        let client = scan_server.client();
         client.scan_folder(&folder).expect("folder should scan");
         let requests = scan_server.join();
         assert!(requests[0].starts_with("POST /rest/db/scan?folder=notes"));

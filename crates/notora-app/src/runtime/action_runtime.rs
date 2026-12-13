@@ -56,10 +56,10 @@ impl ActionRuntime {
         matches!(
             self.state.encrypted_note_unlock,
             crate::state::EncryptedNoteUnlockState::Submitting {
-                request: pending_request,
+                ref target,
                 generation: pending_generation,
                 ..
-            } if pending_request == request && pending_generation == generation
+            } if target.request == request && pending_generation == generation
         )
     }
 

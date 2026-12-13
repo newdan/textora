@@ -1,243 +1,75 @@
-use std::any::Any;
+use super::toggle::{SlidingThumb, Toggle, ToggleAppearance};
+use crate::core::{AccessibilityRole, PaintCtx, Rect};
 
-use crate::core::interactive::{ControlPointer, apply_alpha, blend_color, control_alpha, toggle};
-use crate::core::widget::{ControlAction, WidgetId};
-use crate::core::{
-    AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget,
-    WidgetAction,
-};
+pub type Switch = Toggle<SlidingThumb>;
 
 const SWITCH_WIDTH_LOGICAL: f32 = 36.0;
 const SWITCH_HEIGHT_LOGICAL: f32 = 20.0;
-const SWITCH_BORDER_WIDTH_LOGICAL: f32 = 1.0;
 const SWITCH_THUMB_INSET_LOGICAL: f32 = 2.0;
 const UNCHECKED_HOVER_BLEND: f32 = 0.08;
 const CHECKED_HOVER_BLEND: f32 = 0.12;
-const BORDER_HOVER_BLEND: f32 = 0.22;
 const THUMB_HOVER_BLEND: f32 = 0.18;
 
-pub struct Switch {
-    id: WidgetId,
-    rect: Rect,
-    checked: bool,
-    enabled: bool,
-    focused: bool,
-    pointer: ControlPointer,
-    accessibility_label: Option<String>,
-}
-
 impl Switch {
-    pub fn new(id: WidgetId, checked: bool) -> Self {
-        Self {
-            id,
-            rect: Rect::ZERO,
-            checked,
-            enabled: true,
-            focused: false,
-            pointer: ControlPointer::default(),
-            accessibility_label: None,
-        }
-    }
-
-    pub fn checked(&self) -> bool {
-        self.checked
-    }
-
-    pub fn set_checked(&mut self, checked: bool) {
-        self.checked = checked;
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.focused = false;
-            self.pointer = ControlPointer::default();
-        }
-    }
-
-    pub fn set_accessibility_label(&mut self, label: Option<String>) {
-        self.accessibility_label = label;
-    }
-
     fn track_rect_with_dpi(&self, dpi: f32) -> Rect {
         let width = (SWITCH_WIDTH_LOGICAL * dpi).min(self.rect.w);
         let height = (SWITCH_HEIGHT_LOGICAL * dpi).min(self.rect.h);
-        Rect::new(
-            self.rect.right() - width,
-            self.rect.y + (self.rect.h - height) * 0.5,
-            width,
-            height,
-        )
+        let y = self.rect.y + (self.rect.h - height) * 0.5;
+        Rect::new(self.rect.right() - width, y, width, height)
     }
 
-    fn thumb_rect(&self, dpi: f32) -> Rect {
-        let track_rect = self.track_rect_with_dpi(dpi);
+    fn thumb_rect(&self, track: Rect, dpi: f32) -> Rect {
         let inset = SWITCH_THUMB_INSET_LOGICAL * dpi;
-        let thumb_size = (track_rect.h - inset * 2.0).max(0.0);
-        let thumb_x = if self.checked {
-            track_rect.right() - inset - thumb_size
-        } else {
-            track_rect.x + inset
-        };
-        Rect::new(thumb_x, track_rect.y + inset, thumb_size, thumb_size)
+        let size = (track.h - inset * 2.0).max(0.0);
+        let x = if self.checked() { track.right() - inset - size } else { track.x + inset };
+        Rect::new(x, track.y + inset, size, size)
     }
 
     fn track_color(&self, ctx: &PaintCtx) -> [f32; 4] {
         let application = ctx.theme.application_theme();
-        let (base_color, hover_target, hover_blend) = if self.checked {
+        let (base_color, hover_target, hover_blend) = if self.checked() {
             let selected = application.selected_control;
             (selected.background, selected.foreground, CHECKED_HOVER_BLEND)
         } else {
             (application.control_surface, application.text_primary, UNCHECKED_HOVER_BLEND)
         };
-        let color = if self.pointer.hovered.is_some() {
-            blend_color(base_color, hover_target, hover_blend)
-        } else {
-            base_color
-        };
-        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
+        self.hover_color(ctx, base_color, hover_target, hover_blend)
     }
 
     fn border_color(&self, ctx: &PaintCtx) -> [f32; 4] {
-        let application = ctx.theme.application_theme();
-        let base_color = if self.focused {
-            application.focus_ring
-        } else if self.checked {
-            application.accent_text
-        } else {
-            application.control_border
-        };
-        let color = if self.pointer.hovered.is_some() && !self.focused {
-            blend_color(base_color, application.text_primary, BORDER_HOVER_BLEND)
-        } else {
-            base_color
-        };
-        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
+        let theme = ctx.theme.application_theme();
+        self.outline(ctx, if self.checked() { theme.accent_text } else { theme.control_border })
     }
 
     fn thumb_color(&self, ctx: &PaintCtx) -> [f32; 4] {
-        let application = ctx.theme.application_theme();
-        let color = if self.checked {
-            application.selected_control.foreground
-        } else if self.pointer.hovered.is_some() {
-            blend_color(application.text_secondary, application.text_primary, THUMB_HOVER_BLEND)
-        } else {
-            application.text_secondary
-        };
-        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
+        let theme = ctx.theme.application_theme();
+        if self.checked() {
+            return self.tint(ctx, theme.selected_control.foreground);
+        }
+        self.hover_color(ctx, theme.text_secondary, theme.text_primary, THUMB_HOVER_BLEND)
     }
 }
 
-impl Widget for Switch {
-    fn set_rect(&mut self, rect: Rect, _ctx: &mut LayoutCtx) {
-        self.rect = rect;
-    }
+impl ToggleAppearance for Switch {
+    const ROLE: AccessibilityRole = AccessibilityRole::Switch;
 
-    fn paint(&self, ctx: &mut PaintCtx) {
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
-            return;
-        }
-
+    fn draw(&self, ctx: &mut PaintCtx, border_width: f32) {
         let dpi = ctx.dpi;
-        let metrics = ctx.theme.control_metrics();
         let track_rect = self.track_rect_with_dpi(dpi);
         let track_radius = track_rect.h * 0.5;
-        let border_width = if self.focused {
-            metrics.focus_ring_width_logical
-        } else {
-            SWITCH_BORDER_WIDTH_LOGICAL
-        } * dpi;
         ctx.list.fill_rounded(track_rect, self.track_color(ctx), track_radius);
         ctx.list.stroke_rounded(track_rect, self.border_color(ctx), track_radius, border_width);
 
-        let thumb_rect = self.thumb_rect(dpi);
+        let thumb_rect = self.thumb_rect(track_rect, dpi);
         let thumb_radius = thumb_rect.h * 0.5;
         ctx.list.fill_rounded(thumb_rect, self.thumb_color(ctx), thumb_radius);
-    }
-
-    fn hit(&self, px: f32, py: f32) -> bool {
-        self.rect.contains(px, py)
-    }
-
-    fn id(&self) -> Option<WidgetId> {
-        Some(self.id)
-    }
-
-    fn is_focusable(&self) -> bool {
-        self.enabled
-    }
-
-    fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.focused = self.enabled && focused_id == Some(self.id);
-    }
-
-    fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let mut node = AccessibilityNode::new(
-            AccessibilityId::from(self.id),
-            AccessibilityRole::Switch,
-            ctx.screen_bounds(self.rect),
-        )
-        .with_disabled(!self.enabled)
-        .with_focused(self.focused)
-        .with_checked(self.checked);
-        if let Some(label) = &self.accessibility_label {
-            node = node.with_name(label.clone());
-        }
-        if self.enabled {
-            node = node
-                .with_action(AccessibilityAction::Focus)
-                .with_action(AccessibilityAction::Toggle);
-        }
-        Some(node)
-    }
-
-    fn on_accessibility_action(
-        &mut self,
-        request: &AccessibilityActionRequest,
-    ) -> Option<WidgetAction> {
-        if !self.enabled || request.target != AccessibilityId::from(self.id) {
-            return None;
-        }
-        match request.action {
-            AccessibilityAction::Focus => {
-                Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
-            }
-            AccessibilityAction::Activate | AccessibilityAction::Toggle => {
-                Some(toggle(self.id, &mut self.checked))
-            }
-            _ => None,
-        }
-    }
-
-    fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        if !self.enabled {
-            return None;
-        }
-
-        self.pointer.on_toggle_event(ev, ctx, self.rect, self.id, self.focused, &mut self.checked)
-    }
-
-    fn is_capturing(&self) -> bool {
-        self.pointer.pressed.is_some()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::widget::{ControlAction, WidgetId};
 
     use crate::core::measure::NoopMeasure;
     use crate::core::widget::{LayoutCtx, Modifiers};

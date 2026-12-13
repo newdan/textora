@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::encrypted_note_dialog::EncryptedNoteDialogInput;
+use crate::encrypted_note_dialog::{EncryptedNoteDialogInput, EncryptedNoteDialogMode};
 use crate::encrypted_note_unlock::EncryptedNoteUnlockInput;
 use appkit_shell::inspector_panel::MountedInspectorPanel;
 use notora_core::{DocumentIdentity, NavigationScope, NoteId, TagSummary};
@@ -20,8 +20,8 @@ use crate::new_workspace_dialog::NewWorkspaceDialogInput;
 use crate::settings::ProductSettings;
 use crate::settings_overlay::SettingsOverlayInput;
 use crate::state::{
-    DirectoryCreationState, EncryptedConflictCopyState, EncryptedNoteCreationState,
-    EncryptedNoteUnlockState, NavigationTreeState, WorkspaceCreationState,
+    DirectoryCreationState, EncryptedNoteUnlockState, NavigationTreeState, PasswordFlow,
+    WorkspaceCreationState,
 };
 use crate::{NotoraState, OverlayState, WorkspaceRootState};
 
@@ -490,72 +490,37 @@ fn open_workspace_action() -> TreeRowActionInput {
 }
 
 fn encrypted_note_dialog_input(state: &NotoraState) -> Option<EncryptedNoteDialogInput> {
-    encrypted_conflict_copy_dialog_input(&state.encrypted_conflict_copy)
-        .or_else(|| encrypted_note_creation_dialog_input(&state.encrypted_note_creation))
-}
-
-fn encrypted_conflict_copy_dialog_input(
-    state: &EncryptedConflictCopyState,
-) -> Option<EncryptedNoteDialogInput> {
-    let (target_path, password, confirmation, submitting, error_message, failure_generation) =
-        match state {
-            EncryptedConflictCopyState::Inactive => return None,
-            EncryptedConflictCopyState::Editing {
-                target_path,
-                password,
-                confirmation,
-                error_message,
-                failure_generation,
-                ..
-            } => (
-                target_path,
-                password.clone(),
-                confirmation.clone(),
-                false,
-                error_message.clone(),
-                *failure_generation,
-            ),
-            EncryptedConflictCopyState::Submitting { target_path, .. } => {
-                (target_path, empty_sensitive_text(), empty_sensitive_text(), true, None, 0)
-            }
-        };
-    Some(EncryptedNoteDialogInput {
-        mode: crate::encrypted_note_dialog::EncryptedNoteDialogMode::ConflictCopy {
-            file_name: target_path
+    password_dialog(&state.encrypted_conflict_copy, |target| {
+        EncryptedNoteDialogMode::ConflictCopy {
+            file_name: target
+                .target_path
                 .file_name()
                 .and_then(std::ffi::OsStr::to_str)
                 .unwrap_or("加密冲突副本.md")
                 .to_owned(),
-        },
-        password,
-        confirmation: Some(confirmation),
-        submitting,
-        error_message,
-        failure_generation,
+        }
+    })
+    .or_else(|| {
+        password_dialog(&state.encrypted_note_creation, |_| EncryptedNoteDialogMode::Create)
     })
 }
 
-fn encrypted_note_creation_dialog_input(
-    state: &EncryptedNoteCreationState,
+fn password_dialog<T>(
+    flow: &PasswordFlow<T, true>,
+    mode: impl FnOnce(&T) -> EncryptedNoteDialogMode,
 ) -> Option<EncryptedNoteDialogInput> {
-    match state {
-        EncryptedNoteCreationState::Inactive => None,
-        EncryptedNoteCreationState::Editing {
-            password,
-            confirmation,
-            error_message,
-            failure_generation,
-            ..
-        } => Some(EncryptedNoteDialogInput {
-            mode: crate::encrypted_note_dialog::EncryptedNoteDialogMode::Create,
-            password: password.clone(),
-            confirmation: Some(confirmation.clone()),
+    match flow {
+        PasswordFlow::Inactive => None,
+        PasswordFlow::Editing { target, draft } => Some(EncryptedNoteDialogInput {
+            mode: mode(target),
+            password: draft.password.clone(),
+            confirmation: draft.confirmation.clone(),
             submitting: false,
-            error_message: error_message.clone(),
-            failure_generation: *failure_generation,
+            error_message: draft.error_message.clone(),
+            failure_generation: draft.failure_generation,
         }),
-        EncryptedNoteCreationState::Submitting { .. } => Some(EncryptedNoteDialogInput {
-            mode: crate::encrypted_note_dialog::EncryptedNoteDialogMode::Create,
+        PasswordFlow::Submitting { target, .. } => Some(EncryptedNoteDialogInput {
+            mode: mode(target),
             password: empty_sensitive_text(),
             confirmation: Some(empty_sensitive_text()),
             submitting: true,
@@ -569,22 +534,16 @@ fn encrypted_note_unlock_input(
     state: &EncryptedNoteUnlockState,
 ) -> Option<EncryptedNoteUnlockInput> {
     match state {
-        EncryptedNoteUnlockState::Inactive => None,
-        EncryptedNoteUnlockState::Editing {
-            title,
-            password,
-            error_message,
-            failure_generation,
-            ..
-        } => Some(EncryptedNoteUnlockInput {
-            title: title.clone(),
-            password: password.clone(),
+        PasswordFlow::Inactive => None,
+        PasswordFlow::Editing { target, draft } => Some(EncryptedNoteUnlockInput {
+            title: target.title.clone(),
+            password: draft.password.clone(),
             submitting: false,
-            error_message: error_message.clone(),
-            failure_generation: *failure_generation,
+            error_message: draft.error_message.clone(),
+            failure_generation: draft.failure_generation,
         }),
-        EncryptedNoteUnlockState::Submitting { title, .. } => Some(EncryptedNoteUnlockInput {
-            title: title.clone(),
+        PasswordFlow::Submitting { target, .. } => Some(EncryptedNoteUnlockInput {
+            title: target.title.clone(),
             password: empty_sensitive_text(),
             submitting: true,
             error_message: None,

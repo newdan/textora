@@ -1,7 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use notora_core::{DocumentKind, NavigationScope, NoteId, TagId, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -13,7 +11,6 @@ const LEGACY_SESSION_SCHEMA_VERSION: u32 = 0;
 const MINIMUM_WINDOW_WIDTH_PX: f32 = 320.0;
 const MINIMUM_WINDOW_HEIGHT_PX: f32 = 240.0;
 const MAXIMUM_WINDOW_COORDINATE_PX: f32 = 32_768.0;
-static SESSION_TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 可持久化的导航范围；不包含 runtime 或 catalog handle。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,28 +167,11 @@ pub fn load_product_session(path: &Path) -> LoadedProductSession {
 
 pub fn save_product_session(path: &Path, session: &ProductSession) -> Result<(), SessionError> {
     let contents = toml::to_string_pretty(session).map_err(SessionError::Serialize)?;
-    let parent =
-        path.parent().ok_or_else(|| SessionError::MissingParent { path: path.to_path_buf() })?;
-    fs::create_dir_all(parent)
-        .map_err(|source| SessionError::Io { path: parent.to_path_buf(), source })?;
-    let temporary_path = parent.join(format!(
-        ".session.{}.{}.tmp",
-        std::process::id(),
-        SESSION_TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut temporary_guard = TemporarySessionPath::new(temporary_path.clone());
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary_path)
-        .map_err(|source| SessionError::Io { path: temporary_path.clone(), source })?;
-    file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|source| SessionError::Io { path: temporary_path.clone(), source })?;
-    fs::rename(&temporary_path, path)
-        .map_err(|source| SessionError::Io { path: path.to_path_buf(), source })?;
-    temporary_guard.keep();
-    Ok(())
+    if path.parent().is_none() {
+        return Err(SessionError::MissingParent { path: path.to_owned() });
+    }
+    appkit_core::persistence::atomic_write_metadata(path, contents.as_bytes())
+        .map_err(|error| SessionError::Io { path: error.path, source: error.source })
 }
 
 fn is_restorable_external_path(path: &Path) -> bool {
@@ -256,26 +236,6 @@ impl std::error::Error for SessionError {
             Self::Serialize(e) => Some(e),
             Self::Io { source, .. } => Some(source),
             Self::MissingParent { .. } => None,
-        }
-    }
-}
-
-struct TemporarySessionPath {
-    path: PathBuf,
-    should_remove: bool,
-}
-impl TemporarySessionPath {
-    fn new(path: PathBuf) -> Self {
-        Self { path, should_remove: true }
-    }
-    fn keep(&mut self) {
-        self.should_remove = false;
-    }
-}
-impl Drop for TemporarySessionPath {
-    fn drop(&mut self) {
-        if self.should_remove {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }

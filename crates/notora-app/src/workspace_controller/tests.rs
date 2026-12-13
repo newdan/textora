@@ -1664,3 +1664,21 @@ fn regression_save_reindex_scans_only_the_saved_note() {
             .any(|note| note.relative_path == unrelated_path)
     );
 }
+
+#[test]
+fn index_commands_require_an_active_workspace() {
+    let controller = WorkspaceController::default();
+    let request = DocumentLoadRequest {
+        identity: DocumentIdentity::Note(notora_core::NoteId::generate()),
+        selection_generation: 1,
+    };
+    for result in [
+        controller.query_navigation_tree(),
+        controller.request_catalog_reindex(None),
+        controller.prepare_document(request, None),
+        controller.prepare_trashed_document(request, None),
+        controller.execute_trash_operation(crate::action::TrashOperation::Empty),
+    ] {
+        assert!(matches!(result, Err(WorkspaceControllerError::NoActiveWorkspace)));
+    }
+}

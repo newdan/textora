@@ -492,16 +492,12 @@ impl NotoraState {
                 self.apply_note_command_completion(result)
             }
             NotoraAction::NoteCommandFailed(message) => {
-                if self.fail_encrypted_note_creation(message.clone()) {
-                    return vec![NotoraEffect::Redraw];
+                if !self.encrypted_note_creation.fail(&message)
+                    && !self.encrypted_note_unlock.fail(&message)
+                    && !self.encrypted_conflict_copy.fail(&message)
+                {
+                    self.library.last_command_error = Some(message);
                 }
-                if self.fail_encrypted_note_unlock(message.clone()) {
-                    return vec![NotoraEffect::Redraw];
-                }
-                if self.fail_encrypted_conflict_copy(message.clone()) {
-                    return vec![NotoraEffect::Redraw];
-                }
-                self.library.last_command_error = Some(message);
                 vec![NotoraEffect::Redraw]
             }
             NotoraAction::MoveRequested { note_id, target_directory } => {

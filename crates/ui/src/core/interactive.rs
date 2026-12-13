@@ -1,7 +1,6 @@
 use winit::window::CursorIcon;
 
-use super::widget::ControlAction;
-use super::{Event, EventCtx, KeyCode, Modifiers, MouseButton, Rect, WidgetAction, WidgetId};
+use super::{EventCtx, Rect, WidgetAction};
 
 /// Tracks a hovered region separately from the region that captured the press.
 pub(crate) struct ControlPointer<Region = ()> {
@@ -49,58 +48,6 @@ impl<Region: Copy + Eq> ControlPointer<Region> {
             PointerRelease::Cancelled
         }
     }
-}
-
-impl ControlPointer {
-    pub(crate) fn on_toggle_event(
-        &mut self,
-        event: &Event,
-        ctx: &mut EventCtx,
-        rect: Rect,
-        id: WidgetId,
-        focused: bool,
-        checked: &mut bool,
-    ) -> Option<WidgetAction> {
-        match event {
-            Event::MouseMove { px, py } => self
-                .update_hover(rect.contains(*px, *py).then_some(()), ctx)
-                .then_some(WidgetAction::Consumed),
-            Event::PointerLeave => self.leave(),
-            Event::MouseDown { px, py, button: MouseButton::Left } => {
-                self.pressed = rect.contains(*px, *py).then_some(());
-                self.update_hover(self.pressed, ctx);
-                self.pressed?;
-                Some(focus_on_press(id, focused))
-            }
-            Event::MouseUp { px, py, button: MouseButton::Left } => {
-                let region = rect.contains(*px, *py).then_some(());
-                // Toggles refresh hover even when no press was captured.
-                self.update_hover(region, ctx);
-                matches!(self.release_at(region), PointerRelease::Activated(()))
-                    .then(|| toggle(id, checked))
-            }
-            Event::InteractionCancel => self.cancel(),
-            Event::KeyDown(KeyCode::Char(' '), modifiers)
-                if focused && *modifiers == Modifiers::NONE =>
-            {
-                Some(toggle(id, checked))
-            }
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn focus_on_press(id: WidgetId, focused: bool) -> WidgetAction {
-    if focused {
-        WidgetAction::Consumed
-    } else {
-        WidgetAction::Control(ControlAction::FocusRequested { id })
-    }
-}
-
-pub(crate) fn toggle(id: WidgetId, checked: &mut bool) -> WidgetAction {
-    *checked = !*checked;
-    WidgetAction::Control(ControlAction::Toggled { id, checked: *checked })
 }
 
 pub(crate) fn blend_color(base: [f32; 4], target: [f32; 4], factor: f32) -> [f32; 4] {

@@ -1,8 +1,6 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +14,6 @@ const MAXIMUM_TAB_WIDTH: usize = 16;
 pub(super) const RUNTIME_TAB_LIMIT_RANGE: RangeInclusive<usize> = 1..=128;
 pub(super) const AUTO_SAVE_DELAY_RANGE_MILLIS: RangeInclusive<u64> = 100..=60_000;
 pub(super) const CATALOG_BACKUP_RETENTION_RANGE: RangeInclusive<usize> = 1..=100;
-static SETTINGS_TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// notora 的持久化设置；不包含其他 textora 产品的兼容状态。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,28 +211,11 @@ pub fn load_product_settings(path: &Path) -> LoadedProductSettings {
 
 pub fn save_product_settings(path: &Path, settings: &ProductSettings) -> Result<(), SettingsError> {
     let contents = toml::to_string_pretty(settings).map_err(SettingsError::Serialize)?;
-    let parent =
-        path.parent().ok_or_else(|| SettingsError::MissingParent { path: path.to_path_buf() })?;
-    fs::create_dir_all(parent)
-        .map_err(|source| SettingsError::Io { path: parent.to_path_buf(), source })?;
-    let temporary_path = parent.join(format!(
-        ".settings.{}.{}.tmp",
-        std::process::id(),
-        SETTINGS_TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut temporary_guard = TemporarySettingsPath::new(temporary_path.clone());
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary_path)
-        .map_err(|source| SettingsError::Io { path: temporary_path.clone(), source })?;
-    file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|source| SettingsError::Io { path: temporary_path.clone(), source })?;
-    fs::rename(&temporary_path, path)
-        .map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })?;
-    temporary_guard.keep();
-    Ok(())
+    if path.parent().is_none() {
+        return Err(SettingsError::MissingParent { path: path.to_owned() });
+    }
+    appkit_core::persistence::atomic_write_metadata(path, contents.as_bytes())
+        .map_err(|error| SettingsError::Io { path: error.path, source: error.source })
 }
 
 #[derive(Debug)]
@@ -265,29 +245,6 @@ impl std::error::Error for SettingsError {
             Self::Serialize(source) => Some(source),
             Self::Io { source, .. } => Some(source),
             Self::MissingParent { .. } => None,
-        }
-    }
-}
-
-struct TemporarySettingsPath {
-    path: PathBuf,
-    should_remove: bool,
-}
-
-impl TemporarySettingsPath {
-    fn new(path: PathBuf) -> Self {
-        Self { path, should_remove: true }
-    }
-
-    fn keep(&mut self) {
-        self.should_remove = false;
-    }
-}
-
-impl Drop for TemporarySettingsPath {
-    fn drop(&mut self) {
-        if self.should_remove {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }

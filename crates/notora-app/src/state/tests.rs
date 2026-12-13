@@ -451,7 +451,7 @@ fn encrypted_note_creation_validates_and_clears_sensitive_draft() {
     );
     assert!(matches!(
         &state.encrypted_note_creation,
-        EncryptedNoteCreationState::Editing { error_message: Some(message), .. }
+        EncryptedNoteCreationState::Editing { draft: super::PasswordDraft {error_message: Some(message), ..}, .. }
             if message == "两次输入的密码不一致"
     ));
 
@@ -479,7 +479,7 @@ fn encrypted_note_creation_rejects_five_character_password() {
     );
     assert!(matches!(
         state.encrypted_note_creation,
-        EncryptedNoteCreationState::Editing { error_message: Some(message), .. }
+        EncryptedNoteCreationState::Editing { draft: super::PasswordDraft {error_message: Some(message), ..}, .. }
             if message == "密码至少需要 6 个字符"
     ));
 }
@@ -514,6 +514,31 @@ fn encrypted_note_creation_prevents_duplicate_submission() {
         state.reduce(NotoraAction::EncryptedNoteDialogSubmitRequested),
         vec![NotoraEffect::Redraw]
     );
+}
+
+#[test]
+fn encrypted_creation_failure_discards_both_secrets_and_advances_retry_generation() {
+    use ui::core::widget::SensitiveText;
+    let mut state = state_with_active_workspace();
+    state.reduce(NotoraAction::BeginEncryptedNoteCreation);
+    for generation in 1..=2 {
+        let secret = SensitiveText::new("fixture-secret".to_owned());
+        state.reduce(NotoraAction::EncryptedNotePasswordChanged(secret.clone()));
+        state.reduce(NotoraAction::EncryptedNoteConfirmationChanged(secret));
+        state.reduce(NotoraAction::EncryptedNoteDialogSubmitRequested);
+        assert!(
+            matches!(state.encrypted_note_creation, EncryptedNoteCreationState::Submitting { generation: current, .. } if current == generation)
+        );
+        state.reduce(NotoraAction::NoteCommandFailed("创建失败".into()));
+        let EncryptedNoteCreationState::Editing { draft, .. } = &state.encrypted_note_creation
+        else {
+            panic!("创建失败应允许再次编辑");
+        };
+        assert!(draft.password.expose().is_empty());
+        assert!(draft.confirmation.as_ref().expect("创建需要二次确认").expose().is_empty());
+        assert_eq!(draft.failure_generation, generation);
+        assert_eq!(draft.error_message.as_deref(), Some("创建失败"));
+    }
 }
 
 #[test]
@@ -594,7 +619,7 @@ fn encrypted_conflict_copy_rejects_five_character_password() {
     );
     assert!(matches!(
         state.encrypted_conflict_copy,
-        EncryptedConflictCopyState::Editing { error_message: Some(message), .. }
+        EncryptedConflictCopyState::Editing { draft: super::PasswordDraft {error_message: Some(message), ..}, .. }
             if message == "密码至少需要 6 个字符"
     ));
 }
@@ -645,12 +670,18 @@ fn encrypted_note_unlock_is_inline_and_closes_on_completion_or_document_selectio
     assert!(matches!(
         state.encrypted_note_unlock,
         EncryptedNoteUnlockState::Submitting {
-            request: pending_request,
+            ref target,
             generation: 1,
             ..
-        } if pending_request == request
+        } if target.request == request
     ));
 
+    let pending = state.encrypted_note_unlock.clone();
+    assert_eq!(
+        state.reduce(NotoraAction::EncryptedNoteDialogSubmitRequested),
+        vec![NotoraEffect::Redraw]
+    );
+    assert_eq!(state.encrypted_note_unlock, pending, "重复提交不能丢弃正在处理的解锁请求");
     assert!(matches!(state.encrypted_note_unlock, EncryptedNoteUnlockState::Submitting { .. }));
     let _ = state.reduce(NotoraAction::EncryptedNoteUnlockCompleted);
     assert_eq!(state.encrypted_note_unlock, EncryptedNoteUnlockState::Inactive);
@@ -691,7 +722,7 @@ fn encrypted_note_unlock_rejects_five_character_password() {
     );
     assert!(matches!(
         state.encrypted_note_unlock,
-        EncryptedNoteUnlockState::Editing { error_message: Some(message), .. }
+        EncryptedNoteUnlockState::Editing { draft: super::PasswordDraft {error_message: Some(message), ..}, .. }
             if message == "密码至少需要 6 个字符"
     ));
 }

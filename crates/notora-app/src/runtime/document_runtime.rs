@@ -122,6 +122,10 @@ pub(super) enum DocumentCommand {
 }
 
 impl DocumentOutcome {
+    pub(super) fn command(command: DocumentCommand) -> Self {
+        Self { commands: vec![command], ..Self::default() }
+    }
+
     fn absorb_editor_outcome(&mut self, outcome: EditorOutcome) {
         self.notifications.extend(outcome.notifications);
         self.shell_effect = self.shell_effect.merge(outcome.shell_effect);
@@ -155,22 +159,46 @@ pub(super) struct ConflictRetryRevision {
     pub(super) disk_revision: appkit_core::file_safety::DiskRevision,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PendingTrashMove {
-    pub(super) note_id: NoteId,
-    pub(super) content_revision: u64,
+pub(super) enum AfterSave {
+    MoveToTrash(NoteId),
+    Move(MoveNoteRequest),
+    UpdateTitle(UpdateNoteTitleRequest),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingNoteMove {
-    pub(super) request: MoveNoteRequest,
-    pub(super) content_revision: u64,
-}
+impl AfterSave {
+    pub(super) fn note_id(&self) -> NoteId {
+        match self {
+            Self::MoveToTrash(id) => *id,
+            Self::Move(request) => request.note_id,
+            Self::UpdateTitle(request) => request.note_id,
+        }
+    }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingTitleUpdate {
-    pub(super) request: UpdateNoteTitleRequest,
-    pub(super) content_revision: u64,
+    fn command(self) -> DocumentCommand {
+        match self {
+            Self::MoveToTrash(note_id) => {
+                DocumentCommand::ExecuteTrash(crate::action::TrashOperation::MoveToTrash {
+                    note_id,
+                })
+            }
+            Self::Move(request) => DocumentCommand::ExecuteNote(NoteCommand::Move(request)),
+            Self::UpdateTitle(request) => {
+                DocumentCommand::ExecuteNote(NoteCommand::UpdateTitle(request))
+            }
+        }
+    }
+
+    fn stale(self, outcome: &mut DocumentOutcome) {
+        match self {
+            Self::MoveToTrash(_) => {
+                outcome.actions.push(trash_save_failure(TRASH_SAVE_STALE_MESSAGE))
+            }
+            Self::Move(_) => outcome.actions.push(note_save_failure(MOVE_SAVE_STALE_MESSAGE)),
+            Self::UpdateTitle(request) => {
+                outcome.commands.push(DocumentCommand::RetryTitleUpdate(request))
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -195,9 +223,10 @@ pub(super) enum PendingTabOperation {
     None,
     ExternalSaveAs(PendingExternalSaveAs),
     ConflictRetry(PendingConflictRetry),
-    MoveToTrash(PendingTrashMove),
-    RelocateNote(PendingNoteMove),
-    UpdateTitle(PendingTitleUpdate),
+    AfterSave {
+        action: AfterSave,
+        content_revision: u64,
+    },
 }
 
 impl PendingTabOperation {
@@ -206,9 +235,7 @@ impl PendingTabOperation {
             Self::None => None,
             Self::ExternalSaveAs(pending) => Some(pending.content_revision),
             Self::ConflictRetry(pending) => Some(pending.content_revision),
-            Self::MoveToTrash(pending) => Some(pending.content_revision),
-            Self::RelocateNote(pending) => Some(pending.content_revision),
-            Self::UpdateTitle(pending) => Some(pending.content_revision),
+            Self::AfterSave { content_revision, .. } => Some(*content_revision),
         }
     }
 }
@@ -623,148 +650,47 @@ impl DocumentRuntime {
         true
     }
 
-    pub(super) fn prepare_trash_operation(
+    pub(super) fn prepare_after_save(
         &mut self,
-        operation: crate::action::TrashOperation,
+        action: AfterSave,
         origin: Option<notora_core::DocumentOrigin>,
     ) -> DocumentOutcome {
-        let crate::action::TrashOperation::MoveToTrash { note_id } = operation else {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteTrash(operation)],
-                ..DocumentOutcome::default()
-            };
+        let mut outcome = DocumentOutcome::default();
+        let tab = self.document_registry.tab_for(DocumentIdentity::Note(action.note_id()));
+        let Some(tab_id) = tab else {
+            return DocumentOutcome::command(action.command());
         };
-        let Some(tab_id) = self.document_registry.tab_for(DocumentIdentity::Note(note_id)) else {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteTrash(operation)],
-                ..DocumentOutcome::default()
-            };
+        let (missing, invalid_origin) = match action {
+            AfterSave::MoveToTrash(_) => ("已打开的笔记不再可用", "只有工作区笔记可以移入回收站"),
+            AfterSave::Move(_) => ("已打开的笔记不再可用，因此未移动", "只有工作区笔记可以移动"),
+            AfterSave::UpdateTitle(_) => {
+                ("已打开的笔记不再可用，因此未更新标题", "只有工作区笔记可以更新标题")
+            }
         };
-        let Some(summary) = self.editor_runtime.document_summary(tab_id) else {
-            return DocumentOutcome {
-                actions: vec![crate::action::NotoraAction::TrashOperationFailed(
-                    crate::action::TrashOperationFailure::Message(
-                        "已打开的笔记不再可用".to_owned(),
-                    ),
-                )],
-                ..DocumentOutcome::default()
-            };
-        };
-        if !summary.dirty {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteTrash(operation)],
-                ..DocumentOutcome::default()
-            };
-        }
-        let Some(origin) = origin else {
-            return DocumentOutcome {
-                actions: vec![crate::action::NotoraAction::TrashOperationFailed(
-                    crate::action::TrashOperationFailure::Message(
-                        "只有工作区笔记可以移入回收站".to_owned(),
-                    ),
-                )],
-                ..DocumentOutcome::default()
-            };
-        };
-        if let Err(message) = self.start_pending_operation(
-            tab_id,
-            PendingTabOperation::MoveToTrash(PendingTrashMove {
-                note_id,
-                content_revision: summary.content_revision,
-            }),
-        ) {
-            return DocumentOutcome {
-                actions: vec![crate::action::NotoraAction::TrashOperationFailed(
-                    crate::action::TrashOperationFailure::Message(message.to_owned()),
-                )],
-                ..DocumentOutcome::default()
-            };
-        }
-        self.autosave.request_immediate_save(&origin, tab_id, summary.content_revision);
-        DocumentOutcome {
-            commands: vec![DocumentCommand::ProcessDueAutosaves],
-            ..DocumentOutcome::default()
-        }
-    }
-
-    pub(super) fn prepare_note_move(
-        &mut self,
-        request: MoveNoteRequest,
-        origin: Option<notora_core::DocumentOrigin>,
-    ) -> DocumentOutcome {
-        let identity = DocumentIdentity::Note(request.note_id);
-        let Some(tab_id) = self.document_registry.tab_for(identity) else {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteNote(NoteCommand::Move(request))],
-                ..DocumentOutcome::default()
-            };
+        let failure = if matches!(action, AfterSave::MoveToTrash(_)) {
+            trash_save_failure
+        } else {
+            note_save_failure
         };
         let Some(summary) = self.editor_runtime.document_summary(tab_id) else {
-            return DocumentOutcome::failure("已打开的笔记不再可用，因此未移动".to_owned());
+            outcome.actions.push(failure(missing));
+            return outcome;
         };
         if !summary.dirty {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteNote(NoteCommand::Move(request))],
-                ..DocumentOutcome::default()
-            };
+            return DocumentOutcome::command(action.command());
         }
         let Some(origin) = origin else {
-            return DocumentOutcome::failure("只有工作区笔记可以移动".to_owned());
+            outcome.actions.push(failure(invalid_origin));
+            return outcome;
         };
-        if let Err(message) = self.start_pending_operation(
-            tab_id,
-            PendingTabOperation::RelocateNote(PendingNoteMove {
-                request,
-                content_revision: summary.content_revision,
-            }),
-        ) {
-            return DocumentOutcome::failure(message.to_owned());
+        let content_revision = summary.content_revision;
+        let pending = PendingTabOperation::AfterSave { action, content_revision };
+        if let Err(message) = self.start_pending_operation(tab_id, pending) {
+            outcome.actions.push(failure(message));
+            return outcome;
         }
-        self.autosave.request_immediate_save(&origin, tab_id, summary.content_revision);
-        DocumentOutcome {
-            commands: vec![DocumentCommand::ProcessDueAutosaves],
-            ..DocumentOutcome::default()
-        }
-    }
-
-    pub(super) fn prepare_title_update(
-        &mut self,
-        request: UpdateNoteTitleRequest,
-        origin: Option<notora_core::DocumentOrigin>,
-    ) -> DocumentOutcome {
-        let identity = DocumentIdentity::Note(request.note_id);
-        let Some(tab_id) = self.document_registry.tab_for(identity) else {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteNote(NoteCommand::UpdateTitle(request))],
-                ..DocumentOutcome::default()
-            };
-        };
-        let Some(summary) = self.editor_runtime.document_summary(tab_id) else {
-            return DocumentOutcome::failure("已打开的笔记不再可用，因此未更新标题".to_owned());
-        };
-        if !summary.dirty {
-            return DocumentOutcome {
-                commands: vec![DocumentCommand::ExecuteNote(NoteCommand::UpdateTitle(request))],
-                ..DocumentOutcome::default()
-            };
-        }
-        let Some(origin) = origin else {
-            return DocumentOutcome::failure("只有工作区笔记可以更新标题".to_owned());
-        };
-        if let Err(message) = self.start_pending_operation(
-            tab_id,
-            PendingTabOperation::UpdateTitle(PendingTitleUpdate {
-                request,
-                content_revision: summary.content_revision,
-            }),
-        ) {
-            return DocumentOutcome::failure(message.to_owned());
-        }
-        self.autosave.request_immediate_save(&origin, tab_id, summary.content_revision);
-        DocumentOutcome {
-            commands: vec![DocumentCommand::ProcessDueAutosaves],
-            ..DocumentOutcome::default()
-        }
+        self.autosave.request_immediate_save(&origin, tab_id, content_revision);
+        DocumentOutcome::command(DocumentCommand::ProcessDueAutosaves)
     }
 
     pub(super) fn complete_metadata_mutation(
@@ -1557,34 +1483,10 @@ impl DocumentRuntime {
             .collect()
     }
 
-    pub(super) fn pending_trash_move_has_current_saved_document(
-        &self,
-        tab_id: TabId,
-        pending: PendingTrashMove,
-    ) -> bool {
-        self.editor_runtime.document_summary(tab_id).is_some_and(|summary| {
-            !summary.dirty && summary.content_revision == pending.content_revision
-        })
-    }
-
-    pub(super) fn pending_note_move_has_current_saved_document(
-        &self,
-        tab_id: TabId,
-        pending: &PendingNoteMove,
-    ) -> bool {
-        self.editor_runtime.document_summary(tab_id).is_some_and(|summary| {
-            !summary.dirty && summary.content_revision == pending.content_revision
-        })
-    }
-
-    pub(super) fn pending_title_update_has_current_saved_document(
-        &self,
-        tab_id: TabId,
-        pending: &PendingTitleUpdate,
-    ) -> bool {
-        self.editor_runtime.document_summary(tab_id).is_some_and(|summary| {
-            !summary.dirty && summary.content_revision == pending.content_revision
-        })
+    pub(super) fn is_current_save(&self, tab_id: TabId, content_revision: u64) -> bool {
+        self.editor_runtime
+            .document_summary(tab_id)
+            .is_some_and(|summary| !summary.dirty && summary.content_revision == content_revision)
     }
 
     pub(super) fn record_autosave_failure(
@@ -1618,33 +1520,12 @@ impl DocumentRuntime {
         outcome: &mut DocumentOutcome,
     ) {
         match self.take_completed_save_operation(request) {
-            PendingTabOperation::MoveToTrash(pending) => {
-                if self.pending_trash_move_has_current_saved_document(request.tab_id, pending) {
-                    outcome.commands.push(DocumentCommand::ExecuteTrash(
-                        crate::action::TrashOperation::MoveToTrash { note_id: pending.note_id },
-                    ));
+            PendingTabOperation::AfterSave { action, content_revision } => {
+                if self.is_current_save(request.tab_id, content_revision) {
+                    outcome.commands.push(action.command());
                 } else {
-                    outcome.actions.push(trash_save_failure(TRASH_SAVE_STALE_MESSAGE));
+                    action.stale(outcome);
                 }
-            }
-            PendingTabOperation::RelocateNote(pending) => {
-                if self.pending_note_move_has_current_saved_document(request.tab_id, &pending) {
-                    outcome
-                        .commands
-                        .push(DocumentCommand::ExecuteNote(NoteCommand::Move(pending.request)));
-                } else {
-                    outcome.actions.push(note_save_failure(MOVE_SAVE_STALE_MESSAGE));
-                }
-            }
-            PendingTabOperation::UpdateTitle(pending) => {
-                let command = if self
-                    .pending_title_update_has_current_saved_document(request.tab_id, &pending)
-                {
-                    DocumentCommand::ExecuteNote(NoteCommand::UpdateTitle(pending.request))
-                } else {
-                    DocumentCommand::RetryTitleUpdate(pending.request)
-                };
-                outcome.commands.push(command);
             }
             PendingTabOperation::ConflictRetry(pending) => {
                 outcome.actions.push(crate::action::NotoraAction::SaveConflictResolved {
@@ -1715,15 +1596,15 @@ impl DocumentRuntime {
         request: AutoSaveRequest,
         outcome: &mut DocumentOutcome,
     ) {
-        let action = match self.take_completed_save_operation(request) {
-            PendingTabOperation::MoveToTrash(_) => trash_save_failure(TRASH_SAVE_FAILURE_MESSAGE),
-            PendingTabOperation::RelocateNote(_) => note_save_failure(MOVE_SAVE_FAILURE_MESSAGE),
-            PendingTabOperation::UpdateTitle(_) => note_save_failure(TITLE_SAVE_FAILURE_MESSAGE),
-            PendingTabOperation::ConflictRetry(_)
-            | PendingTabOperation::ExternalSaveAs(_)
-            | PendingTabOperation::None => return,
-        };
-        outcome.actions.push(action);
+        if let PendingTabOperation::AfterSave { action, .. } =
+            self.take_completed_save_operation(request)
+        {
+            outcome.actions.push(match action {
+                AfterSave::MoveToTrash(_) => trash_save_failure(TRASH_SAVE_FAILURE_MESSAGE),
+                AfterSave::Move(_) => note_save_failure(MOVE_SAVE_FAILURE_MESSAGE),
+                AfterSave::UpdateTitle(_) => note_save_failure(TITLE_SAVE_FAILURE_MESSAGE),
+            });
+        }
     }
 
     fn handle_stale_save_operation(
@@ -1731,19 +1612,10 @@ impl DocumentRuntime {
         request: AutoSaveRequest,
         outcome: &mut DocumentOutcome,
     ) {
-        match self.take_completed_save_operation(request) {
-            PendingTabOperation::MoveToTrash(_) => {
-                outcome.actions.push(trash_save_failure(TRASH_SAVE_STALE_MESSAGE));
-            }
-            PendingTabOperation::RelocateNote(_) => {
-                outcome.actions.push(note_save_failure(MOVE_SAVE_STALE_MESSAGE));
-            }
-            PendingTabOperation::UpdateTitle(pending) => {
-                outcome.commands.push(DocumentCommand::RetryTitleUpdate(pending.request));
-            }
-            PendingTabOperation::ConflictRetry(_)
-            | PendingTabOperation::ExternalSaveAs(_)
-            | PendingTabOperation::None => {}
+        if let PendingTabOperation::AfterSave { action, .. } =
+            self.take_completed_save_operation(request)
+        {
+            action.stale(outcome);
         }
     }
 

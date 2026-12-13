@@ -1,18 +1,46 @@
-use crate::action::NotoraAction;
+use crate::action::{NotoraAction, TrashOperation};
 use crate::external_files::CanonicalExternalPath;
-use notora_core::ExternalFileId;
+use notora_core::{DocumentIdentity, ExternalFileId, NoteCommand};
 
 use super::NotoraRuntime;
 use super::action_runtime::{ActionRuntime, ExternalSaveAsApplication};
-use super::document_runtime::{DocumentCommand, DocumentRuntime};
+use super::document_runtime::{AfterSave, DocumentCommand, DocumentOutcome, DocumentRuntime};
 
 impl NotoraRuntime {
+    pub(super) fn execute_note_command(&mut self, command: NoteCommand) {
+        if let NoteCommand::Move(request) = command {
+            self.submit_or_defer(AfterSave::Move(request));
+            return;
+        }
+        self.submit_note_command(command);
+    }
+
+    pub(super) fn execute_trash_operation(&mut self, operation: TrashOperation) {
+        match operation {
+            TrashOperation::MoveToTrash { note_id } => {
+                self.submit_or_defer(AfterSave::MoveToTrash(note_id))
+            }
+            other => self.apply_document_outcome(DocumentOutcome::command(
+                DocumentCommand::ExecuteTrash(other),
+            )),
+        }
+    }
+
+    fn submit_or_defer(&mut self, action: AfterSave) {
+        let origin = self
+            .document_runtime
+            .tab_for(DocumentIdentity::Note(action.note_id()))
+            .and_then(|tab_id| self.document_origin_for_tab(tab_id));
+        let outcome = self.document_runtime.prepare_after_save(action, origin);
+        self.apply_document_outcome(outcome);
+    }
+
     pub(super) fn execute_document_command(&mut self, command: DocumentCommand) {
         match command {
             DocumentCommand::ExecuteNote(command) => self.submit_note_command(command),
             DocumentCommand::ExecuteTrash(operation) => self.submit_trash_operation(operation),
             DocumentCommand::RetryTitleUpdate(request) => {
-                self.submit_or_defer_title_update(request)
+                self.submit_or_defer(AfterSave::UpdateTitle(request))
             }
             DocumentCommand::RequestCatalogReindex { tab_id, saved_path } => {
                 self.request_catalog_reindex_after_note_save(tab_id, saved_path.as_deref());

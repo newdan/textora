@@ -1,236 +1,63 @@
-use std::any::Any;
+use super::toggle::{CheckMark, Toggle, ToggleAppearance};
+use crate::core::{AccessibilityRole, PaintCtx, Rect};
 
-use crate::core::interactive::{ControlPointer, apply_alpha, blend_color, control_alpha, toggle};
-use crate::core::widget::{ControlAction, WidgetId};
-use crate::core::{
-    AccessibilityAction, AccessibilityActionRequest, AccessibilityContext, AccessibilityId,
-    AccessibilityNode, AccessibilityRole, Event, EventCtx, LayoutCtx, PaintCtx, Rect, Widget,
-    WidgetAction,
-};
+pub type Checkbox = Toggle<CheckMark>;
 
-const CHECKBOX_BORDER_WIDTH_LOGICAL: f32 = 1.0;
 const CHECK_ICON_INSET_LOGICAL: f32 = 5.0;
-const CHECK_MARK_START_RATIO: [f32; 2] = [0.14, 0.52];
-const CHECK_MARK_MIDDLE_RATIO: [f32; 2] = [0.38, 0.76];
-const CHECK_MARK_END_RATIO: [f32; 2] = [0.84, 0.22];
+const CHECK_MARK_POINTS: [[f32; 2]; 3] = [[0.14, 0.52], [0.38, 0.76], [0.84, 0.22]];
 const CHECK_MARK_THICKNESS_RATIO: f32 = 0.14;
 const SURFACE_HOVER_BLEND: f32 = 0.08;
-const BORDER_HOVER_BLEND: f32 = 0.22;
-
-pub struct Checkbox {
-    id: WidgetId,
-    rect: Rect,
-    checked: bool,
-    enabled: bool,
-    focused: bool,
-    pointer: ControlPointer,
-    accessibility_label: Option<String>,
-}
 
 impl Checkbox {
-    pub fn new(id: WidgetId, checked: bool) -> Self {
-        Self {
-            id,
-            rect: Rect::ZERO,
-            checked,
-            enabled: true,
-            focused: false,
-            pointer: ControlPointer::default(),
-            accessibility_label: None,
-        }
-    }
-
-    pub fn checked(&self) -> bool {
-        self.checked
-    }
-
-    pub fn set_checked(&mut self, checked: bool) {
-        self.checked = checked;
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.focused = false;
-            self.pointer = ControlPointer::default();
-        }
-    }
-
-    pub fn set_accessibility_label(&mut self, label: Option<String>) {
-        self.accessibility_label = label;
-    }
-
     fn outline_color(&self, ctx: &PaintCtx) -> [f32; 4] {
-        let application = ctx.theme.application_theme();
-        let base_color =
-            if self.focused { application.focus_ring } else { application.control_border };
-        let color = if self.pointer.hovered.is_some() && !self.focused {
-            blend_color(base_color, application.text_primary, BORDER_HOVER_BLEND)
-        } else {
-            base_color
-        };
-        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
+        self.outline(ctx, ctx.theme.application_theme().control_border)
     }
 
     fn surface_color(&self, ctx: &PaintCtx) -> [f32; 4] {
-        let application = ctx.theme.application_theme();
-        let base_color =
-            if self.checked { application.accent } else { application.control_surface };
-        let color = if self.pointer.hovered.is_some() {
-            blend_color(base_color, application.text_primary, SURFACE_HOVER_BLEND)
-        } else {
-            base_color
-        };
-        apply_alpha(color, control_alpha(ctx.global_alpha, self.enabled))
+        let theme = ctx.theme.application_theme();
+        let base = if self.checked() { theme.accent } else { theme.control_surface };
+        self.hover_color(ctx, base, theme.text_primary, SURFACE_HOVER_BLEND)
     }
 
     fn check_icon_color(&self, ctx: &PaintCtx) -> [f32; 4] {
-        let application = ctx.theme.application_theme();
-        apply_alpha(application.on_accent, control_alpha(ctx.global_alpha, self.enabled))
-    }
-
-    fn check_icon_rect(&self, dpi: f32) -> Rect {
-        let inset = CHECK_ICON_INSET_LOGICAL * dpi;
-        Rect::new(
-            self.rect.x + inset,
-            self.rect.y + inset,
-            (self.rect.w - inset * 2.0).max(0.0),
-            (self.rect.h - inset * 2.0).max(0.0),
-        )
+        self.tint(ctx, ctx.theme.application_theme().on_accent)
     }
 }
 
-fn point_in_rect(rect: Rect, ratio: [f32; 2]) -> [f32; 2] {
-    [rect.x + rect.w * ratio[0], rect.y + rect.h * ratio[1]]
-}
-
-fn draw_check_mark(ctx: &mut PaintCtx, icon_rect: Rect, color: [f32; 4]) {
-    let start = point_in_rect(icon_rect, CHECK_MARK_START_RATIO);
-    let middle = point_in_rect(icon_rect, CHECK_MARK_MIDDLE_RATIO);
-    let end = point_in_rect(icon_rect, CHECK_MARK_END_RATIO);
-    let thickness = icon_rect.w.min(icon_rect.h) * CHECK_MARK_THICKNESS_RATIO;
-
-    let start_offset = [start[0] + thickness, start[1] - thickness];
-    let middle_offset = [middle[0] + thickness, middle[1] - thickness];
-    let end_offset = [end[0] + thickness, end[1] - thickness];
-
-    ctx.list.fill_triangle(start, start_offset, middle, color);
-    ctx.list.fill_triangle(start_offset, middle_offset, middle, color);
-    ctx.list.fill_triangle(middle, middle_offset, end, color);
-    ctx.list.fill_triangle(middle_offset, end_offset, end, color);
-}
-
-impl Widget for Checkbox {
-    fn set_rect(&mut self, rect: Rect, _ctx: &mut LayoutCtx) {
-        self.rect = rect;
+fn draw_check_mark(ctx: &mut PaintCtx, rect: Rect, color: [f32; 4]) {
+    let [start, bend, end] =
+        CHECK_MARK_POINTS.map(|[x, y]| [rect.x + rect.w * x, rect.y + rect.h * y]);
+    let thickness = rect.w.min(rect.h) * CHECK_MARK_THICKNESS_RATIO;
+    let offset = |[x, y]: [f32; 2]| [x + thickness, y - thickness];
+    for (start, end) in [(start, bend), (bend, end)] {
+        ctx.list.fill_triangle(start, offset(start), end, color);
+        ctx.list.fill_triangle(offset(start), offset(end), end, color);
     }
+}
 
-    fn paint(&self, ctx: &mut PaintCtx) {
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
-            return;
-        }
+impl ToggleAppearance for Checkbox {
+    const ROLE: AccessibilityRole = AccessibilityRole::CheckBox;
 
+    fn draw(&self, ctx: &mut PaintCtx, outline_width: f32) {
         let dpi = ctx.dpi;
-        let metrics = ctx.theme.control_metrics();
-        let corner_radius = metrics.compact_corner_radius_logical * dpi;
-        let outline_width = if self.focused {
-            metrics.focus_ring_width_logical
-        } else {
-            CHECKBOX_BORDER_WIDTH_LOGICAL
-        } * dpi;
+        let corner_radius = ctx.theme.control_metrics().compact_corner_radius_logical * dpi;
         ctx.list.fill_rounded(self.rect, self.surface_color(ctx), corner_radius);
         ctx.list.stroke_rounded(self.rect, self.outline_color(ctx), corner_radius, outline_width);
 
-        if self.checked {
-            let icon_rect = self.check_icon_rect(dpi);
-            if icon_rect.w > 0.0 && icon_rect.h > 0.0 {
-                draw_check_mark(ctx, icon_rect, self.check_icon_color(ctx));
-            }
+        let inset = CHECK_ICON_INSET_LOGICAL * dpi;
+        let width = self.rect.w - inset * 2.0;
+        let height = self.rect.h - inset * 2.0;
+        if self.checked() && width > 0.0 && height > 0.0 {
+            let icon = Rect::new(self.rect.x + inset, self.rect.y + inset, width, height);
+            draw_check_mark(ctx, icon, self.check_icon_color(ctx));
         }
-    }
-
-    fn hit(&self, px: f32, py: f32) -> bool {
-        self.rect.contains(px, py)
-    }
-
-    fn id(&self) -> Option<WidgetId> {
-        Some(self.id)
-    }
-
-    fn is_focusable(&self) -> bool {
-        self.enabled
-    }
-
-    fn set_keyboard_focus(&mut self, focused_id: Option<WidgetId>) {
-        self.focused = self.enabled && focused_id == Some(self.id);
-    }
-
-    fn accessibility_node(&self, ctx: &AccessibilityContext) -> Option<AccessibilityNode> {
-        let mut node = AccessibilityNode::new(
-            AccessibilityId::from(self.id),
-            AccessibilityRole::CheckBox,
-            ctx.screen_bounds(self.rect),
-        )
-        .with_disabled(!self.enabled)
-        .with_focused(self.focused)
-        .with_checked(self.checked);
-        if let Some(label) = &self.accessibility_label {
-            node = node.with_name(label.clone());
-        }
-        if self.enabled {
-            node = node
-                .with_action(AccessibilityAction::Focus)
-                .with_action(AccessibilityAction::Toggle);
-        }
-        Some(node)
-    }
-
-    fn on_accessibility_action(
-        &mut self,
-        request: &AccessibilityActionRequest,
-    ) -> Option<WidgetAction> {
-        if !self.enabled || request.target != AccessibilityId::from(self.id) {
-            return None;
-        }
-        match request.action {
-            AccessibilityAction::Focus => {
-                Some(WidgetAction::Control(ControlAction::FocusRequested { id: self.id }))
-            }
-            AccessibilityAction::Activate | AccessibilityAction::Toggle => {
-                Some(toggle(self.id, &mut self.checked))
-            }
-            _ => None,
-        }
-    }
-
-    fn on_event(&mut self, ev: &Event, ctx: &mut EventCtx) -> Option<WidgetAction> {
-        if !self.enabled {
-            return None;
-        }
-
-        self.pointer.on_toggle_event(ev, ctx, self.rect, self.id, self.focused, &mut self.checked)
-    }
-
-    fn is_capturing(&self) -> bool {
-        self.pointer.pressed.is_some()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::widget::{ControlAction, WidgetId};
 
     #[test]
     fn checked_checkbox_mark_remains_visible_across_themes_and_hover_states() {
