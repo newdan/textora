@@ -83,6 +83,8 @@ struct Remote {
     during_get: Option<Box<dyn FnOnce() + Send>>,
     before_post: Option<Box<dyn FnOnce() + Send>>,
     drop_attachment_on_post: Option<String>,
+    tags: Option<Vec<String>>,
+    submitted_tags: Option<Vec<String>>,
 }
 
 impl Remote {
@@ -185,6 +187,9 @@ impl Remote {
                 if let Some(title) = fields.get("title") {
                     self.title = serde_json::from_str(title).expect("写入标题编码为 JSON");
                 }
+                if let Some(tags) = fields.get("tag") {
+                    self.submitted_tags = serde_json::from_str(tags).expect("标签编码为 JSON 数组");
+                }
                 if let Some(manifest) = fields.get("attachment") {
                     let manifest: serde_json::Value =
                         serde_json::from_str(manifest).expect("multipart 清单为 JSON");
@@ -262,10 +267,14 @@ impl Remote {
                 })
             })
             .collect::<Vec<_>>();
-        json!({
+        let mut detail = json!({
             "object_id": OBJECT, "parent_id": self.notebook_id, "ver": self.version,
             "title": self.title, "content": self.html, "attachment": attachments
-        })
+        });
+        if let Some(tags) = &self.tags {
+            detail["tag"] = json!(tags);
+        }
+        detail
     }
 }
 
@@ -541,6 +550,15 @@ impl Fixture {
         attachments: Vec<RemoteAttachment>,
         approve: impl FnOnce(&Store, &Catalog, &Source, &Mapping, &Baseline) -> Uuid,
     ) -> Self {
+        Self::with_remote_note_and_tags(html, attachments, None, approve)
+    }
+
+    fn with_remote_note_and_tags(
+        html: String,
+        attachments: Vec<RemoteAttachment>,
+        tags: Option<Vec<String>>,
+        approve: impl FnOnce(&Store, &Catalog, &Source, &Mapping, &Baseline) -> Uuid,
+    ) -> Self {
         let remote = Arc::new(Mutex::new(Remote {
             notebook_id: NOTEBOOK,
             destination_writable: true,
@@ -564,6 +582,8 @@ impl Fixture {
             during_get: None,
             before_post: None,
             drop_attachment_on_post: None,
+            tags,
+            submitted_tags: None,
         }));
         let state = remote.clone();
         let server =
@@ -2503,4 +2523,44 @@ fn conflict_copy_and_overwrite_are_separate_and_a_second_remote_change_stops_the
     );
     assert_eq!(fixture.pull(), ItemState::Conflict);
     assert!(choose(ConflictWrite::Overwrite).is_err());
+}
+
+#[test]
+fn path_tag_readback_mismatch_keeps_the_original_binding_until_verified() {
+    let fixture = Fixture::with_remote_note_and_tags(
+        ORIGINAL.to_owned(),
+        vec![],
+        Some(vec!["普通标签".into()]),
+        |store, catalog, source, _, baseline| {
+            let root = Mapping { notebook_id: NOTEBOOK.into(), directory: PathBuf::new() };
+            store.save_mapping(source, &root).expect("改用工作区根映射");
+            store.set_writeback_enabled(source, &root, true).expect("允许测试写回");
+            fs::write(store.workspace().root().join(&baseline.relative_path), "修改正文\n")
+                .expect("保存子目录笔记");
+            approve_saved_note(store, catalog, source, baseline.note_id)
+        },
+    );
+    let original = fixture.binding();
+    assert_eq!(
+        fixture.run_with_grant().expect("提交后核对服务端忽略的标签"),
+        WriteDispatchOutcome::AwaitingReadBack(fixture.queued)
+    );
+    assert_eq!(fixture.binding(), original);
+    assert_eq!(fixture.pull(), ItemState::Deferred);
+    assert_eq!(fixture.binding(), original);
+    let desired = crate::path_tag::for_note(&original.relative_path).expect("笔记仍在子目录");
+    {
+        let mut remote = fixture.remote();
+        assert_eq!(remote.submitted, 1);
+        assert_eq!(remote.submitted_tags, Some(vec!["普通标签".into(), desired.clone()]));
+        assert_eq!(remote.title, TITLE);
+        remote.tags = Some(vec![desired, "普通标签".into()]);
+    }
+    let reopened = fixture.reopen_store();
+    assert_eq!(
+        fixture.retry_write(&reopened, OBJECT).expect("重启后独立回读标签"),
+        WriteDispatchOutcome::Advanced(fixture.queued)
+    );
+    assert_eq!(fixture.binding().version, "2");
+    assert_eq!(fixture.remote().submitted, 1);
 }

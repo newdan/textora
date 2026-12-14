@@ -14,7 +14,7 @@ use crate::send_engine::Submission;
 use crate::store::Source;
 use crate::write_dispatch::WriteGrant;
 
-use super::super::write_contract::{CandidateRequest, valid_revision};
+use super::super::write_contract::{CandidateRequest, TAG_FIELD, valid_revision};
 use super::super::{Call, Error, ErrorKind, decode_envelope, decode_json, parse_server};
 use super::{NOTE_API, Session, SidFormat};
 
@@ -38,8 +38,16 @@ const NOTE_WRITE_VERSION: u16 = 3;
 const EDIT_CONFLICT_CODE: i64 = 1064;
 const CREATE_FIELD_COUNT: usize = 5;
 const MOVE_FIELD_COUNT: usize = 5;
-const EDIT_FIELDS: &[&str] =
-    &["object_id", "ver", "check_conflict", "commit_msg", "title", "content", "attachment"];
+const EDIT_FIELDS: &[&str] = &[
+    "object_id",
+    "ver",
+    "check_conflict",
+    "commit_msg",
+    "title",
+    "content",
+    "attachment",
+    TAG_FIELD,
+];
 
 pub(crate) struct WriteAttachment {
     pub reader: Box<dyn Read + Send>,
@@ -607,7 +615,9 @@ fn check_edit_candidate(candidate: &CandidateRequest<'_>, file_count: usize) -> 
     let has_attachments = !candidate.files().is_empty();
     if !has_conditional_identity(candidate)
         || fields.keys().any(|key| !EDIT_FIELDS.contains(&key.as_str()))
-        || !(fields.contains_key("title") || fields.contains_key("content"))
+        || !(fields.contains_key("title")
+            || fields.contains_key("content")
+            || fields.contains_key(TAG_FIELD))
         || fields.contains_key("attachment") != has_attachments
         || (has_attachments && !fields.contains_key("content"))
         || candidate.files().len() != file_count

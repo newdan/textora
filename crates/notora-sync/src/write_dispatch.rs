@@ -711,7 +711,7 @@ struct WriteDispatch<'a> {
 
 #[derive(Clone, Copy)]
 enum Destination<'a> {
-    Bound(&'a Baseline),
+    Bound { baseline: &'a Baseline, mapping: &'a Mapping },
     New(&'a Mapping),
     Move { baseline: &'a Baseline, origin_grant: &'a WriteGrant },
 }
@@ -880,7 +880,7 @@ impl WriteDispatch<'_> {
         {
             return Ok(WriteDispatchOutcome::local_pending(operation.id, reason));
         }
-        if matches!(destination, Destination::Bound(_)) && unsent && !grant.allows_edit() {
+        if matches!(destination, Destination::Bound { .. }) && unsent && !grant.allows_edit() {
             return Ok(WriteDispatchOutcome::local_pending(
                 operation.id,
                 LocalPendingReason::EditCapability,
@@ -958,10 +958,10 @@ impl WriteDispatch<'_> {
         let Some(baseline) = baseline else {
             return Ok(None);
         };
-        if unsent && !plain_bound_note(self.catalog, self.store, baseline)? {
+        if unsent && !plain_bound_note(self.catalog, self.store, baseline, operation)? {
             return Ok(None);
         }
-        Ok(Some((grant, Destination::Bound(baseline))))
+        Ok(Some((grant, Destination::Bound { baseline, mapping })))
     }
 
     fn move_scope<'a>(
@@ -993,7 +993,7 @@ impl WriteDispatch<'_> {
             baseline.note_id == operation.note_id
                 && baseline.notebook_id == base.notebook_id
                 && baseline.object_id == base.object_id
-                && baseline.relative_path.starts_with(&approval.origin.directory)
+                && approval.origin.contains_note_path(&baseline.relative_path)
         }) else {
             return Ok(None);
         };
@@ -1017,7 +1017,8 @@ impl WriteDispatch<'_> {
         use transport::WriteTarget;
 
         let pending = |reason| Ok(WriteDispatchOutcome::local_pending(operation.id, reason));
-        if let Destination::Bound(base) | Destination::Move { baseline: base, .. } = destination
+        if let Destination::Bound { baseline: base, .. } | Destination::Move { baseline: base, .. } =
+            destination
             && operation
                 .change
                 .base
@@ -1028,11 +1029,11 @@ impl WriteDispatch<'_> {
             return pending(LocalPendingReason::RemoteBaseChanged);
         }
         let target = match destination {
-            Destination::Bound(baseline) => {
+            Destination::Bound { baseline, mapping } => {
                 if let Some(reason) = capability_view::edit_restriction(Some(grant), operation) {
                     return pending(reason);
                 }
-                WriteTarget::Edit(baseline)
+                WriteTarget::Edit { baseline, mapping }
             }
             Destination::New(mapping) => {
                 let Some(path) = create_candidate_path(
@@ -1124,7 +1125,8 @@ impl WriteDispatch<'_> {
             &operation.change.notebook_id,
             self.control,
         )
-        .with_readback_checkpoint(self.store, operation);
+        .with_readback_checkpoint(self.store, operation)
+        .with_expected_tags(self.reconcile_path_tags(operation)?);
         let progress = |stage| self.report_progress(operation, stage);
         let outcome = Sender::new(queue).with_progress(&progress).reconcile(
             self.source,
@@ -1132,6 +1134,29 @@ impl WriteDispatch<'_> {
             &mut transport,
         )?;
         self.finish(outcome)
+    }
+
+    fn reconcile_path_tags(
+        &self,
+        operation: &Operation,
+    ) -> Result<Option<Vec<String>>, store::Error> {
+        if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename) {
+            return Ok(None);
+        }
+        let mappings = self.store.mappings(self.source)?;
+        let Some(mapping) = mappings.iter().find(|mapping| {
+            mapping.notebook_id == operation.change.notebook_id
+                && mapping.directory.as_os_str().is_empty()
+        }) else {
+            return Ok(None);
+        };
+        let baselines = self.store.baselines(self.source)?;
+        let Some(baseline) = bound_edit_baseline(operation, &baselines).filter(|baseline| {
+            operation.change.base.as_ref().is_some_and(|base| base.version == baseline.version)
+        }) else {
+            return Ok(None);
+        };
+        operation.expected_path_tags(self.store, baseline, mapping)
     }
 
     fn finish(&self, outcome: SendOutcome) -> Result<WriteDispatchOutcome, Error> {
@@ -1241,9 +1266,10 @@ fn plain_bound_note(
     catalog: &Catalog,
     store: &Store,
     baseline: &Baseline,
+    operation: &Operation,
 ) -> std::io::Result<bool> {
     baseline
-        .current_same_directory_path(store.workspace(), catalog)
+        .current_edit_path(store.workspace(), catalog, operation.edit_path.as_deref())
         .map(|path| path.is_some())
         .map_err(std::io::Error::other)
 }
@@ -1255,7 +1281,7 @@ fn plain_move_note(
     approval: &MoveApproval,
 ) -> std::io::Result<bool> {
     crate::engine::checked_note_path(store.workspace(), catalog, note_id, |path| {
-        path == approval.local_path && path.starts_with(&approval.destination.directory)
+        path == approval.local_path && approval.destination.contains_note_path(path)
     })
     .map(|path| path.is_some())
     .map_err(std::io::Error::other)
@@ -1263,7 +1289,7 @@ fn plain_move_note(
 
 fn needs_checkpoint(destination: Destination<'_>, operation: &Operation) -> bool {
     match destination {
-        Destination::Bound(baseline) => needs_edit_checkpoint(baseline, operation),
+        Destination::Bound { baseline, .. } => needs_edit_checkpoint(baseline, operation),
         Destination::New(_) => true,
         Destination::Move { baseline, .. } => {
             operation.change.base.as_ref().is_some_and(|base| baseline.version == base.version)
@@ -1364,7 +1390,10 @@ pub fn mapped_edit_baseline<'a>(
         .iter()
         .any(|mapping| {
             mapping.notebook_id == baseline.notebook_id
-                && baseline.relative_path.starts_with(&mapping.directory)
+                && mapping.contains_note_path(&baseline.relative_path)
+                && operation.edit_path.as_ref().is_none_or(|path| {
+                    mapping.directory.as_os_str().is_empty() && mapping.contains_note_path(path)
+                })
         })
         .then_some(baseline)
 }

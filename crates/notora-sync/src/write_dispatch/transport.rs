@@ -6,13 +6,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::engine::{Baseline, PullControl, create_candidate_path};
-use crate::outbound_projection::PreparedSubmission;
+use crate::outbound_projection::{PreparedSubmission, matches_path_tags};
 use crate::outbox::{
     ChangeKind, ExpectedReadBack, MoveApproval, Observation, Operation, RemoteDisposition,
     RemoteRevision, UploadedAttachment,
 };
 use crate::send_engine::{Lookup, Submission, Transport, WriteCapability};
 use crate::store::{self, Mapping, Source, Store};
+use crate::synology::write_contract::TAG_FIELD;
 use crate::synology::{
     self, ErrorKind, NoteDetail, NoteDisposition, NotebookAccess, NotebookKind, Session,
     WriteAttachment,
@@ -45,6 +46,7 @@ pub(super) struct SessionWriteTransport<'session, 'revision> {
     control: &'session PullControl,
     prepared: Option<PreparedWrite<'session, 'revision>>,
     readback_checkpoint: Option<(&'session Store, Uuid, CheckpointKind)>,
+    expected_tags: Option<Vec<String>>,
     write_permit: Option<WritePermit<'session>>,
     upload_observer: Option<SharedWriteObserver>,
     unsent_error: Option<TransportError>,
@@ -74,7 +76,7 @@ enum CheckpointKind {
 }
 
 pub(super) enum WriteTarget<'a> {
-    Edit(&'a Baseline),
+    Edit { baseline: &'a Baseline, mapping: &'a Mapping },
     Move { baseline: &'a Baseline, approval: &'a MoveApproval, origin: &'a WriteGrant },
     Create { mapping: &'a Mapping, path: PathBuf },
 }
@@ -87,7 +89,9 @@ impl WriteTarget<'_> {
     ) -> Result<Option<PreparedSubmission<'a>>, crate::outbound_projection::Error> {
         use crate::outbound_projection::*;
         match self {
-            Self::Edit(base) => prepare_bound_edit(store, base, operation),
+            Self::Edit { baseline, mapping } => {
+                prepare_mapped_edit(store, baseline, operation, mapping)
+            }
             Self::Move { baseline, .. } => prepare_move(store, baseline, operation).map(Some),
             Self::Create { .. } if operation.change.revision.attachments.is_empty() => {
                 prepare_create(store, operation).map(Some)
@@ -147,6 +151,7 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
             control,
             prepared: None,
             readback_checkpoint: None,
+            expected_tags: None,
             write_permit: None,
             upload_observer: None,
             unsent_error: None,
@@ -162,6 +167,13 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         let (store, catalog) = (dispatch.store, dispatch.catalog);
         let mut transport =
             Self::new(dispatch.session, SessionScope::Write(grant), dispatch.control);
+        transport.expected_tags = submission
+            .request
+            .parameters()
+            .get(TAG_FIELD)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
         let snapshot = |base: &Baseline| -> Result<Value, store::Error> {
             Ok(serde_json::from_slice(&store.object(&base.metadata)?)?)
         };
@@ -173,7 +185,7 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
                 .collect::<Result<Vec<_>, _>>()
         };
         transport.prepared = Some(match target {
-            WriteTarget::Edit(baseline) => PreparedWrite::Edit(PreparedEdit {
+            WriteTarget::Edit { baseline, .. } => PreparedWrite::Edit(PreparedEdit {
                 snapshot: snapshot(baseline)?,
                 files: files()?,
                 submission,
@@ -214,6 +226,11 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         self
     }
 
+    pub(super) fn with_expected_tags(mut self, expected_tags: Option<Vec<String>>) -> Self {
+        self.expected_tags = expected_tags;
+        self
+    }
+
     pub(super) fn with_write_permit(mut self, permit: Option<WritePermit<'session>>) -> Self {
         self.write_permit = permit;
         self
@@ -235,7 +252,7 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
     ) -> Result<(), TransportError> {
         let (store, local_path_matches) = match prepared {
             PreparedWrite::Edit(edit) => {
-                if !super::plain_bound_note(edit.catalog, edit.store, edit.baseline)? {
+                if !super::plain_bound_note(edit.catalog, edit.store, edit.baseline, operation)? {
                     return Err(TransportError::WriteBlocked(LocalPendingReason::LocalNoteChanged));
                 }
                 (edit.store, true)
@@ -452,7 +469,9 @@ impl Transport for SessionWriteTransport<'_, '_> {
         let unchanged =
             ["object_id", "parent_id", "ver", "title", "content", "attachment", "attachments"]
                 .iter()
-                .all(|field| current.raw.get(field) == snapshot.get(field));
+                .all(|field| current.raw.get(field) == snapshot.get(field))
+                && (self.expected_tags.is_none()
+                    || current.raw.get(TAG_FIELD) == snapshot.get(TAG_FIELD));
         if unchanged {
             let denied_reason = if move_destination.is_some() {
                 LocalPendingReason::MovePermissionChanged
@@ -567,6 +586,9 @@ impl Transport for SessionWriteTransport<'_, '_> {
         let Some(note) = self.active_detail(allowed_notebook, object_id, notebook_id)? else {
             return Ok(None);
         };
+        if self.expected_tags.as_ref().is_some_and(|tags| !matches_path_tags(&note.raw, tags)) {
+            return Ok(None);
+        }
         let attachment_names = synology::read_attachment_names(&note.raw)?;
         let Some(attachments) = self.download_readback_files(&note)? else { return Ok(None) };
         if self.control.is_paused() {

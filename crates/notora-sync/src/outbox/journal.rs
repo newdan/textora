@@ -316,12 +316,20 @@ impl<'a> Journal<'a> {
     }
 
     pub(super) fn insert(&self, operation: &Operation) -> Result<(), Error> {
-        self.transaction.execute(
+        Self::insert_in(&self.transaction, &self.source_id, operation)
+    }
+
+    pub(super) fn insert_in(
+        transaction: &Transaction<'_>,
+        source_id: &str,
+        operation: &Operation,
+    ) -> Result<(), Error> {
+        transaction.execute(
             "INSERT INTO outbox_operations (operation_id, source_id, note_id, state, record)
              VALUES (?1, ?2, ?3, 'queued', ?4)",
             params![
                 operation.id.to_string(),
-                self.source_id,
+                source_id,
                 operation.note_id.to_string(),
                 serde_json::to_string(operation)?
             ],

@@ -333,7 +333,7 @@ impl Store {
         Ok(resources)
     }
 
-    fn publish_baseline(
+    pub(super) fn publish_baseline(
         transaction: &Transaction<'_>,
         source: &Source,
         baseline: &Baseline,

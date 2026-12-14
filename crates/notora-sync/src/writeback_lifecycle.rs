@@ -417,7 +417,7 @@ impl LifecycleRequest<'_> {
         destination: &Mapping,
     ) -> Result<Decision, Error> {
         let Some(origin) =
-            origin.filter(|mapping| self.baseline.relative_path.starts_with(&mapping.directory))
+            origin.filter(|mapping| mapping.contains_note_path(&self.baseline.relative_path))
         else {
             return Ok(Decision::Deferred(DeferredReason::OriginMappingChanged));
         };
@@ -456,8 +456,8 @@ impl LifecycleRequest<'_> {
             return Ok(Decision::Deferred(DeferredReason::UnsupportedLocalNote));
         }
         let Some(origin) = self.origin_mapping(mappings).filter(|mapping| {
-            self.baseline.relative_path.starts_with(&mapping.directory)
-                && entry.original_relative_path.starts_with(&mapping.directory)
+            mapping.contains_note_path(&self.baseline.relative_path)
+                && mapping.contains_note_path(&entry.original_relative_path)
         }) else {
             return Ok(Decision::Deferred(DeferredReason::OriginMappingChanged));
         };
@@ -576,7 +576,7 @@ impl LifecycleRequest<'_> {
 }
 
 fn mapping_at<'a>(mappings: &'a [Mapping], path: &Path) -> Result<Option<&'a Mapping>, Error> {
-    let mut matching = mappings.iter().filter(|mapping| path.starts_with(&mapping.directory));
+    let mut matching = mappings.iter().filter(|mapping| mapping.contains_note_path(path));
     let first = matching.next();
     if matching.next().is_some() {
         return Err(Error::AmbiguousMapping);

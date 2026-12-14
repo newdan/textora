@@ -132,7 +132,7 @@ pub(super) fn prepare<R: Reader>(
     let (note_id, relative_path) = if let Some(base) = base {
         (base.note_id, local.path.clone().unwrap_or_else(|| base.relative_path.clone()))
     } else {
-        (NoteId::generate(), allocate_path(context, mapping, &detail.listing.title)?)
+        (NoteId::generate(), allocate_path(context, mapping, detail)?)
     };
     let aliases = base
         .filter(|base| base.object_id == detail.listing.object_id)
@@ -281,10 +281,11 @@ fn prepare_snapshot<R: Reader>(
 fn allocate_path<R: Reader>(
     context: &PullContext<'_, R>,
     mapping: &Mapping,
-    title: &str,
+    detail: &Detail,
 ) -> Result<PathBuf, Error> {
-    let directory = context.store.validate_mapping_path(&mapping.directory)?;
-    create_workspace_directories(context.workspace, &mapping.directory)?;
+    let relative = initial_directory(mapping, &detail.metadata);
+    let directory = context.store.validate_mapping_path(&relative)?;
+    create_workspace_directories(context.workspace, &relative)?;
     let occupied = context
         .catalog
         .active_notes()?
@@ -293,14 +294,35 @@ fn allocate_path<R: Reader>(
         .collect::<Vec<_>>();
     let allocation = allocate_title_bound_file_name(
         &directory,
-        &mapping.directory,
-        &normalize_title_file_stem(title),
+        &relative,
+        &normalize_title_file_stem(&detail.listing.title),
         DocumentKind::Markdown,
         None,
         &occupied,
     )?
     .ok_or(Error::NoFileName)?;
-    Ok(mapping.directory.join(allocation.file_name))
+    Ok(relative.join(allocation.file_name))
+}
+
+fn initial_directory(mapping: &Mapping, metadata: &serde_json::Value) -> PathBuf {
+    if mapping.directory.as_os_str().is_empty() {
+        return crate::path_tag::directory(metadata).unwrap_or_default();
+    }
+    mapping.directory.clone()
+}
+
+pub(super) fn matches_initial_directory(
+    store: &Store,
+    mapping: &Mapping,
+    target: &Baseline,
+) -> Result<bool, Error> {
+    let parent = target.relative_path.parent();
+    if !mapping.directory.as_os_str().is_empty() {
+        return Ok(parent == Some(&mapping.directory));
+    }
+    let metadata =
+        serde_json::from_slice(&store.object(&target.metadata)?).map_err(StoreError::from)?;
+    Ok(parent == Some(initial_directory(mapping, &metadata).as_path()))
 }
 
 pub(super) fn note_title(title: &str) -> String {

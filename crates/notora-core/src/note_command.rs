@@ -876,7 +876,11 @@ fn move_note(
     request: MoveNoteRequest,
 ) -> Result<NoteCommandResult, NoteCommandError> {
     let note = active_note(catalog, request.note_id)?;
-    let target_directory = resolve_target_directory(workspace, Some(&request.target_directory))?;
+    let destination = request.target_directory.as_path();
+    let target_directory = resolve_target_directory(
+        workspace,
+        (!destination.as_os_str().is_empty()).then_some(destination),
+    )?;
     let file_name = note
         .relative_path
         .file_name()
@@ -1567,6 +1571,19 @@ mod move_note {
         assert_eq!(moved.note.note_id, created.note.note_id);
         assert_eq!(moved.note.relative_path, std::path::PathBuf::from("archive/无标题.mmap.md"));
         assert!(directory.path().join(&moved.note.relative_path).is_file());
+
+        let returned = execute_note_command(
+            &workspace,
+            &catalog,
+            NoteCommand::Move(MoveNoteRequest {
+                note_id: moved.note.note_id,
+                target_directory: std::path::PathBuf::new(),
+            }),
+        )
+        .expect("将笔记移回工作区根目录");
+        assert_eq!(returned.note.relative_path, created.note.relative_path);
+        assert_eq!(returned.note.note_id, created.note.note_id);
+        assert!(workspace.root().join(&returned.note.relative_path).is_file());
     }
 
     #[test]

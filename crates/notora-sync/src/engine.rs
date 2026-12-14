@@ -530,8 +530,9 @@ impl<R: Reader> PullJob<'_, R> {
                     && stale_edit_versions
                         .contains(&(listing.object_id.as_str(), listing.version.as_str())));
             let pending_edit = pending_edits.get(listing.object_id.as_str()).filter(|edit| {
-                has_atomic_edit_attachments(edit.operation)
-                    && !checkpoints.restored.contains(&listing.object_id)
+                !checkpoints.restored.contains(&listing.object_id)
+                    && (has_atomic_edit_attachments(edit.operation)
+                        || matches!(edit.content, PendingEditContent::Exact(_)))
             });
             let pending_move = pending_moves.get(listing.object_id.as_str());
             let deferred = if let Some(failure) = checkpoints.failures.get(&listing.object_id) {
@@ -563,7 +564,7 @@ impl<R: Reader> PullJob<'_, R> {
                 )
                 .map_err(|error| error.with_partial_pull(&mut report.items))?
             } else if let Some((base, edit)) = base.zip(pending_edit) {
-                pending_item(control, base.note_id, edit.defers(&context, base, &listing))
+                pending_item(control, base.note_id, edit.defers(&context, base, &listing, mapping))
                     .map_err(|error| error.with_partial_pull(&mut report.items))?
             } else {
                 pending_creates
@@ -575,7 +576,9 @@ impl<R: Reader> PullJob<'_, R> {
             } else {
                 let item_source = if base.is_none() && legacy.has_revision(&listing) {
                     PullItemSource::LegacyCandidate
-                } else if pending_edit.is_some() {
+                } else if pending_edit
+                    .is_some_and(|edit| has_atomic_edit_attachments(edit.operation))
+                {
                     PullItemSource::AwaitingAttachmentConfirmation
                 } else if pending_move.is_some() {
                     PullItemSource::AwaitingMoveConfirmation
@@ -760,7 +763,7 @@ impl<'a> PendingMove<'a> {
             || binding.version != origin.version
             || approval.origin.notebook_id != origin.notebook_id
             || approval.destination.notebook_id != operation.change.notebook_id
-            || !binding.relative_path.starts_with(&approval.origin.directory)
+            || !approval.origin.contains_note_path(&binding.relative_path)
         {
             return None;
         }
@@ -836,6 +839,7 @@ struct PendingBoundEdit<'a> {
 
 enum PendingEditContent<'a> {
     Atomic(&'a ExpectedReadBack),
+    Exact(&'a ExpectedReadBack),
     Confirmed(&'a ExpectedReadBack),
 }
 
@@ -972,6 +976,21 @@ fn pending_bound_edits<'a>(
                         },
                     ..
                 } if atomic => (PendingEditContent::Atomic(retained), response.as_ref()),
+                Phase::Submitting { expected: SubmissionExpectation::Exact(expected) } => {
+                    (PendingEditContent::Exact(expected), None)
+                }
+                Phase::AwaitingReadBack {
+                    expected: SubmissionExpectation::Exact(expected),
+                    response,
+                } => (PendingEditContent::Exact(expected), Some(response)),
+                Phase::NeedsReconciliation {
+                    pending:
+                        Reconciliation::Submission {
+                            expected: SubmissionExpectation::Exact(expected),
+                            response,
+                        },
+                    ..
+                } => (PendingEditContent::Exact(expected), response.as_ref()),
                 Phase::Confirmed { remote, content } => {
                     (PendingEditContent::Confirmed(content), Some(remote))
                 }
@@ -1002,11 +1021,12 @@ impl PendingBoundEdit<'_> {
         context: &PullContext<'_, impl Reader>,
         base: &Baseline,
         listing: &Listing,
+        mapping: &Mapping,
     ) -> Result<bool, Error> {
         let expected = match self.content {
-            PendingEditContent::Atomic(expected) | PendingEditContent::Confirmed(expected) => {
-                expected
-            }
+            PendingEditContent::Atomic(expected)
+            | PendingEditContent::Exact(expected)
+            | PendingEditContent::Confirmed(expected) => expected,
         };
         let matches_revision = self.receipt.map_or_else(
             || listing.version != self.origin.version,
@@ -1017,6 +1037,11 @@ impl PendingBoundEdit<'_> {
             || listing.notebook_id != self.origin.notebook_id
             || listing.title != expected.title
             || !matches_revision
+        {
+            return Ok(false);
+        }
+        if matches!(self.content, PendingEditContent::Exact(_))
+            && self.operation.expected_path_tags(context.store, base, mapping)?.is_none()
         {
             return Ok(false);
         }
@@ -1040,7 +1065,9 @@ impl PendingBoundEdit<'_> {
                     .map_err(io::Error::other)?;
                 matches_named_atomic_readback(self.operation, expected, &observed, &names)
             }
-            PendingEditContent::Confirmed(expected) => expected == &observed,
+            PendingEditContent::Exact(expected) | PendingEditContent::Confirmed(expected) => {
+                expected == &observed
+            }
         })
     }
 }
@@ -1497,7 +1524,7 @@ impl<R: Reader> PullContext<'_, R> {
             };
             if healthy || repair().is_ok() {
                 let state =
-                    if local.matches(base) && base.relative_path.starts_with(&mapping.directory) {
+                    if local.matches(base) && mapping.contains_note_path(&base.relative_path) {
                         if healthy { ItemState::Unchanged } else { ItemState::Applied }
                     } else {
                         ItemState::LocalOnly
@@ -1526,7 +1553,7 @@ impl<R: Reader> PullContext<'_, R> {
         }
         let can_reuse = !force_detail
             && (base.is_some()
-                || target.relative_path.parent() == Some(mapping.directory.as_path()))
+                || publication::matches_initial_directory(self.store, mapping, target)?)
             && target.notebook_id == listing.notebook_id
             && target.version == listing.version
             && target.converter_version == CONVERTER_VERSION
@@ -1537,7 +1564,7 @@ impl<R: Reader> PullContext<'_, R> {
             return Ok(None);
         }
         if base.is_some()
-            && (!target.relative_path.starts_with(&mapping.directory)
+            && (!mapping.contains_note_path(&target.relative_path)
                 || local.path.as_ref().is_some_and(|path| path != &target.relative_path))
         {
             capture_conflict(
@@ -1565,7 +1592,7 @@ impl<R: Reader> PullContext<'_, R> {
         verify_listing(listing, &detail.listing)?;
         let mut target = prepare(self, &detail, mapping, base, local)?;
         let note_id = Some(target.note_id);
-        let target_in_scope = target.relative_path.starts_with(&mapping.directory);
+        let target_in_scope = mapping.contains_note_path(&target.relative_path);
         let matched_queued_save =
             if let Some(base) = base.filter(|base| !target_in_scope || !local.matches(base)) {
                 if same_remote_revision(base, &target) {

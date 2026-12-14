@@ -1676,3 +1676,136 @@ fn retrying_one_object_does_not_download_another_object() {
     assert_eq!(report.items[0].state, ItemState::Applied);
     assert_eq!(reader.0.detail_requests.get(), 1);
 }
+
+#[test]
+fn root_mapping_publishes_into_root_and_updates_a_note_moved_to_a_child_directory() {
+    use notora_core::note_command::{MoveNoteRequest, NoteCommand, execute_note_command};
+    use notora_sync::engine::{ConflictResolution, ConflictResolutionJob};
+
+    let directory = tempfile::tempdir().expect("创建测试工作区");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
+        .expect("打开笔记目录");
+    let store = Store::open(&workspace).expect("打开同步库");
+    let source = store.select_source("https://nas.example", "reader").expect("登记合成来源");
+    let reader = FixtureReader {
+        version: Cell::new(1),
+        detail_requests: Cell::new(0),
+        body: RefCell::new("<p>初始正文</p>".into()),
+        title: RefCell::new("纪要".into()),
+        disposition: Cell::new(Disposition::Active),
+    };
+    store.select_root_mapping(&source, &reader.listing().notebook_id).expect("选择根笔记本");
+    let control = PullControl::default();
+    let interrupted = pull(&workspace, &catalog, &store, &source, &reader, &control, |progress| {
+        if let Progress::Note { stage: NoteStage::Applying, .. } = progress {
+            control.pause();
+        }
+    })
+    .expect("暂存根目录笔记后暂停");
+    assert_eq!(interrupted.items[0].state, ItemState::Deferred);
+    let requests_at_pause = reader.detail_requests.get();
+    control.resume();
+    let run = || {
+        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {}).expect("执行拉取")
+    };
+    assert_eq!(run().items[0].state, ItemState::Applied);
+    assert_eq!(reader.detail_requests.get(), requests_at_pause, "恢复时应复用根目录的暂存版本");
+    let original = store.baselines(&source).expect("读取共同基线").remove(0);
+    assert_eq!(original.relative_path, PathBuf::from("纪要.md"));
+
+    let child = PathBuf::from("归档");
+    fs::create_dir(workspace.root().join(&child)).expect("创建子目录");
+    let moved = execute_note_command(
+        &workspace,
+        &catalog,
+        NoteCommand::Move(MoveNoteRequest { note_id: original.note_id, target_directory: child }),
+    )
+    .expect("将同一笔记移到子目录")
+    .note;
+    reader.version.set(2);
+    reader.body.replace("<p>更新后的正文</p>".into());
+    assert_eq!(run().items[0].state, ItemState::Conflict);
+    let conflict = store
+        .conflict_snapshot(&source, &original.object_id)
+        .expect("读取移动后的冲突")
+        .expect("需要核对笔记位置变化");
+    let resolution = ConflictResolutionJob {
+        workspace: &workspace,
+        catalog: &catalog,
+        store: &store,
+        source: &source,
+        reader: &reader,
+        control: &control,
+    };
+    assert_eq!(
+        resolution
+            .resolve(&conflict.version, ConflictResolution::AdoptRemote)
+            .expect("可以在映射内的子目录采纳远端版本"),
+        ItemState::Applied
+    );
+    reader.version.set(3);
+    reader.body.replace("<p>随后自动更新的正文</p>".into());
+    assert_eq!(run().items[0].state, ItemState::Applied);
+    assert!(!workspace.root().join(&original.relative_path).exists());
+    assert_eq!(
+        fs::read_to_string(workspace.root().join(&moved.relative_path))
+            .expect("读取子目录中的笔记"),
+        "随后自动更新的正文\n"
+    );
+    assert_eq!(
+        store.baselines(&source).expect("读取更新后的基线")[0].relative_path,
+        moved.relative_path
+    );
+}
+
+struct TaggedNote(FixtureReader);
+
+impl Reader for TaggedNote {
+    fn list(&self) -> io::Result<Vec<Listing>> {
+        self.0.list()
+    }
+
+    fn detail(&self, listing: &Listing) -> io::Result<Detail> {
+        let mut detail = self.0.detail(listing)?;
+        detail.metadata["tag"] = serde_json::json!(["日常", "Notora:path/项目/会议"]);
+        Ok(detail)
+    }
+
+    fn download(&self, _: &Detail, _: &Attachment, _: &mut dyn Write) -> io::Result<()> {
+        panic!("测试笔记没有附件")
+    }
+}
+
+#[test]
+fn only_workspace_root_binding_restores_tagged_directories_on_first_pull() {
+    for (mapped, expected) in [("", "项目/会议/纪要.md"), ("原目录", "原目录/纪要.md")]
+    {
+        let directory = tempfile::tempdir().expect("创建工作区");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+        let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
+            .expect("打开目录索引");
+        let store = Store::open(&workspace).expect("打开同步库");
+        let source = store.select_source("https://nas.example", "reader").expect("选择来源");
+        let reader = TaggedNote(FixtureReader {
+            version: Cell::new(1),
+            detail_requests: Cell::new(0),
+            body: RefCell::new("<p>正文</p>".into()),
+            title: RefCell::new("纪要".into()),
+            disposition: Cell::new(Disposition::Active),
+        });
+        let mapping =
+            Mapping { notebook_id: reader.0.listing().notebook_id, directory: mapped.into() };
+        store.save_mapping(&source, &mapping).expect("保存映射");
+        let run = || {
+            pull(&workspace, &catalog, &store, &source, &reader, &PullControl::default(), |_| {})
+                .expect("拉取带路径标签的笔记")
+        };
+        assert_eq!(run().items[0].state, ItemState::Applied);
+        let binding = store.baselines(&source).expect("读取基线").remove(0);
+        assert_eq!(binding.relative_path, PathBuf::from(expected));
+        assert_eq!(binding.title, "纪要");
+        assert_eq!(run().items[0].state, ItemState::Unchanged);
+        assert!(workspace.root().join(expected).is_file());
+    }
+}

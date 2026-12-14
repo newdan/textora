@@ -235,6 +235,9 @@ pub struct Operation {
     /// Exact mapping directory under which the local creation was approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) create_directory: Option<PathBuf>,
+    /// The local destination approved for an edit after a move within a root mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edit_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_approval: Option<MoveApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,7 +317,7 @@ impl Operation {
 }
 
 #[derive(Clone, Copy)]
-enum MappingApproval<'a> {
+pub(crate) enum MappingApproval<'a> {
     Review(&'a Mapping),
     Observed(&'a Mapping),
 }
@@ -419,7 +422,7 @@ impl<'a> Outbox<'a> {
             || change.notebook_id != approval.destination.notebook_id
             || approval.origin == approval.destination
             || !change.revision.attachments.is_empty()
-            || !approval.local_path.starts_with(&approval.destination.directory)
+            || !approval.destination.contains_note_path(&approval.local_path)
             || !mappings.contains(&approval.origin)
             || !mappings.contains(&approval.destination)
         {
@@ -440,6 +443,7 @@ impl<'a> Outbox<'a> {
             uploaded_attachments: Vec::new(),
             confirmed_atomic_uploads: Vec::new(),
             create_directory: None,
+            edit_path: None,
             move_approval: Some(approval),
             recycle_approval: None,
             reviewed_epoch,
@@ -461,7 +465,7 @@ impl<'a> Outbox<'a> {
         change: Change,
         mapping: &Mapping,
     ) -> Result<Operation, Error> {
-        self.enqueue_approved(source, note_id, change, Some(MappingApproval::Review(mapping)))
+        self.enqueue_approved(source, note_id, change, Some(MappingApproval::Review(mapping)), None)
     }
 
     pub(crate) fn enqueue_observed_for_mapping(
@@ -471,7 +475,13 @@ impl<'a> Outbox<'a> {
         change: Change,
         mapping: &Mapping,
     ) -> Result<Operation, Error> {
-        self.enqueue_approved(source, note_id, change, Some(MappingApproval::Observed(mapping)))
+        self.enqueue_approved(
+            source,
+            note_id,
+            change,
+            Some(MappingApproval::Observed(mapping)),
+            None,
+        )
     }
 
     /// Called after the editor or file monitor has persisted an immutable saved revision.
@@ -481,17 +491,27 @@ impl<'a> Outbox<'a> {
         note_id: NoteId,
         change: Change,
     ) -> Result<Operation, Error> {
-        self.enqueue_approved(source, note_id, change, None)
+        self.enqueue_approved(source, note_id, change, None, None)
     }
 
-    fn enqueue_approved(
+    pub(crate) fn enqueue_approved(
         &self,
         source: &Source,
         note_id: NoteId,
         mut change: Change,
         approval: Option<MappingApproval<'_>>,
+        edit_path: Option<PathBuf>,
     ) -> Result<Operation, Error> {
         change.validate()?;
+        if let Some(path) = &edit_path
+            && (!matches!(change.kind, ChangeKind::Edit | ChangeKind::Rename)
+                || approval.is_none_or(|approval| {
+                    let mapping = approval.mapping();
+                    !mapping.directory.as_os_str().is_empty() || !mapping.contains_note_path(path)
+                }))
+        {
+            return Err(Error::InvalidChange);
+        }
         let journal = Journal::begin(self.store, source, SourceScope::Active)?;
         let mapping = approval.map(MappingApproval::mapping);
         let reviewed_epoch = self.approval_epoch(source, mapping, &change.notebook_id)?;
@@ -502,7 +522,7 @@ impl<'a> Outbox<'a> {
             .filter(|_| change.kind == ChangeKind::Create)
             .map(|mapping| mapping.directory.clone());
         if let Some(approval) = approval
-            && let Some(refreshed) = reapprove_drafts(
+            && let Some(mut refreshed) = reapprove_drafts(
                 &journal,
                 (source, note_id),
                 &change,
@@ -511,12 +531,14 @@ impl<'a> Outbox<'a> {
                 reviewed_epoch,
             )?
         {
+            refreshed.edit_path = edit_path;
             return journal.update_and_commit(refreshed);
         }
         if let Some(latest) = &mut latest {
             rebase_following_save(latest, previous.as_ref(), &mut change);
             if transition::can_merge(latest, &change, create_directory.as_deref()) {
                 transition::merge(latest, change, create_directory);
+                latest.edit_path = edit_path;
                 latest.reviewed_epoch = reviewed_epoch;
                 return journal.update_and_commit(latest.clone());
             }
@@ -529,6 +551,7 @@ impl<'a> Outbox<'a> {
             uploaded_attachments: vec![],
             confirmed_atomic_uploads: Vec::new(),
             create_directory,
+            edit_path,
             move_approval: None,
             recycle_approval: None,
             reviewed_epoch,
@@ -552,6 +575,45 @@ impl<'a> Outbox<'a> {
             return Err(store::Error::StaleMapping.into());
         }
         Ok(self.store.writeback_state(source)?.map(|state| state.approval_epoch))
+    }
+
+    /// Add the conditional tag edit to the same transaction that establishes the new binding.
+    /// A newer queued save already carries the directory through the regular edit projection.
+    pub(crate) fn enqueue_created_path_tag(
+        transaction: &rusqlite::Transaction<'_>,
+        source: &Source,
+        creation: &Operation,
+    ) -> Result<(), Error> {
+        let remote = creation.create_receipt().ok_or(Error::InvalidChange)?;
+        let source_id = source.id.to_string();
+        let (latest, _) = Journal::latest_for_note(transaction, &source_id, creation.note_id)?;
+        if latest.as_ref() != Some(creation) {
+            return Ok(());
+        }
+        let revision = &creation.change.revision;
+        let edit = Operation {
+            id: Uuid::new_v4(),
+            note_id: creation.note_id,
+            change: Change {
+                kind: ChangeKind::Edit,
+                notebook_id: remote.notebook_id.clone(),
+                base: Some(remote.clone()),
+                revision: SavedRevision {
+                    title: revision.title.clone(),
+                    markdown_digest: revision.markdown_digest.clone(),
+                    attachments: Vec::new(),
+                },
+            },
+            phase: Phase::Queued,
+            uploaded_attachments: Vec::new(),
+            confirmed_atomic_uploads: Vec::new(),
+            create_directory: None,
+            edit_path: None,
+            move_approval: None,
+            recycle_approval: None,
+            reviewed_epoch: creation.reviewed_epoch,
+        };
+        Journal::insert_in(transaction, &source_id, &edit)
     }
 
     /// Claims only new work. An interrupted request remains in its own lane until reconciled.
@@ -945,7 +1007,7 @@ fn binding_matches(
         && binding.version == base.version
         && binding.notebook_id == base.notebook_id
         && mapping.notebook_id == base.notebook_id
-        && binding.relative_path.starts_with(&mapping.directory)
+        && mapping.contains_note_path(&binding.relative_path)
 }
 
 fn reapprove_drafts(
@@ -1018,7 +1080,7 @@ fn verify_reapproval_base(
     let binding = journal.binding(stale.note_id, current)?.ok_or(Error::Transition)?;
     if binding.notebook_id != current.notebook_id
         || binding.version != current.version
-        || !binding.relative_path.starts_with(&mapping.directory)
+        || !mapping.contains_note_path(&binding.relative_path)
         || (previous.version == current.version
             && !journal.has_resolved_remote_change(source, &binding)?)
     {

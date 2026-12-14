@@ -20,6 +20,71 @@ const BOOK: &str = "fixture-notebook";
 const NOTES: &str = "会议";
 
 #[test]
+fn root_mapping_captures_root_and_child_notes_without_internal_files_and_reopens_outbox() {
+    let fixture = Fixture::new();
+    let old_path = "会议/已有笔记.md";
+    let old_body = "选择根映射之前的正文";
+    let old_note = fixture.note(old_path, "已有笔记", old_body, DocumentKind::Markdown);
+    fixture.enable_capture();
+    fixture.store.remove_mapping(&fixture.source, BOOK).expect("移除初始子目录映射");
+    fixture.store.select_root_mapping(&fixture.source, BOOK).expect("选择工作区根映射");
+    let untouched = || fixture.capture(&[observed_save(old_note, old_path, old_body)]);
+    assert!(untouched().is_empty(), "新映射默认只读");
+    fixture.enable_capture();
+    assert!(untouched().is_empty(), "现有的未修改正文仍需单独批准");
+
+    let body = "保存后送往同一本笔记本的正文";
+    let mut expected_notes = Vec::new();
+    for path in ["根笔记.md", "子目录/笔记.md"] {
+        let note = fixture.note(path, "待发送", body, DocumentKind::Markdown);
+        let captured = fixture.capture(&[observed_save(note, path, body)]);
+        assert!(captured[0].operation.is_ok());
+        expected_notes.push(note);
+    }
+    for path in [".notora/内部.md", "Note Station 资源/内部.md"] {
+        let note = fixture.note(path, "内部文件", body, DocumentKind::Markdown);
+        assert!(fixture.capture(&[observed_save(note, path, body)]).is_empty());
+    }
+
+    let reopened = Store::open(&fixture.workspace).expect("重开工作区以检查操作队列");
+    let operations = Outbox::open(&reopened)
+        .expect("重开操作队列")
+        .operations(&fixture.source)
+        .expect("重读根映射产生的操作");
+    assert_eq!(operations.len(), expected_notes.len());
+    let mapping = fixture.preview();
+    for operation in operations {
+        assert!(expected_notes.contains(&operation.note_id));
+        assert_eq!(operation.change.kind, ChangeKind::Create);
+        assert_eq!(operation.change.notebook_id, BOOK);
+        assert_eq!(
+            operation.create_directory.as_deref(),
+            Some(mapping.mapping().directory.as_path())
+        );
+    }
+}
+
+#[test]
+fn root_mapping_keeps_internal_attachments_out_of_writeback() {
+    let fixture = Fixture::new();
+    fixture.store.remove_mapping(&fixture.source, BOOK).expect("移除初始子目录映射");
+    fixture.store.select_root_mapping(&fixture.source, BOOK).expect("选择工作区根映射");
+    for (name, path, target) in [
+        ("元数据", ".notora/private.bin", ".notora/private.bin"),
+        ("同步资源", "Note Station 资源/private.bin", "Note%20Station%20资源/private.bin"),
+        ("隐藏文件", "子目录/.hidden/private.bin", "子目录/.hidden/private.bin"),
+    ] {
+        fixture.write(path, "保留文件的字节");
+        let markdown = format!("[文件]({target})");
+        let note = fixture.note(&format!("{name}.md"), name, &markdown, DocumentKind::Markdown);
+        assert_eq!(
+            entry(&fixture.preview(), note).state,
+            ReviewState::Skipped(SkipReason::UnsafePath)
+        );
+    }
+}
+
+#[test]
 fn reviewed_copy_queues_an_independent_create_with_both_kinds_of_attachment() {
     let fixture = Fixture::new();
     let path = "会议/原笔记.md";

@@ -21,11 +21,11 @@ use crate::outbox::{
     AttachmentIntent, ChangeKind, ExpectedReadBack, Operation, Phase, RemoteDisposition,
     UploadedAttachment, inline_attachment_reference,
 };
-use crate::store::{self, Store, valid_digest};
+use crate::store::{self, Mapping, Store, valid_digest};
 use crate::synology::write_contract::{
     self, CandidateRequest, EditAttachmentPart, InvalidRequest, NoteEdit, NoteRevision,
 };
-use crate::synology::{Attachment, read_attachments};
+use crate::synology::{Attachment, note_tag_names, read_attachments};
 
 #[derive(Debug)]
 pub struct PreparedSubmission<'a> {
@@ -61,9 +61,84 @@ pub fn prepare_bound_edit<'a>(
     baseline: &Baseline,
     operation: &'a Operation,
 ) -> Result<Option<PreparedSubmission<'a>>, Error> {
+    prepare_bound_edit_with_tags(store, baseline, operation, None)
+}
+
+pub(crate) fn prepare_mapped_edit<'a>(
+    store: &Store,
+    baseline: &Baseline,
+    operation: &'a Operation,
+    mapping: &Mapping,
+) -> Result<Option<PreparedSubmission<'a>>, Error> {
+    let tags = operation.expected_path_tags(store, baseline, mapping)?;
+    prepare_bound_edit_with_tags(store, baseline, operation, tags.as_deref())
+}
+
+impl Operation {
+    pub(crate) fn expected_path_tags(
+        &self,
+        store: &Store,
+        baseline: &Baseline,
+        mapping: &Mapping,
+    ) -> Result<Option<Vec<String>>, store::Error> {
+        let path = self.edit_path.as_deref().unwrap_or(&baseline.relative_path);
+        expected_path_tags(store, baseline, &mapping.directory, path)
+    }
+}
+
+pub(crate) fn expected_path_tags(
+    store: &Store,
+    baseline: &Baseline,
+    directory: &Path,
+    path: &Path,
+) -> Result<Option<Vec<String>>, store::Error> {
+    if !directory.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let metadata = serde_json::from_slice(&store.object(&baseline.metadata)?)?;
+    let desired = crate::path_tag::for_note(path);
+    if desired.is_none() && path.parent().is_some_and(|parent| !parent.as_os_str().is_empty()) {
+        return Ok(None);
+    }
+    Ok(replacement_path_tags(&metadata, desired))
+}
+
+fn replacement_path_tags(metadata: &Value, desired: Option<String>) -> Option<Vec<String>> {
+    let existing = note_tag_names(metadata)?;
+    let mut path_tags =
+        existing.iter().copied().filter(|tag| tag.starts_with(crate::path_tag::PREFIX));
+    if path_tags.next() == desired.as_deref() && path_tags.next().is_none() {
+        return None;
+    }
+    let mut replacement: Vec<_> = existing
+        .into_iter()
+        .filter(|tag| !tag.starts_with(crate::path_tag::PREFIX))
+        .map(ToOwned::to_owned)
+        .collect();
+    replacement.extend(desired);
+    Some(replacement)
+}
+
+pub(crate) fn matches_path_tags(metadata: &Value, expected: &[String]) -> bool {
+    let Some(mut actual) = note_tag_names(metadata) else { return false };
+    let mut expected: Vec<_> = expected.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    actual == expected
+}
+
+fn prepare_bound_edit_with_tags<'a>(
+    store: &Store,
+    baseline: &Baseline,
+    operation: &'a Operation,
+    tags: Option<&[String]>,
+) -> Result<Option<PreparedSubmission<'a>>, Error> {
     check_operation(baseline, operation)?;
     let saved = load_text(store, &operation.change.revision.markdown_digest)?;
-    let saved_paths = SavedPaths::parse(&baseline.relative_path, &saved);
+    let saved_paths = SavedPaths::parse(
+        operation.edit_path.as_deref().unwrap_or(&baseline.relative_path),
+        &saved,
+    );
     let uploads = AttachmentUploads::prepare(store, operation, &saved_paths)?;
     let original = Snapshot::load(store, baseline)?;
     let title = &operation.change.revision.title;
@@ -82,13 +157,14 @@ pub fn prepare_bound_edit<'a>(
     let content = html_update
         .as_deref()
         .or_else(|| (!uploads.files.is_empty()).then_some(original.html.as_str()));
-    if title_update.is_none() && content.is_none() {
+    if title_update.is_none() && content.is_none() && tags.is_none() {
         return Ok(None);
     }
-    let request = write_contract::edit_with_attachments(
+    let request = write_contract::edit_with_tags(
         &NoteRevision::new(&baseline.object_id, original.version.clone())?,
         NoteEdit { title: title_update, html: content, parent_id: None },
         &uploads.parts(),
+        tags,
     )?;
     let remote_body = content.unwrap_or(&original.html);
     let expected = ExpectedReadBack {
@@ -682,5 +758,29 @@ fn expected_create(operation: &Operation, html: &str) -> ExpectedReadBack {
         body_digest: digest(html),
         attachments: vec![],
         disposition: RemoteDisposition::Active,
+    }
+}
+
+#[cfg(test)]
+mod path_tag_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn path_tag_edit_preserves_ordinary_tags_and_omits_unchanged_tag_sets() {
+        let desired = "Notora:path/目录";
+        let obsolete = "Notora:path/旧目录";
+        let tags = json!({"tag": ["work", obsolete, "协作"]});
+        assert_eq!(
+            replacement_path_tags(&tags, Some(desired.to_owned())),
+            Some(vec!["work".into(), "协作".into(), desired.into()])
+        );
+        assert_eq!(replacement_path_tags(&tags, None), Some(vec!["work".into(), "协作".into()]));
+        assert_eq!(replacement_path_tags(&json!({"tag": ["work"]}), None), None);
+        assert_eq!(replacement_path_tags(&json!({}), Some(desired.to_owned())), None);
+        assert_eq!(
+            replacement_path_tags(&json!({"tag": [desired, "work"]}), Some(desired.to_owned())),
+            None
+        );
     }
 }

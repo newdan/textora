@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::session::{NOTE_API, NOTEBOOK_API, Session, SidFormat};
+use super::write_contract::TAG_FIELD;
 use super::{Call, DiagnosticCount, DiagnosticOperation, Error, ErrorKind, required_string};
 
 mod attachment_hint;
@@ -359,6 +360,16 @@ fn read_page<'a>(
     Ok((total, rows))
 }
 
+/// The official client uses this field for the complete list of tag names.
+pub(crate) fn note_tag_names(detail: &Value) -> Option<Vec<&str>> {
+    detail
+        .get(TAG_FIELD)?
+        .as_array()?
+        .iter()
+        .map(|tag| tag.as_str().filter(|name| !name.is_empty()))
+        .collect()
+}
+
 pub(crate) fn read_attachments(detail: &Value) -> Result<Vec<Attachment>, Error> {
     let mut references = HashSet::new();
     let rows = attachment_rows(detail.get("attachment").or_else(|| detail.get("attachments")))?;
@@ -477,5 +488,20 @@ fn read_digest(
             Ok(Some(value.to_ascii_lowercase()))
         }
         _ => Err(Error::protocol(NOTE_DETAIL, "invalid attachment digest")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_tags_distinguish_unreported_names_from_an_explicit_empty_list() {
+        let ordinary = json!({"tag": ["工作", "协作@外部"]});
+        assert_eq!(note_tag_names(&ordinary), Some(vec!["工作", "协作@外部"]));
+        assert_eq!(note_tag_names(&json!({"tag": []})), Some(vec![]));
+        assert_eq!(note_tag_names(&json!({"tag": ["工作", {"title": "协作"}]})), None);
+        assert_eq!(note_tag_names(&json!({"tag": null})), None);
+        assert_eq!(note_tag_names(&json!({})), None);
     }
 }

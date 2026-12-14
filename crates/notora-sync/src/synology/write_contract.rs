@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 const NOTE_API: &str = "SYNO.NoteStation.Note";
 const NOTE_WRITE_VERSION: u16 = 3;
+pub(crate) const TAG_FIELD: &str = "tag";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidRequest {
@@ -142,10 +143,20 @@ pub fn edit_with_attachments<'a>(
     edit: NoteEdit<'_>,
     attachments: &[EditAttachmentPart<'a, '_>],
 ) -> Result<CandidateRequest<'a>, InvalidRequest> {
+    edit_with_tags(revision, edit, attachments, None)
+}
+
+pub(crate) fn edit_with_tags<'a>(
+    revision: &NoteRevision<'_>,
+    edit: NoteEdit<'_>,
+    attachments: &[EditAttachmentPart<'a, '_>],
+    tags: Option<&[String]>,
+) -> Result<CandidateRequest<'a>, InvalidRequest> {
     if edit.title.is_none()
         && edit.html.is_none()
         && edit.parent_id.is_none()
         && attachments.is_empty()
+        && tags.is_none()
     {
         return Err(InvalidRequest::EmptyEdit);
     }
@@ -164,6 +175,9 @@ pub fn edit_with_attachments<'a>(
         if let Some(value) = value {
             parameters.insert(key.into(), json!(value));
         }
+    }
+    if let Some(tags) = tags {
+        parameters.insert(TAG_FIELD.into(), json!(tags));
     }
     let files = append_attachments(&mut parameters, attachments)?;
     Ok(CandidateRequest { method: "set", parameters, files })
@@ -242,4 +256,27 @@ pub(super) fn valid_revision(object_id: &str, version: &Value) -> bool {
             Value::String(token) => require_identity(token).is_ok(),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_tag_set_is_conditional_and_preserves_the_entire_tag_list() {
+        let base = NoteRevision::new("note-id", json!(12)).expect("远端版本有效");
+        let request = edit_with_tags(
+            &base,
+            NoteEdit::default(),
+            &[],
+            Some(&["普通标签".into(), "Notora:path/目录".into()]),
+        )
+        .expect("普通标签和路径标签可以一起提交");
+        assert_eq!(request.method(), "set");
+        assert_eq!(request.parameters()["check_conflict"], true);
+        assert_eq!(request.parameters()["ver"], 12);
+        assert_eq!(request.parameters()["tag"], json!(["普通标签", "Notora:path/目录"]));
+        assert!(!request.parameters().contains_key("title"));
+        assert!(!request.parameters().contains_key("content"));
+    }
 }

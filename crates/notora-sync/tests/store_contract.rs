@@ -204,3 +204,44 @@ fn explicit_pause_and_switching_account_keep_saved_objects_but_require_a_new_opt
     store.select_source("https://nas.example", "first").expect("重新连接");
     assert!(!store.writeback_enabled(&source, &mapping).expect("重新连接不能自动写入"));
 }
+
+#[test]
+fn root_mapping_persists_and_can_only_be_selected_for_an_unmapped_source() {
+    let directory = tempfile::tempdir().expect("创建测试工作区");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+    let store = Store::open(&workspace).expect("打开同步存储");
+    let source = store.select_source("https://nas.example", "reader").expect("保存连接");
+    let nested = Mapping { notebook_id: "会议".into(), directory: "已有目录".into() };
+    store.save_mapping(&source, &nested).expect("保存已有子目录映射");
+    assert!(matches!(
+        store.select_root_mapping(&source, &nested.notebook_id),
+        Err(Error::OverlappingMapping)
+    ));
+    assert_eq!(store.mappings(&source).expect("检查已有映射"), std::slice::from_ref(&nested));
+    store.remove_mapping(&source, &nested.notebook_id).expect("移除已有映射");
+
+    assert!(store.select_root_mapping(&source, "根笔记本").expect("首次选择根笔记本"));
+    assert!(!store.select_root_mapping(&source, "根笔记本").expect("重复选择为幂等操作"));
+    assert!(matches!(
+        store.select_root_mapping(&source, "其他笔记本"),
+        Err(Error::OverlappingMapping)
+    ));
+    assert!(matches!(store.save_mapping(&source, &nested), Err(Error::OverlappingMapping)));
+    drop(store);
+
+    let store = Store::open(&workspace).expect("重开同步存储");
+    let root = Mapping { notebook_id: "根笔记本".into(), directory: PathBuf::new() };
+    assert_eq!(store.mappings(&source).expect("读取根映射"), std::slice::from_ref(&root));
+    assert_eq!(
+        store.validate_mapping_path(&root.directory).expect("根是有效映射"),
+        workspace.root()
+    );
+    assert!(root.contains_note_path(Path::new("根笔记.md")));
+    assert!(root.contains_note_path(Path::new("子目录/笔记.md")));
+    for protected in ["", ".", "../outside.md", ".notora/internal.md", "Note Station 资源/a.md"] {
+        assert!(!root.contains_note_path(Path::new(protected)));
+    }
+    for invalid in [".", "../outside", ".notora/sync", "Note Station 资源/cache"] {
+        assert!(store.validate_mapping_path(Path::new(invalid)).is_err());
+    }
+}

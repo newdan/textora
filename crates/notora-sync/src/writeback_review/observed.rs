@@ -154,7 +154,7 @@ fn capture(
 
 #[derive(Default)]
 struct CapturedChanges {
-    saved: Vec<(NoteId, Change)>,
+    saved: Vec<super::StagedSave>,
     restored: Vec<RestoredBaseline>,
 }
 
@@ -370,13 +370,22 @@ impl RestoredBaseline {
         };
         let markdown_digest = baseline.expected_local_markdown();
         let title_changed = previous.change.revision.title != baseline.expected_local_title();
-        if !matches_reversion(
-            inspector.catalog,
-            note,
-            observations,
-            markdown_digest,
-            title_changed,
-        )? {
+        let returned_to_directory = previous.edit_path.is_some()
+            && matches!(previous.phase, Phase::Queued | Phase::Preparing)
+            && note.relative_path.parent() == baseline.relative_path.parent()
+            && observations.iter().any(|observation| {
+                matches!(observation, SavedObservation::Watcher(_))
+                    && observation.matches(note, markdown_digest, None)
+            });
+        if !returned_to_directory
+            && !matches_reversion(
+                inspector.catalog,
+                note,
+                observations,
+                markdown_digest,
+                title_changed,
+            )?
+        {
             return Ok(None);
         }
         let revision = SavedRevision {
@@ -384,7 +393,7 @@ impl RestoredBaseline {
             markdown_digest: markdown_digest.to_owned(),
             attachments: Vec::new(),
         };
-        Ok((previous.change.revision != revision).then_some(Self {
+        Ok((returned_to_directory || previous.change.revision != revision).then_some(Self {
             note_id: note.note_id,
             previous_id: previous.id,
             base: base.clone(),

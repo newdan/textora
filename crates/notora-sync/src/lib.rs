@@ -10,6 +10,7 @@ pub mod conflict;
 mod diagnostics;
 pub mod outbound_projection;
 pub mod outbox;
+mod path_tag;
 pub mod send_engine;
 pub mod write_device;
 pub mod write_dispatch;

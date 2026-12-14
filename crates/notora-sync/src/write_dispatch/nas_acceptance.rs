@@ -18,6 +18,7 @@ use crate::synology::{
 mod attachments;
 mod lost_create_receipt;
 mod moves;
+mod path_tags;
 mod product_write;
 mod recycle;
 

@@ -24,6 +24,19 @@ impl NotoraRuntime {
             },
             WorkspaceCompletion::NoteCommandCompleted { result, title_save } => {
                 self.synchronize_open_note_path(&result);
+                if result.outcome == notora_core::NoteCommandOutcome::Moved
+                    && result.previous_relative_path.is_some()
+                    && self
+                        .note_station
+                        .view()
+                        .mappings
+                        .iter()
+                        .any(|mapping| mapping.directory.as_os_str().is_empty())
+                {
+                    self.observe_note_station_workspace_changes(vec![
+                        result.note.relative_path.clone(),
+                    ]);
+                }
                 self.forward_workspace_title_save(&workspace, title_save);
                 self.complete_pending_title_seed(&result);
                 self.dispatch_action(NotoraAction::NoteCommandCompleted(result.clone()));

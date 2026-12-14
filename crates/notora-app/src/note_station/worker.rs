@@ -498,9 +498,8 @@ impl Worker {
             SyncAction::SetWritebackEnabled { source_id, mapping, enabled } => {
                 self.set_writeback_enabled(source_id, &mapping, enabled)?;
             }
-            SyncAction::SetMapping { notebook_id, directory } => {
-                self.set_mapping(notebook_id, directory)?
-            }
+            SyncAction::SelectNotebook(notebook_id) => self.select_notebook(&notebook_id)?,
+            SyncAction::RemoveNotebook(notebook_id) => self.remove_notebook(&notebook_id)?,
             SyncAction::SetAutomatic(automatic) => {
                 let (store, source) = self.active_store()?;
                 store.set_automatic(&source, automatic)?;
@@ -669,7 +668,9 @@ impl Worker {
             SyncAction::DismissLocalChanges => self.view.local_changes = None,
             SyncAction::ExportDiagnostics => self.export_diagnostics()?,
             SyncAction::OpenCenter => {
-                self.reconcile_source()?;
+                if !self.reconcile_source()? {
+                    self.refresh_mapping_changes()?;
+                }
             }
             SyncAction::Disconnect | SyncAction::Pause | SyncAction::OpenNote(_) => {}
         }
@@ -1488,27 +1489,67 @@ impl Worker {
         Ok(())
     }
 
-    fn set_mapping(&mut self, notebook_id: String, directory: PathBuf) -> Result<(), Failure> {
-        if !directory.as_os_str().is_empty() && !self.view.notebook_is_available(&notebook_id) {
+    fn select_notebook(&mut self, notebook_id: &str) -> Result<(), Failure> {
+        if !self.view.connected || !self.view.notebook_is_available(notebook_id) {
             return Err("此笔记本当前不可读取或类型不受支持".into());
         }
         let (store, source) = self.active_store()?;
-        let changed = if directory.as_os_str().is_empty() {
-            store.remove_mapping(&source, &notebook_id)?
-        } else {
-            store.save_mapping(&source, &Mapping { notebook_id, directory })?
-        };
-        if !changed {
-            return self.refresh();
+        match store.select_root_mapping(&source, notebook_id) {
+            Ok(true) => self.mapping_changed(),
+            Ok(false) => {}
+            Err(StoreError::OverlappingMapping) => {
+                self.refresh_mapping_changes()?;
+                return Err("请先解除当前的所有笔记本映射，再选择新的笔记本。".into());
+            }
+            Err(error) => return Err(error.into()),
         }
+        self.refresh()
+    }
+
+    fn remove_notebook(&mut self, notebook_id: &str) -> Result<(), Failure> {
+        let (store, source) = self.active_store()?;
+        let lease = store.acquire_writer()?;
+        let mappings = store.mappings(&source)?;
+        if legacy_mapping_needs_readback(store, &source, &mappings, notebook_id)? {
+            drop(lease);
+            self.refresh()?;
+            return Err(
+                "此笔记本还有待确认的写入，请先回读待发送队列中的相关事项，再解除同步。".into()
+            );
+        }
+        let changed = store.remove_mapping_locked(&source, notebook_id, &lease)?;
+        drop(lease);
+        if changed {
+            self.mapping_changed();
+        }
+        self.refresh()
+    }
+
+    fn refresh_mapping_changes(&mut self) -> Result<(), Failure> {
+        if let (Some(store), Some(activation)) = (&self.store, &self.configured)
+            && store.mappings(&activation.source)? != *self.view.mappings
+        {
+            self.refresh()?;
+            self.mapping_changed();
+        }
+        Ok(())
+    }
+
+    fn mapping_changed(&mut self) {
         self.clear_mapping_preview();
         self.interrupted_pull = None;
         self.view.full_pull_failure = None;
+        self.view.local_changes = None;
+        self.view.detach_preview = None;
         self.view.move_preview = None;
         self.view.recycle_preview = None;
-        self.view.phase = SyncPhase::Idle;
-        self.view.message = "映射已更新，请预览后同步".to_owned();
-        self.refresh()
+        self.view.message = if self.view.connected {
+            self.view.phase = SyncPhase::Idle;
+            "同步笔记本已更新，请预览后同步"
+        } else {
+            "同步笔记本已更新，请登录后继续"
+        }
+        .to_owned();
     }
 
     fn clear_mapping_preview(&mut self) {
@@ -1812,7 +1853,7 @@ impl Worker {
             return Err("连接已在其他窗口切换，请重新登录".into());
         }
         if self.view.mappings.is_empty() {
-            return Err("请先选择笔记本及本地目录".into());
+            return Err("请先选择同步笔记本".into());
         }
         self.view.mappings_reviewed = store.mappings_reviewed(source)?;
         if !self.view.mappings_reviewed {
@@ -2455,11 +2496,11 @@ fn move_mappings<'a>(
     }
     let origin = mappings.iter().find(|mapping| {
         mapping.notebook_id == baseline.notebook_id
-            && baseline.relative_path.starts_with(&mapping.directory)
+            && mapping.contains_note_path(&baseline.relative_path)
     });
     let destination = mappings.iter().find(|mapping| {
         mapping.notebook_id != baseline.notebook_id
-            && note.relative_path.starts_with(&mapping.directory)
+            && mapping.contains_note_path(&note.relative_path)
     });
     Ok(origin.zip(destination))
 }
@@ -2577,6 +2618,42 @@ fn read_outbox(
             )))
         }
         _ => OutboxView::Unavailable,
+    }
+}
+
+fn legacy_mapping_needs_readback(
+    store: &Store,
+    source: &Source,
+    mappings: &[Mapping],
+    notebook_id: &str,
+) -> Result<bool, Failure> {
+    let Some(mapping) = mappings.iter().find(|mapping| {
+        mapping.notebook_id == notebook_id && !mapping.directory.as_os_str().is_empty()
+    }) else {
+        return Ok(false);
+    };
+    let baselines = store.baselines(source)?;
+    let OutboxView::Ready(rows) = read_outbox(store, source, &baselines, mappings, None) else {
+        return Err("暂时无法检查待发送队列，请稍后再解除同步。".into());
+    };
+    Ok(rows.iter().any(|row| readback_uses_mapping(row, mapping)))
+}
+
+fn readback_uses_mapping(row: &QueuedNote, mapping: &Mapping) -> bool {
+    let is_destination = row.notebook_id == mapping.notebook_id;
+    let is_origin = row.move_origin_notebook_id.as_deref() == Some(mapping.notebook_id.as_str());
+    if row.state.readback_object_id().is_some() {
+        return is_destination || is_origin;
+    }
+    match &row.state {
+        QueuedNoteState::AwaitingMoveReadback(MoveReadback::NeedsOriginalMappings(approval))
+        | QueuedNoteState::AwaitingMoveBinding(Some(MoveReadback::NeedsOriginalMappings(
+            approval,
+        ))) => {
+            (is_destination && approval.destination_directory == mapping.directory)
+                || (is_origin && approval.origin_directory == mapping.directory)
+        }
+        _ => false,
     }
 }
 

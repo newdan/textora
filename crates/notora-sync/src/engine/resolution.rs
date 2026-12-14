@@ -69,7 +69,7 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
                 self.require_current_scope(conflict)?;
                 if conflict.remote_state != ConflictRemoteState::Active
                     || conflict.remote.notebook_id != mapping.notebook_id
-                    || !conflict.remote.relative_path.starts_with(&mapping.directory)
+                    || !mapping.contains_note_path(&conflict.remote.relative_path)
                     || !self.store.writeback_enabled(self.source, mapping)?
                 {
                     return Err(Error::ConflictOutsideMapping);
@@ -208,7 +208,7 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         };
         if !self.store.mappings(self.source)?.iter().any(|mapping| {
             notebook.map_or_else(
-                || conflict.remote.relative_path.starts_with(&mapping.directory),
+                || mapping.contains_note_path(&conflict.remote.relative_path),
                 |notebook| notebook == &mapping.notebook_id,
             )
         }) {

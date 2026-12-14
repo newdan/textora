@@ -25,7 +25,7 @@ pub use crate::diagnostics::{
 };
 
 pub use attachments::AttachmentTransfer;
-pub(crate) use notes::{ArchiveEvidence, read_attachment_names, read_attachments};
+pub(crate) use notes::{ArchiveEvidence, note_tag_names, read_attachment_names, read_attachments};
 pub use notes::{
     Attachment, AttachmentManifestHint, NoteDetail, NoteDisposition, NoteSummary, Notebook,
     NotebookAccess, NotebookKind,

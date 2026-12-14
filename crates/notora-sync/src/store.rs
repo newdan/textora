@@ -70,7 +70,16 @@ pub struct SourceActivation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mapping {
     pub notebook_id: String,
+    /// An empty relative path maps the notebook to the workspace root.
     pub directory: PathBuf,
+}
+
+impl Mapping {
+    pub fn contains_note_path(&self, path: &Path) -> bool {
+        !path.as_os_str().is_empty()
+            && path.starts_with(&self.directory)
+            && is_ordinary_workspace_path(path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,8 +305,30 @@ impl Store {
     pub fn save_mapping(&self, source: &Source, mapping: &Mapping) -> Result<bool, Error> {
         let _lease = self.acquire_writer()?;
         self.require_active(source)?;
+        let existing_mappings = self.mappings(source)?;
+        self.save_mapping_with_lease(source, mapping, &existing_mappings)
+    }
+
+    /// Selects the sole notebook for a source without replacing a previously selected mapping.
+    pub fn select_root_mapping(&self, source: &Source, notebook_id: &str) -> Result<bool, Error> {
+        let _lease = self.acquire_writer()?;
+        self.require_active(source)?;
+        let mapping = Mapping { notebook_id: notebook_id.to_owned(), directory: PathBuf::new() };
+        let existing = self.mappings(source)?;
+        if !existing.is_empty() && existing.as_slice() != std::slice::from_ref(&mapping) {
+            return Err(Error::OverlappingMapping);
+        }
+        self.save_mapping_with_lease(source, &mapping, &existing)
+    }
+
+    fn save_mapping_with_lease(
+        &self,
+        source: &Source,
+        mapping: &Mapping,
+        existing_mappings: &[Mapping],
+    ) -> Result<bool, Error> {
         let destination = self.validate_mapping_path(&mapping.directory)?;
-        for existing in self.mappings(source)? {
+        for existing in existing_mappings {
             if existing.notebook_id == mapping.notebook_id {
                 continue;
             }
@@ -323,7 +354,18 @@ impl Store {
 
     /// Returns whether an existing mapping was removed.
     pub fn remove_mapping(&self, source: &Source, notebook_id: &str) -> Result<bool, Error> {
-        let _lease = self.acquire_writer()?;
+        let lease = self.acquire_writer()?;
+        self.remove_mapping_locked(source, notebook_id, &lease)
+    }
+
+    /// Removes a mapping while keeping earlier checks under the same writer lease.
+    pub fn remove_mapping_locked(
+        &self,
+        source: &Source,
+        notebook_id: &str,
+        lease: &WriterLease,
+    ) -> Result<bool, Error> {
+        self.require_writer_lease(lease)?;
         self.require_active(source)?;
         let transaction = self.connection.unchecked_transaction()?;
         let changed = transaction.execute(
@@ -463,12 +505,15 @@ impl Store {
     }
 
     pub fn validate_mapping_path(&self, path: &Path) -> Result<PathBuf, Error> {
-        if path.as_os_str().is_empty()
-            || notora_core::scan::is_workspace_resource_path(path)
-            || path.components().any(|component| {
-                !matches!(component, Component::Normal(name) if !name.eq_ignore_ascii_case(WORKSPACE_METADATA_DIRECTORY_NAME))
-            })
-        {
+        if path.as_os_str().is_empty() {
+            let root = self.workspace.root();
+            if fs::canonicalize(root)? != root {
+                return Err(Error::InvalidDirectory);
+            }
+            ensure_plain_path(root, PathKind::Directory)?;
+            return Ok(root.to_path_buf());
+        }
+        if !is_ordinary_workspace_path(path) {
             return Err(Error::InvalidDirectory);
         }
         let absolute = self.workspace.resolve_relative_path(path)?;
@@ -755,6 +800,13 @@ fn paths_overlap(first: &Path, second: &Path) -> bool {
     let first = first.to_string_lossy().to_lowercase();
     let second = second.to_string_lossy().to_lowercase();
     Path::new(&first).starts_with(&second) || Path::new(&second).starts_with(&first)
+}
+
+fn is_ordinary_workspace_path(path: &Path) -> bool {
+    !notora_core::scan::is_workspace_resource_path(path)
+        && path.components().all(|component| {
+            matches!(component, Component::Normal(name) if !name.eq_ignore_ascii_case(WORKSPACE_METADATA_DIRECTORY_NAME))
+        })
 }
 
 pub(crate) fn valid_digest(digest: &str) -> bool {

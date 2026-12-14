@@ -15,7 +15,6 @@ pub use simplified_copy::{enqueue_reviewed_copy, preserve_simplified_copy};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use notora_core::scan::is_workspace_resource_path;
 use notora_core::{Catalog, CatalogNote, DocumentKind, NoteEncryption, NoteId, WorkspaceId};
 
 use crate::conversion::writeback::FormatBlock;
@@ -312,18 +311,24 @@ enum SelectionOrigin {
     ObservedSave,
 }
 
+struct StagedSave {
+    note_id: NoteId,
+    change: Change,
+    edit_path: Option<PathBuf>,
+}
+
 fn queue_changes(
     outbox: &Outbox<'_>,
     source: &Source,
     mapping: &Mapping,
-    changes: Vec<(NoteId, Change)>,
+    changes: Vec<StagedSave>,
     latest: &HashMap<NoteId, Operation>,
     origin: SelectionOrigin,
     approval_epoch: Option<Uuid>,
 ) -> Vec<QueuedSelection> {
     changes
         .into_iter()
-        .filter_map(|(note_id, change)| {
+        .filter_map(|StagedSave { note_id, change, edit_path }| {
             let previous = latest.get(&note_id);
             let needs_create_review = change.kind == ChangeKind::Create
                 && previous.is_some_and(|previous| {
@@ -340,6 +345,7 @@ fn queue_changes(
                 Some(previous)
                     if previous.phase != Phase::BaseChanged
                         && !needs_approval
+                        && previous.edit_path == edit_path
                         && previous.change == change
                         && (matches!(origin, SelectionOrigin::ObservedSave)
                             || previous.phase != Phase::Queued) =>
@@ -352,15 +358,13 @@ fn queue_changes(
                 return None;
             }
             let operation = previous_result.unwrap_or_else(|| {
-                match origin {
-                    SelectionOrigin::Explicit => {
-                        outbox.enqueue_for_mapping(source, note_id, change, mapping)
-                    }
-                    SelectionOrigin::ObservedSave => {
-                        outbox.enqueue_observed_for_mapping(source, note_id, change, mapping)
-                    }
-                }
-                .map(|queued| queued.id)
+                let approval = match origin {
+                    SelectionOrigin::Explicit => outbox::MappingApproval::Review(mapping),
+                    SelectionOrigin::ObservedSave => outbox::MappingApproval::Observed(mapping),
+                };
+                outbox
+                    .enqueue_approved(source, note_id, change, Some(approval), edit_path)
+                    .map(|queued| queued.id)
             });
             if matches!(origin, SelectionOrigin::ObservedSave)
                 && matches!(operation, Err(outbox::Error::ApprovalRequired))
@@ -631,7 +635,7 @@ impl<'a> Inspector<'a> {
         .unwrap_or(true)
     }
 
-    fn stage_reviewed_change(&self, expected: &ReviewEntry) -> Result<(NoteId, Change), Error> {
+    fn stage_reviewed_change(&self, expected: &ReviewEntry) -> Result<StagedSave, Error> {
         let changed = || Error::CandidateChanged(expected.note_id);
         let note = self
             .catalog
@@ -658,9 +662,17 @@ impl<'a> Inspector<'a> {
             }
         }
         let markdown_digest = self.store.put_object(markdown.as_bytes())?;
-        Ok((
-            expected.note_id,
-            Change {
+        let edit_path = self
+            .baselines
+            .get(&expected.note_id)
+            .filter(|base| {
+                moved_within_workspace(&self.mapping.directory, base, &expected.relative_path)
+            })
+            .map(|_| expected.relative_path.clone());
+        Ok(StagedSave {
+            note_id: expected.note_id,
+            edit_path,
+            change: Change {
                 kind: change.kind.into(),
                 notebook_id: self.mapping.notebook_id.clone(),
                 base: change.remote,
@@ -670,7 +682,7 @@ impl<'a> Inspector<'a> {
                     attachments,
                 },
             },
-        ))
+        })
     }
 }
 
@@ -762,6 +774,10 @@ fn restore_missing_copy_attachments(
     Ok(())
 }
 
+fn moved_within_workspace(mapped: &Path, baseline: &Baseline, path: &Path) -> bool {
+    mapped.as_os_str().is_empty() && baseline.relative_path.parent() != path.parent()
+}
+
 fn classify(
     store: &Store,
     mapped_directory: &Path,
@@ -792,6 +808,18 @@ fn classify(
         None => ReviewChange::Create,
         Some(_) if markdown_changed || !attachments.is_empty() => ReviewChange::Edit,
         Some(baseline) if baseline.expected_local_title() != note.title => ReviewChange::Rename,
+        Some(base)
+            if moved_within_workspace(mapped_directory, base, &note.relative_path)
+                && crate::outbound_projection::expected_path_tags(
+                    store,
+                    base,
+                    mapped_directory,
+                    &note.relative_path,
+                )?
+                .is_some() =>
+        {
+            ReviewChange::Edit
+        }
         Some(_) => return Ok(InspectedNote::new(&note, ReviewState::Unchanged, None)),
     };
     let baseline_digest = baseline
@@ -856,7 +884,7 @@ fn resolve_mapping(store: &Store, source: &Source, notebook_id: &str) -> Result<
 }
 
 fn is_mapped_note(mapping: &Mapping, path: &Path) -> bool {
-    path.starts_with(&mapping.directory) && !is_workspace_resource_path(path)
+    mapping.contains_note_path(path)
 }
 
 #[cfg(test)]

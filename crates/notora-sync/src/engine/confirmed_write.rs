@@ -11,7 +11,7 @@ use notora_core::{Catalog, CatalogError, DocumentKind, NoteEncryption, NoteId, W
 use uuid::Uuid;
 
 use crate::outbound_projection::{
-    self, Manifest, prepare_bound_edit, prepare_create, prepare_move, prepare_multipart_create,
+    self, Manifest, prepare_create, prepare_mapped_edit, prepare_move, prepare_multipart_create,
     remote_identity,
 };
 use crate::outbox::{
@@ -115,10 +115,16 @@ pub(crate) fn advance_confirmed_write_locked(
         return Err(ConfirmedWriteError::BindingChanged);
     }
     request.ensure_no_pending_pull(&binding.object_id)?;
+    if operation.expected_path_tags(request.store, &binding, &mapping)?.is_some_and(|tags| {
+        !outbound_projection::matches_path_tags(&request.detail.metadata, &tags)
+    }) {
+        return Err(ConfirmedWriteError::ReadBackMismatch);
+    }
     let prepared = confirmation.rebuild_candidate(
         request.store,
         ConfirmedOrigin::Bound(&binding),
         &operation,
+        &mapping,
     )?;
     request.advance_binding(&binding, prepared, &confirmation, &mapping, use_archived_attachments)
 }
@@ -145,10 +151,8 @@ pub(crate) fn create_candidate_path(
     if has_sync_history || store.copy_blocks_create(source, note_id)? {
         return Ok(None);
     }
-    let path = eligible_path(catalog, note_id, |path| {
-        path.starts_with(&mapping.directory) && !is_workspace_resource_path(path)
-    })
-    .map_err(super::Error::from)?;
+    let path = eligible_path(catalog, note_id, |path| mapping.contains_note_path(path))
+        .map_err(super::Error::from)?;
     Ok(path.filter(|path| {
         crate::writeback_review::files::read_markdown(store.workspace(), path).is_ok()
     }))
@@ -156,13 +160,15 @@ pub(crate) fn create_candidate_path(
 
 impl Baseline {
     /// A filename change within the same directory preserves the snapshot's relative links.
-    pub(crate) fn current_same_directory_path(
+    pub(crate) fn current_edit_path(
         &self,
         workspace: &Workspace,
         catalog: &Catalog,
+        approved_path: Option<&Path>,
     ) -> Result<Option<PathBuf>, CatalogError> {
         checked_note_path(workspace, catalog, self.note_id, |path| {
-            !is_workspace_resource_path(path) && path.parent() == self.relative_path.parent()
+            !is_workspace_resource_path(path)
+                && path.parent() == approved_path.unwrap_or(&self.relative_path).parent()
         })
     }
 }
@@ -273,12 +279,13 @@ impl<'a> Confirmation<'a> {
         store: &Store,
         origin: ConfirmedOrigin<'_>,
         operation: &Operation,
+        mapping: &Mapping,
     ) -> Result<ConfirmedCandidate, ConfirmedWriteError> {
         let mut preparing = operation.clone();
         preparing.phase = Phase::Preparing;
         let (prepared, binding) = match origin {
             ConfirmedOrigin::Bound(binding) => (
-                prepare_bound_edit(store, binding, &preparing)?
+                prepare_mapped_edit(store, binding, &preparing, mapping)?
                     .ok_or(ConfirmedWriteError::ReadBackMismatch)?,
                 Some(binding),
             ),
@@ -304,6 +311,7 @@ impl<'a> Confirmation<'a> {
             return Err(ConfirmedWriteError::ReadBackMismatch);
         }
         Ok(ConfirmedCandidate {
+            edit_path: operation.edit_path.clone(),
             kind: operation.change.kind,
             title: prepared
                 .request
@@ -362,6 +370,7 @@ impl<'a> Confirmation<'a> {
 }
 
 struct ConfirmedCandidate {
+    edit_path: Option<PathBuf>,
     kind: ChangeKind,
     title: Option<String>,
     markdown_digest: String,
@@ -510,7 +519,7 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         }
         if binding.notebook_id != base.notebook_id
             || binding.version != base.version
-            || !binding.relative_path.starts_with(&approval.origin.directory)
+            || !approval.origin.contains_note_path(&binding.relative_path)
         {
             return Err(ConfirmedWriteError::BindingChanged);
         }
@@ -788,7 +797,7 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             operation.move_approval.as_ref().ok_or(ConfirmedWriteError::BindingChanged)?;
         if approval.origin != self.mapping(&base.notebook_id)?
             || approval.destination != *destination
-            || !approval.local_path.starts_with(&destination.directory)
+            || !destination.contains_note_path(&approval.local_path)
         {
             return Err(ConfirmedWriteError::BindingChanged);
         }
@@ -821,7 +830,8 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         }
         self.check_snapshot(&baseline, confirmation.content)?;
         let aliases = confirmation.attachment_aliases(Some(&baseline), operation)?;
-        let current_path = self.bound_note_path(&baseline, mapping)?;
+        let current_path =
+            self.bound_note_path(&baseline, mapping, operation.edit_path.as_deref())?;
         let path_changed =
             current_path.as_ref().is_some_and(|path| *path != baseline.relative_path);
         if baseline.local_attachment_aliases != aliases || path_changed {
@@ -847,8 +857,9 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         let mut baseline_for_identity = binding.clone();
         baseline_for_identity.version.clone_from(&confirmation.remote.version);
         self.check_metadata(&baseline_for_identity)?;
-        let current_path =
-            self.bound_note_path(binding, mapping)?.ok_or(ConfirmedWriteError::BindingChanged)?;
+        let current_path = self
+            .bound_note_path(binding, mapping, prepared.edit_path.as_deref())?
+            .ok_or(ConfirmedWriteError::BindingChanged)?;
         let mut target = self.publish_target(
             binding.note_id,
             current_path,
@@ -869,7 +880,9 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         } else {
             target.local_markdown = Some(prepared.markdown_digest);
         }
-        if self.bound_note_path(binding, mapping)?.as_ref() != Some(&target.relative_path) {
+        if self.bound_note_path(binding, mapping, prepared.edit_path.as_deref())?.as_ref()
+            != Some(&target.relative_path)
+        {
             return Err(ConfirmedWriteError::BindingChanged);
         }
         self.store.complete(self.source, &target)?;
@@ -880,14 +893,17 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         &self,
         binding: &Baseline,
         mapping: &Mapping,
+        approved_path: Option<&Path>,
     ) -> Result<Option<PathBuf>, ConfirmedWriteError> {
-        if binding.notebook_id != mapping.notebook_id
-            || !binding.relative_path.starts_with(&mapping.directory)
+        if approved_path.is_some_and(|path| {
+            !mapping.directory.as_os_str().is_empty() || !mapping.contains_note_path(path)
+        }) || binding.notebook_id != mapping.notebook_id
+            || !mapping.contains_note_path(&binding.relative_path)
         {
             return Ok(None);
         }
         Ok(binding
-            .current_same_directory_path(self.workspace, self.catalog)
+            .current_edit_path(self.workspace, self.catalog, approved_path)
             .map_err(super::Error::from)?)
     }
 
@@ -904,6 +920,7 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             self.store,
             ConfirmedOrigin::Created(&path),
             operation,
+            mapping,
         )?;
         let mut target = self.publish_target(
             operation.note_id,
@@ -918,7 +935,15 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         target.title = prepared.title.ok_or(ConfirmedWriteError::ReadBackMismatch)?;
         target.local_markdown = Some(prepared.markdown_digest);
         target.local_attachment_aliases = prepared.local_attachment_aliases;
-        self.store.complete(self.source, &target)?;
+        if operation.expected_path_tags(self.store, &target, mapping)?.is_some() {
+            let transaction =
+                self.store.connection().unchecked_transaction().map_err(store::Error::from)?;
+            Store::publish_baseline(&transaction, self.source, &target)?;
+            Outbox::enqueue_created_path_tag(&transaction, self.source, operation)?;
+            transaction.commit().map_err(store::Error::from)?;
+        } else {
+            self.store.complete(self.source, &target)?;
+        }
         Ok(ConfirmedWriteOutcome::Advanced)
     }
 

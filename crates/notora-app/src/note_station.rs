@@ -51,10 +51,8 @@ pub enum SyncAction {
         remember: RememberLogin,
     },
     Disconnect,
-    SetMapping {
-        notebook_id: String,
-        directory: PathBuf,
-    },
+    SelectNotebook(String),
+    RemoveNotebook(String),
     SetWritebackEnabled {
         source_id: uuid::Uuid,
         mapping: Mapping,
@@ -599,7 +597,7 @@ impl SyncView {
                 .map(|book| book.object_id.clone())
                 .collect(),
         ));
-        // Keep the settings rows' indices stable when a shared notebook vanishes.
+        // Keep cached notebook titles available when a shared notebook vanishes.
         let cached = Arc::make_mut(&mut self.notebooks);
         let positions: HashMap<_, _> = cached
             .iter()
@@ -972,7 +970,7 @@ impl SyncRuntime {
         for (source_id, mapping) in enabled.chain(enabling) {
             let mapped = observations
                 .iter()
-                .filter(|observation| observation.relative_path().starts_with(&mapping.directory))
+                .filter(|observation| mapping.contains_note_path(observation.relative_path()))
                 .cloned()
                 .collect::<Vec<_>>();
             if !mapped.is_empty() {

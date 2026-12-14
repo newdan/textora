@@ -43,10 +43,7 @@ impl Outbox<'_> {
             if entry.change.kind != ChangeKind::Recycle
                 || !entry.change.revision.attachments.is_empty()
                 || entry.approval.origin.notebook_id != entry.change.notebook_id
-                || !entry
-                    .approval
-                    .original_relative_path
-                    .starts_with(&entry.approval.origin.directory)
+                || !entry.approval.origin.contains_note_path(&entry.approval.original_relative_path)
                 || !mappings.contains(&entry.approval.origin)
                 || !valid_digest(&entry.approval.trash_markdown_digest)
                 || !valid_digest(&entry.approval.baseline_digest)
@@ -88,6 +85,7 @@ fn record_recycle(journal: &Journal<'_>, entry: RecycleQueueEntry) -> Result<Ope
                 uploaded_attachments: Vec::new(),
                 confirmed_atomic_uploads: Vec::new(),
                 create_directory: None,
+                edit_path: None,
                 move_approval: None,
                 recycle_approval: Some(entry.approval),
                 reviewed_epoch: entry.approval_epoch,

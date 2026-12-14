@@ -122,6 +122,7 @@ impl Remote {
                     "title": serde_json::from_str::<Value>(&fields["title"]).expect("读取标题"),
                     "content": serde_json::from_str::<Value>(&fields["content"]).expect("读取正文"),
                     "attachment": attachments,
+                    "tag": ["普通标签"],
                 }));
                 match self.response {
                     CreateResponse::Receipt => {
@@ -161,6 +162,17 @@ impl Remote {
                 reply
             }
             ("SYNO.NoteStation.Note", "set") => {
+                if let Some(tags) = fields.get("tag") {
+                    assert_eq!(fields["object_id"], json!(OBJECT).to_string());
+                    assert_eq!(fields["check_conflict"], "true");
+                    assert_eq!(fields["ver"], self.notes[0]["ver"].to_string());
+                    assert!(!fields.contains_key("content") && !fields.contains_key("title"));
+                    assert!(!fields.contains_key("attachment"));
+                    self.notes[0]["tag"] = serde_json::from_str(tags).expect("读取标签");
+                    self.notes[0]["ver"] =
+                        json!(self.notes[0]["ver"].as_u64().expect("数字版本") + 1);
+                    return Reply::json(json!({"success": true}));
+                }
                 assert!(std::mem::take(&mut self.reject_next_edit), "不应发出编辑请求");
                 assert_eq!(fields["object_id"], json!(OBJECT).to_string());
                 assert_eq!(fields["check_conflict"], "true");
@@ -253,6 +265,10 @@ impl Fixture {
     }
 
     fn new(body: &str) -> Self {
+        Self::in_directory(body, "会议", NOTE_PATH)
+    }
+
+    fn in_directory(body: &str, mapped: &str, relative: &str) -> Self {
         let remote = Arc::new(Mutex::new(Remote {
             response: CreateResponse::Receipt,
             notes: Vec::new(),
@@ -284,10 +300,10 @@ impl Fixture {
             .expect("打开目录索引");
         let source = store.select_source(&server.url(), "creator").expect("保存同步来源");
         let mapping =
-            Mapping { notebook_id: NOTEBOOK.to_owned(), directory: PathBuf::from("会议") };
+            Mapping { notebook_id: NOTEBOOK.to_owned(), directory: PathBuf::from(mapped) };
         store.save_mapping(&source, &mapping).expect("保存映射");
         store.set_writeback_enabled(&source, &mapping, true).expect("启用夹具映射");
-        let path = workspace.root().join(NOTE_PATH);
+        let path = workspace.root().join(relative);
         fs::create_dir_all(path.parent().expect("笔记位于目录中")).expect("创建映射目录");
         fs::write(path.with_file_name("原件.png"), IMAGE_ORIGINAL).expect("写入夹具附件");
         fs::write(path, body).expect("写入正文");
@@ -1767,4 +1783,100 @@ fn multipart_create_stops_if_paused_or_access_is_revoked_at_submission() {
         assert_eq!(fixture.remote().create_requests, 0);
         assert_eq!(fixture.phase(&fixture.store), Phase::Preparing);
     }
+}
+
+#[test]
+fn root_create_only_schedules_a_durable_tag_edit_for_a_subdirectory() {
+    for relative in ["新笔记.md", NOTE_PATH] {
+        let fixture = Fixture::in_directory(SAVED_BODY, "", relative);
+        fixture.assert_advanced(&fixture.store, fixture.queued);
+        let reopened = fixture.reopen_store();
+        let operations = fixture.operations(&reopened);
+        if relative == NOTE_PATH {
+            assert_eq!(operations.len(), 2);
+            assert_eq!(operations[1].change.kind, ChangeKind::Edit);
+            fixture.assert_advanced(&reopened, operations[1].id);
+            assert_eq!(
+                fixture.remote().notes[0]["tag"],
+                json!(["普通标签", "Notora:path/会议/归档"])
+            );
+        } else {
+            assert_eq!(operations.len(), 1);
+            assert_eq!(fixture.remote().notes[0]["tag"], json!(["普通标签"]));
+        }
+        assert_eq!(
+            fixture.dispatch(&reopened, fixture.create_grant()).expect("没有重复写入"),
+            WriteDispatchOutcome::Idle
+        );
+        assert_eq!(fixture.remote().creations, 1);
+        let binding = reopened.baselines(&fixture.source).expect("读取本地绑定").remove(0);
+        assert_eq!(binding.relative_path, Path::new(relative));
+        assert_eq!(binding.title, "新笔记");
+    }
+}
+
+#[test]
+fn moving_a_bound_root_note_updates_only_its_path_tag_in_both_directions() {
+    use notora_core::note_command::{MoveNoteRequest, NoteCommand, execute_note_command};
+
+    let fixture = Fixture::in_directory(SAVED_BODY, "", "新笔记.md");
+    fixture.assert_advanced(&fixture.store, fixture.queued);
+    let workspace = fixture.store.workspace();
+    fs::create_dir(workspace.root().join("归档")).expect("新建子目录");
+    for (directory, expected) in
+        [("归档", json!(["普通标签", "Notora:path/归档"])), ("", json!(["普通标签"]))]
+    {
+        let moved = execute_note_command(
+            workspace,
+            &fixture.catalog,
+            NoteCommand::Move(MoveNoteRequest {
+                note_id: fixture.note_id,
+                target_directory: directory.into(),
+            }),
+        )
+        .expect("移动同一篇笔记")
+        .note;
+        let edit = fixture.approve_saved_note(fixture.note_id);
+        let reopened = fixture.reopen_store();
+        fixture.assert_advanced(&reopened, edit);
+        assert_eq!(fixture.remote().notes[0]["tag"], expected);
+        let binding = reopened.baselines(&fixture.source).expect("检查移动结果").remove(0);
+        assert_eq!(binding.relative_path, moved.relative_path);
+        assert_eq!(binding.note_id, fixture.note_id);
+        assert_eq!(fixture.remote().creations, 1);
+    }
+}
+
+#[test]
+fn returning_a_note_before_sync_withdraws_the_unsent_directory_change() {
+    use notora_core::note_command::{MoveNoteRequest, NoteCommand, execute_note_command};
+
+    let fixture = Fixture::in_directory(SAVED_BODY, "", "新笔记.md");
+    fixture.assert_advanced(&fixture.store, fixture.queued);
+    let workspace = fixture.store.workspace();
+    fs::create_dir(workspace.root().join("临时归档")).expect("新建子目录");
+    let mapping = fixture.store.mappings(&fixture.source).expect("读取根映射").remove(0);
+    for (directory, count) in [("临时归档", 2), ("", 1)] {
+        let moved = execute_note_command(
+            workspace,
+            &fixture.catalog,
+            NoteCommand::Move(MoveNoteRequest {
+                note_id: fixture.note_id,
+                target_directory: directory.into(),
+            }),
+        )
+        .expect("移动笔记")
+        .note;
+        capture_observed_in_mapping(
+            &fixture.store,
+            &fixture.catalog,
+            &fixture.source,
+            &mapping,
+            &[SavedObservation::Watcher(moved.relative_path)],
+        )
+        .expect("观察目录变更");
+        assert_eq!(fixture.operations(&fixture.store).len(), count, "{directory}");
+    }
+    assert_eq!(fixture.dispatch_create().expect("无需写回路径"), WriteDispatchOutcome::Idle);
+    assert_eq!(fixture.remote().notes[0]["tag"], json!(["普通标签"]));
 }

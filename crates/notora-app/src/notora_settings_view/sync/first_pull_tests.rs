@@ -354,6 +354,7 @@ struct DesktopSetup {
     settings: NotoraSettingsView,
     product: NotoraProduct,
     action_timeout: Duration,
+    workspace: Workspace,
 }
 
 fn truncated_json_response() -> Response {
@@ -385,6 +386,7 @@ impl DesktopSetup {
             settings,
             product: NotoraProduct::new(),
             action_timeout,
+            workspace: workspace.clone(),
         };
         if let Some(client) = replay_client {
             setup.runtime.set_replay_client(client);
@@ -397,6 +399,7 @@ impl DesktopSetup {
     }
 
     fn switch_workspace(&mut self, workspace: &Workspace, profile: &Path, generation: u64) {
+        self.workspace = workspace.clone();
         self.runtime.set_workspace(
             Some(ActiveWorkspace { descriptor: workspace.descriptor(), generation }),
             self.product.event_sender(),
@@ -497,16 +500,19 @@ impl DesktopSetup {
         let connected = self.runtime.view();
         assert!(connected.connected, "{}", connected.message);
         assert_eq!(connected.notebooks.len(), 3);
-        for (index, directory) in [(0_u64, "本地一"), (1, "本地二")] {
-            self.control(ControlAction::TextCommitted {
-                id: WidgetId(MAPPING_ID_START + index),
-                value: TextPayload::Plain(directory.into()),
-            });
+        for (notebook_id, directory) in [(FIRST_NOTEBOOK, "本地一"), ("b-second", "本地二")] {
+            self.save_legacy_mapping(notebook_id, directory);
         }
         self.control(ControlAction::Toggled { id: AUTOMATIC_ID, checked: false });
         self.click(PREVIEW_ID);
         assert_eq!(self.runtime.view().preview, Some(2));
         assert!(self.runtime.view().baselines.is_empty());
+    }
+
+    fn save_legacy_mapping(&mut self, notebook_id: &str, directory: impl AsRef<Path>) {
+        save_legacy_mapping(&self.workspace, notebook_id, directory.as_ref());
+        self.runtime.send(SyncAction::OpenCenter);
+        self.await_snapshot();
     }
 
     fn baseline(&self, object_id: &str) -> &Baseline {
@@ -528,6 +534,18 @@ impl DesktopSetup {
             .expect("条目有同步结果")
             .state
     }
+}
+
+fn save_legacy_mapping(workspace: &Workspace, notebook_id: &str, directory: &Path) {
+    assert!(!directory.as_os_str().is_empty(), "旧版映射必须指定子目录");
+    let source = confirmed_source(workspace);
+    let store = Store::open(workspace).expect("打开工作区的同步库");
+    store
+        .save_mapping(
+            &source,
+            &Mapping { notebook_id: notebook_id.into(), directory: directory.to_owned() },
+        )
+        .expect("模拟旧版留下的目录映射");
 }
 
 fn confirmed_source(workspace: &Workspace) -> Source {
@@ -736,11 +754,7 @@ fn create_receipt_waits_for_the_original_mapping_directory_before_retry() {
     let original_directory = "本地二";
     let (note_id, path) = record_create_receipt(&workspace, original_directory, SECOND_NOTE);
     let move_mapping = |desktop: &mut DesktopSetup, directory: &str| {
-        desktop.runtime.send(SyncAction::SetMapping {
-            notebook_id: "b-second".into(),
-            directory: directory.into(),
-        });
-        desktop.await_snapshot();
+        desktop.save_legacy_mapping("b-second", directory);
         desktop.click(PREVIEW_ID);
     };
     move_mapping(&mut desktop, "新版目录");
@@ -841,10 +855,7 @@ fn desktop_retry_recovers_only_the_selected_create_receipt() {
     let mut desktop =
         DesktopSetup::open(&workspace, &root.path().join("new-profile"), Some(client));
     desktop.connect_and_preview_mappings(dsm.url());
-    desktop.control(ControlAction::TextCommitted {
-        id: WidgetId(MAPPING_ID_START + 2),
-        value: TextPayload::Plain("本地三".into()),
-    });
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     desktop.click(PREVIEW_ID);
     record_create_receipt(&workspace, "本地二", SECOND_NOTE);
     let (selected_note, _) = record_create_receipt(&workspace, "本地三", THIRD_NOTE);
@@ -1195,11 +1206,13 @@ fn desktop_blocks_an_unsent_edit_outside_its_current_mapping() {
     let original = queue.operations(&source).expect("读取原审批");
     assert!(matches!(original.as_slice(), [operation] if operation.phase == Phase::Queued));
 
-    let set_mapping = |desktop: &mut DesktopSetup, directory| {
-        desktop
-            .runtime
-            .send(SyncAction::SetMapping { notebook_id: baseline.notebook_id.clone(), directory });
-        desktop.await_snapshot();
+    let set_mapping = |desktop: &mut DesktopSetup, directory: PathBuf| {
+        if directory.as_os_str().is_empty() {
+            desktop.runtime.send(SyncAction::RemoveNotebook(baseline.notebook_id.clone()));
+            desktop.await_snapshot();
+        } else {
+            desktop.save_legacy_mapping(&baseline.notebook_id, directory);
+        }
     };
     let mapping_notice = "请恢复覆盖原笔记所在目录的笔记本映射";
     for directory in [PathBuf::new(), PathBuf::from("重新分配的目录")] {
@@ -1265,10 +1278,13 @@ fn a_confirmed_edit_remains_visible_until_its_mapping_is_restored() {
     std::fs::write(&local_path, LOCAL_TEXT).expect("保存确认后的本地修改");
     replay.lock().expect("远端持有同一笔记的已确认版本").second_revision = Some(2);
 
-    desktop.runtime.send(SyncAction::SetMapping {
-        notebook_id: original.notebook_id.clone(),
-        directory: PathBuf::new(),
-    });
+    desktop.runtime.send(SyncAction::RemoveNotebook(original.notebook_id.clone()));
+    desktop.await_snapshot();
+    assert!(desktop.runtime.view().message.contains("先回读"));
+    assert!(store.mappings(&source).expect("读取待回读映射").contains(&original));
+
+    store.remove_mapping(&source, &original.notebook_id).expect("模拟旧版本移除映射");
+    desktop.runtime.send(SyncAction::OpenCenter);
     desktop.await_snapshot();
 
     let OutboxView::Ready(rows) = &desktop.runtime.view().outbox else {
@@ -1281,11 +1297,7 @@ fn a_confirmed_edit_remains_visible_until_its_mapping_is_restored() {
     assert!(labels.iter().any(|label| label.contains("恢复原笔记本映射后可更新本地基线")));
     assert!(!labels.iter().any(|label| label == "回读此项"));
 
-    desktop.runtime.send(SyncAction::SetMapping {
-        notebook_id: original.notebook_id,
-        directory: original.directory,
-    });
-    desktop.await_snapshot();
+    desktop.save_legacy_mapping(&original.notebook_id, original.directory);
     desktop.click(PREVIEW_ID);
     replay.lock().expect("仅跟踪恢复后的回读").requests_for_notes.clear();
     desktop.retry_outbox_note(SECOND_NOTE);
@@ -1294,6 +1306,15 @@ fn a_confirmed_edit_remains_visible_until_its_mapping_is_restored() {
     assert_eq!(desktop.baseline(SECOND_NOTE).version, "2");
     assert_eq!(std::fs::read_to_string(local_path).expect("读取本地后继保存"), LOCAL_TEXT);
     assert!(matches!(&desktop.runtime.view().outbox, OutboxView::Ready(rows) if rows.is_empty()));
+    desktop.runtime.send(SyncAction::RemoveNotebook(baseline.notebook_id.clone()));
+    desktop.await_snapshot();
+    assert!(
+        !store
+            .mappings(&source)
+            .expect("读取完成回读后的映射")
+            .iter()
+            .any(|mapping| { mapping.notebook_id == baseline.notebook_id })
+    );
     let remote = replay.lock().expect("核对仅回读所选笔记");
     assert!(!remote.requests_for_notes.is_empty());
     assert!(remote.requests_for_notes.iter().all(|id| id == SECOND_NOTE));
@@ -1306,10 +1327,7 @@ fn desktop_retry_confirms_only_the_selected_bound_edit() {
     let root = tempfile::tempdir().expect("创建测试目录");
     let profile = root.path().join("profile");
     let (mut desktop, dsm, replay) = setup_before_first_pull(root.path(), &profile);
-    desktop.control(ControlAction::TextCommitted {
-        id: WidgetId(MAPPING_ID_START + 2),
-        value: TextPayload::Plain("本地三".into()),
-    });
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     desktop.click(PREVIEW_ID);
     desktop.click(PULL_ID);
     let unselected = desktop.baseline(SECOND_NOTE).clone();
@@ -1413,10 +1431,7 @@ fn desktop_shows_both_approved_move_directories_while_awaiting_mapping_restorati
     let root = tempfile::tempdir().expect("创建测试工作区");
     let (mut desktop, _dsm, replay) =
         setup_before_first_pull(root.path(), &root.path().join("profile"));
-    desktop.control(ControlAction::TextCommitted {
-        id: WidgetId(MAPPING_ID_START + 2),
-        value: TextPayload::Plain("本地三".into()),
-    });
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     desktop.click(PREVIEW_ID);
     desktop.click(PULL_ID);
     let original = desktop.baseline(SECOND_NOTE).clone();
@@ -1430,11 +1445,7 @@ fn desktop_shows_both_approved_move_directories_while_awaiting_mapping_restorati
         remote.second_revision = Some(2);
     }
     let set_mapping = |desktop: &mut DesktopSetup, notebook_id: &str, directory: &str| {
-        desktop.runtime.send(SyncAction::SetMapping {
-            notebook_id: notebook_id.into(),
-            directory: directory.into(),
-        });
-        desktop.await_snapshot();
+        desktop.save_legacy_mapping(notebook_id, directory);
     };
 
     for (notebook_id, directory) in
@@ -1494,11 +1505,7 @@ fn desktop_requires_a_new_approval_when_an_unsent_move_mapping_changes() {
         Mapping { notebook_id: THIRD_NOTEBOOK.into(), directory: "本地三".into() },
     ];
     let set_mapping = |desktop: &mut DesktopSetup, mapping: &Mapping| {
-        desktop.runtime.send(SyncAction::SetMapping {
-            notebook_id: mapping.notebook_id.clone(),
-            directory: mapping.directory.clone(),
-        });
-        desktop.await_snapshot();
+        desktop.save_legacy_mapping(&mapping.notebook_id, &mapping.directory);
     };
     for mapping in &mappings {
         set_mapping(&mut desktop, mapping);
@@ -1550,10 +1557,7 @@ fn desktop_retry_recovers_a_moved_note_with_read_only_access() {
     let root = tempfile::tempdir().expect("创建测试目录");
     let profile = root.path().join("profile");
     let (mut desktop, dsm, replay) = setup_before_first_pull(root.path(), &profile);
-    desktop.control(ControlAction::TextCommitted {
-        id: WidgetId(MAPPING_ID_START + 2),
-        value: TextPayload::Plain("本地三".into()),
-    });
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     desktop.click(PREVIEW_ID);
     desktop.click(PULL_ID);
     let original = desktop.baseline(SECOND_NOTE).clone();
@@ -1721,11 +1725,10 @@ fn desktop_reports_the_other_source_for_a_legacy_create_intent() {
     desktop.connect(&dsm.url(), OTHER_ACCOUNT, PASSWORD);
     desktop.verify_code(OTP);
     assert!(desktop.runtime.view().connected);
-    desktop.runtime.send(SyncAction::SetMapping {
-        notebook_id: original.notebook_id.clone(),
-        directory: original.relative_path.parent().expect("原笔记位于映射目录").to_owned(),
-    });
-    desktop.await_snapshot();
+    desktop.save_legacy_mapping(
+        &original.notebook_id,
+        original.relative_path.parent().expect("原笔记位于映射目录"),
+    );
 
     let workspace = Workspace::open_or_initialize(directory.path()).expect("打开测试工作区");
     let source = confirmed_source(&workspace);
@@ -2551,14 +2554,11 @@ fn open_synchronized_editor_with(fixture: DsmReplay) -> SyncEditorReplay {
         );
     }
     run_editor_sync(&mut app, SyncAction::SetAutomatic(false));
-    run_editor_sync(
-        &mut app,
-        SyncAction::SetMapping { notebook_id: FIRST_NOTEBOOK.into(), directory: "会议".into() },
-    );
-    run_editor_sync(
-        &mut app,
-        SyncAction::SetMapping { notebook_id: "b-second".into(), directory: "其它笔记".into() },
-    );
+    let workspace = Workspace::open_or_initialize(workspace_root.path()).expect("打开测试工作区");
+    save_legacy_mapping(&workspace, FIRST_NOTEBOOK, Path::new("会议"));
+    save_legacy_mapping(&workspace, "b-second", Path::new("其它笔记"));
+    app.note_station_replay_runtime().send(SyncAction::OpenCenter);
+    wait_for_sync_editor(&mut app, |app| !app.note_station_replay_runtime().view().busy);
     run_editor_sync(&mut app, SyncAction::Preview);
     run_editor_sync(&mut app, SyncAction::Pull);
     SyncEditorReplay {
@@ -4612,14 +4612,7 @@ fn a_changed_mapping_requires_a_new_preview_and_full_sync_timestamp() {
     let source = confirmed_source(&workspace);
     assert!(desktop.runtime.view().last_success.is_some());
     let original_note = desktop.baseline(FIRST_NOTE).note_id;
-    let change_third_directory = |desktop: &mut DesktopSetup, destination: &str| {
-        desktop.control(ControlAction::TextCommitted {
-            id: WidgetId(MAPPING_ID_START + 2),
-            value: TextPayload::Plain(destination.into()),
-        });
-    };
-
-    change_third_directory(&mut desktop, "本地三");
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     assert!(!desktop.runtime.view().mappings_reviewed);
     assert_eq!(desktop.runtime.view().short_status().as_deref(), Some("需要预览映射"));
     assert_eq!(store.last_success(&source).expect("读取新范围同步时间"), None);
@@ -4632,10 +4625,11 @@ fn a_changed_mapping_requires_a_new_preview_and_full_sync_timestamp() {
     assert!(desktop.baseline("other-note").relative_path.starts_with("本地三"));
     assert_eq!(desktop.baseline(FIRST_NOTE).note_id, original_note);
 
-    change_third_directory(&mut desktop, "本地三");
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     assert!(desktop.runtime.view().mappings_reviewed, "重存相同目录保留已确认映射");
     assert_eq!(desktop.runtime.view().last_success, Some(last_success));
-    change_third_directory(&mut desktop, "");
+    desktop.runtime.send(SyncAction::RemoveNotebook(THIRD_NOTEBOOK.into()));
+    desktop.await_snapshot();
     assert_eq!(store.last_success(&source).expect("读取缩小范围同步时间"), None);
     assert_eq!(desktop.runtime.view().last_success, None);
 }
@@ -5110,10 +5104,7 @@ fn verify_batch_retry_after_interruption(
 
 fn setup_for_batch_retry(root: &Path) -> (DesktopSetup, MockDsm, Arc<Mutex<DsmReplay>>) {
     let (mut desktop, fixture, replay) = setup_before_first_pull(root, &root.join("profile"));
-    desktop.control(ControlAction::TextCommitted {
-        id: WidgetId(MAPPING_ID_START + 2),
-        value: TextPayload::Plain("本地三".into()),
-    });
+    desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     desktop.click(PREVIEW_ID);
     desktop.click(PULL_ID);
     {
@@ -5317,6 +5308,76 @@ fn diagnostic_export_spans_verification_attempts_and_starts_fresh_for_another_ac
     desktop.connect(&server, OTHER_ACCOUNT, PASSWORD);
     assert_eq!(desktop.runtime.view().phase, SyncPhase::WaitingOtp);
     assert_eq!(login_errors(&export(&mut desktop)), [403]);
+}
+
+#[test]
+fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_root() {
+    let dsm = {
+        let replay = Mutex::new(DsmReplay::default());
+        MockDsm::start_https(move |request| replay.lock().expect("读取回环请求").respond(request))
+    };
+    let client = Client::from_loopback_test_root(&dsm.url(), dsm.root_der()).expect("信任回环证书");
+    let directory = tempfile::tempdir().expect("创建本地工作区");
+    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开测试工作区");
+    let mut desktop =
+        DesktopSetup::open(&workspace, &directory.path().join("profile"), Some(client));
+    desktop.connect(&dsm.url(), ACCOUNT, PASSWORD);
+    desktop.verify_code(OTP);
+
+    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let select = desktop
+        .settings
+        .sync_draft
+        .result_actions
+        .iter()
+        .find_map(|(id, action)| {
+            matches!(action, SyncAction::SelectNotebook(book) if book == FIRST_NOTEBOOK)
+                .then_some(*id)
+        })
+        .expect("可从界面选择指定 NAS 笔记本");
+    desktop.click(select);
+    let mapping = Mapping { notebook_id: FIRST_NOTEBOOK.into(), directory: PathBuf::new() };
+    assert_eq!(desktop.runtime.view().mappings.as_slice(), std::slice::from_ref(&mapping));
+    let source = confirmed_source(&workspace);
+    let store = Store::open(&workspace).expect("打开同步库");
+    assert_eq!(
+        store.writeback_preference(&source, &mapping).expect("读取初始写入设置"),
+        WritebackPreference::ReadOnly
+    );
+
+    desktop.runtime.send(SyncAction::SelectNotebook("b-second".into()));
+    desktop.await_snapshot();
+    assert_eq!(desktop.runtime.view().mappings.as_slice(), [mapping]);
+    desktop.runtime.send(SyncAction::Pull);
+    desktop.await_snapshot();
+    assert!(desktop.runtime.view().baselines.is_empty());
+
+    desktop.click(PREVIEW_ID);
+    assert_eq!(desktop.runtime.view().preview, Some(1));
+    assert!(desktop.runtime.view().baselines.is_empty());
+    desktop.click(PULL_ID);
+    let [first] = desktop.runtime.view().baselines.as_slice() else {
+        panic!("只应导入已选择的笔记本");
+    };
+    assert_eq!(first.object_id, FIRST_NOTE);
+    assert_eq!(first.relative_path.components().count(), 1);
+    let local_path = workspace.root().join(&first.relative_path);
+    assert!(local_path.is_file());
+
+    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let remove = desktop
+        .settings
+        .sync_draft
+        .result_actions
+        .iter()
+        .find_map(|(id, action)| {
+            matches!(action, SyncAction::RemoveNotebook(book) if book == FIRST_NOTEBOOK)
+                .then_some(*id)
+        })
+        .expect("已选笔记本提供独立的解除按钮");
+    desktop.click(remove);
+    assert!(desktop.runtime.view().mappings.is_empty());
+    assert!(local_path.is_file());
 }
 
 #[test]
