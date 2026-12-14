@@ -5324,7 +5324,9 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     desktop.connect(&dsm.url(), ACCOUNT, PASSWORD);
     desktop.verify_code(OTP);
 
-    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let name = workspace.root().file_name().expect("工作区目录名").to_string_lossy();
+    assert!(labels.contains(&format!("当前工作区 · {name}")));
     let select = desktop
         .settings
         .sync_draft
@@ -5364,6 +5366,22 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     let local_path = workspace.root().join(&first.relative_path);
     assert!(local_path.is_file());
 
+    switch_notebook(&mut desktop, FIRST_NOTEBOOK, "b-second");
+    let view = desktop.runtime.view();
+    let second = Mapping { notebook_id: "b-second".into(), directory: PathBuf::new() };
+    assert_eq!(view.mappings.as_slice(), std::slice::from_ref(&second));
+    assert!(view.preview.is_none() && !view.mappings_reviewed);
+    assert_eq!(
+        store.writeback_preference(&source, &second).expect("核对切换后的写回偏好"),
+        WritebackPreference::ReadOnly
+    );
+    assert!(local_path.is_file());
+    desktop.click(PREVIEW_ID);
+    assert_eq!(desktop.runtime.view().preview, Some(1));
+    switch_notebook(&mut desktop, "b-second", FIRST_NOTEBOOK);
+    assert!(desktop.runtime.view().preview.is_none());
+    assert!(local_path.is_file());
+
     let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
     let remove = desktop
         .settings
@@ -5378,6 +5396,23 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     desktop.click(remove);
     assert!(desktop.runtime.view().mappings.is_empty());
     assert!(local_path.is_file());
+}
+
+fn switch_notebook(desktop: &mut DesktopSetup, from: &str, to: &str) {
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert_eq!(labels.iter().filter(|text| *text == "● 已选中").count(), 1);
+    let switch = desktop
+        .settings
+        .sync_draft
+        .result_actions
+        .iter()
+        .find_map(|(id, action)| {
+            matches!(action, SyncAction::SwitchNotebook { expected_notebook_id, notebook_id }
+            if expected_notebook_id == from && notebook_id == to)
+            .then_some(*id)
+        })
+        .expect("已选一本时可直接改选另一本");
+    desktop.click(switch);
 }
 
 #[test]

@@ -321,6 +321,53 @@ impl Store {
         self.save_mapping_with_lease(source, &mapping, &existing)
     }
 
+    /// Replaces the expected sole root mapping without discarding local notes or bindings.
+    pub fn switch_root_mapping(
+        &self,
+        source: &Source,
+        expected_notebook_id: &str,
+        notebook_id: &str,
+    ) -> Result<bool, Error> {
+        let lease = self.acquire_writer()?;
+        self.switch_root_mapping_locked(source, expected_notebook_id, notebook_id, &lease)
+    }
+
+    /// Switches the mapping while keeping earlier checks under the same writer lease.
+    pub fn switch_root_mapping_locked(
+        &self,
+        source: &Source,
+        expected_notebook_id: &str,
+        notebook_id: &str,
+        lease: &WriterLease,
+    ) -> Result<bool, Error> {
+        self.require_writer_lease(lease)?;
+        self.require_active(source)?;
+        let existing = self.mappings(source)?;
+        let [previous] = existing.as_slice() else {
+            return Err(Error::OverlappingMapping);
+        };
+        if previous.notebook_id != expected_notebook_id
+            || !previous.directory.as_os_str().is_empty()
+        {
+            return Err(Error::OverlappingMapping);
+        }
+        if previous.notebook_id == notebook_id {
+            return Ok(false);
+        }
+        self.validate_mapping_path(&previous.directory)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let source_id = source.id.to_string();
+        delete_mapping(&transaction, &source_id, expected_notebook_id)?;
+        transaction.execute(
+            "INSERT INTO mappings (source_id, notebook_id, directory) VALUES (?1, ?2, '')",
+            params![source_id, notebook_id],
+        )?;
+        invalidate_mapping_review(&transaction, source)?;
+        crate::write_recovery::hold_source_writeback(&transaction, source)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     fn save_mapping_with_lease(
         &self,
         source: &Source,
@@ -368,10 +415,7 @@ impl Store {
         self.require_writer_lease(lease)?;
         self.require_active(source)?;
         let transaction = self.connection.unchecked_transaction()?;
-        let changed = transaction.execute(
-            "DELETE FROM mappings WHERE source_id = ?1 AND notebook_id = ?2",
-            params![source.id.to_string(), notebook_id],
-        )? > 0;
+        let changed = delete_mapping(&transaction, &source.id.to_string(), notebook_id)?;
         if changed {
             invalidate_mapping_review(&transaction, source)?;
         }
@@ -614,6 +658,17 @@ impl Store {
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
     }
+}
+
+fn delete_mapping(
+    connection: &Connection,
+    source_id: &str,
+    notebook_id: &str,
+) -> Result<bool, Error> {
+    Ok(connection.execute(
+        "DELETE FROM mappings WHERE source_id = ?1 AND notebook_id = ?2",
+        params![source_id, notebook_id],
+    )? > 0)
 }
 
 fn invalidate_mapping_review(connection: &Connection, source: &Source) -> Result<(), Error> {

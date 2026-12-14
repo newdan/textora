@@ -254,7 +254,10 @@ impl NotoraSettingsView {
         if self.input.sync.local_changes != input.sync.local_changes {
             self.clear_local_selection();
         }
-        if self.input.sync.conflict_review.is_some() != input.sync.conflict_review.is_some()
+        if self.active_category.navigation.id == sync::CATEGORY_ID
+            && (self.input.sync.workspace_key != input.sync.workspace_key
+                || (!self.input.sync.connected && input.sync.connected))
+            || self.input.sync.conflict_review.is_some() != input.sync.conflict_review.is_some()
             || self.input.sync.detach_preview.is_some() != input.sync.detach_preview.is_some()
             || self.input.sync.local_changes.is_some() != input.sync.local_changes.is_some()
             || self.input.sync.recycle_preview.is_some() != input.sync.recycle_preview.is_some()

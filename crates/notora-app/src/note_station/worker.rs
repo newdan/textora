@@ -498,7 +498,10 @@ impl Worker {
             SyncAction::SetWritebackEnabled { source_id, mapping, enabled } => {
                 self.set_writeback_enabled(source_id, &mapping, enabled)?;
             }
-            SyncAction::SelectNotebook(notebook_id) => self.select_notebook(&notebook_id)?,
+            SyncAction::SelectNotebook(notebook_id) => self.select_notebook(&notebook_id, None)?,
+            SyncAction::SwitchNotebook { expected_notebook_id, notebook_id } => {
+                self.select_notebook(&notebook_id, Some(&expected_notebook_id))?;
+            }
             SyncAction::RemoveNotebook(notebook_id) => self.remove_notebook(&notebook_id)?,
             SyncAction::SetAutomatic(automatic) => {
                 let (store, source) = self.active_store()?;
@@ -1489,17 +1492,31 @@ impl Worker {
         Ok(())
     }
 
-    fn select_notebook(&mut self, notebook_id: &str) -> Result<(), Failure> {
+    fn select_notebook(
+        &mut self,
+        notebook_id: &str,
+        previous: Option<&str>,
+    ) -> Result<(), Failure> {
         if !self.view.connected || !self.view.notebook_is_available(notebook_id) {
             return Err("此笔记本当前不可读取或类型不受支持".into());
         }
         let (store, source) = self.active_store()?;
-        match store.select_root_mapping(&source, notebook_id) {
+        let selection = if let Some(expected) = previous {
+            let lease = store.acquire_writer()?;
+            let mappings = store.mappings(&source)?;
+            if mapping_needs_readback(store, &source, &mappings, expected)? {
+                return Err("当前笔记本还有待确认的写入，请先回读再切换。".into());
+            }
+            store.switch_root_mapping_locked(&source, expected, notebook_id, &lease)
+        } else {
+            store.select_root_mapping(&source, notebook_id)
+        };
+        match selection {
             Ok(true) => self.mapping_changed(),
             Ok(false) => {}
             Err(StoreError::OverlappingMapping) => {
                 self.refresh_mapping_changes()?;
-                return Err("请先解除当前的所有笔记本映射，再选择新的笔记本。".into());
+                return Err("当前工作区的同步范围已变化，请核对后重新选择。".into());
             }
             Err(error) => return Err(error.into()),
         }
@@ -1510,7 +1527,7 @@ impl Worker {
         let (store, source) = self.active_store()?;
         let lease = store.acquire_writer()?;
         let mappings = store.mappings(&source)?;
-        if legacy_mapping_needs_readback(store, &source, &mappings, notebook_id)? {
+        if mapping_needs_readback(store, &source, &mappings, notebook_id)? {
             drop(lease);
             self.refresh()?;
             return Err(
@@ -2621,20 +2638,18 @@ fn read_outbox(
     }
 }
 
-fn legacy_mapping_needs_readback(
+fn mapping_needs_readback(
     store: &Store,
     source: &Source,
     mappings: &[Mapping],
     notebook_id: &str,
 ) -> Result<bool, Failure> {
-    let Some(mapping) = mappings.iter().find(|mapping| {
-        mapping.notebook_id == notebook_id && !mapping.directory.as_os_str().is_empty()
-    }) else {
+    let Some(mapping) = mappings.iter().find(|mapping| mapping.notebook_id == notebook_id) else {
         return Ok(false);
     };
     let baselines = store.baselines(source)?;
     let OutboxView::Ready(rows) = read_outbox(store, source, &baselines, mappings, None) else {
-        return Err("暂时无法检查待发送队列，请稍后再解除同步。".into());
+        return Err("暂时无法检查待发送队列，请稍后再更改同步笔记本。".into());
     };
     Ok(rows.iter().any(|row| readback_uses_mapping(row, mapping)))
 }

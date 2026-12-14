@@ -52,6 +52,10 @@ pub enum SyncAction {
     },
     Disconnect,
     SelectNotebook(String),
+    SwitchNotebook {
+        expected_notebook_id: String,
+        notebook_id: String,
+    },
     RemoveNotebook(String),
     SetWritebackEnabled {
         source_id: uuid::Uuid,
@@ -272,6 +276,7 @@ impl NoteActivity {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncView {
     pub workspace_open: bool,
+    pub workspace_name: String,
     pub workspace_key: Option<(notora_core::WorkspaceId, u64)>,
     pub(crate) source_generation: Option<uuid::Uuid>,
     pub server: String,
@@ -499,6 +504,17 @@ pub struct ManualLegacySelection {
 }
 
 impl SyncView {
+    fn identify_workspace(&mut self, workspace: &ActiveWorkspace) {
+        let key = (workspace.descriptor.workspace_id, workspace.generation);
+        if self.workspace_key == Some(key) {
+            return;
+        }
+        self.workspace_key = Some(key);
+        let root = &workspace.descriptor.root;
+        self.workspace_name =
+            root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned();
+    }
+
     pub(crate) fn local_attachments(&self) -> impl Iterator<Item = &Resource> {
         self.baselines
             .iter()
@@ -908,7 +924,7 @@ impl SyncRuntime {
         self.stop();
         self.view = SyncView { workspace_open: workspace.is_some(), ..SyncView::default() };
         let Some(workspace) = workspace else { return };
-        self.view.workspace_key = Some((workspace.descriptor.workspace_id, workspace.generation));
+        self.view.identify_workspace(&workspace);
         let (commands, command_queue) = mpsc::channel();
         let (results, updates) = mpsc::channel();
         let control = Arc::new(PullControl::default());
@@ -1183,8 +1199,7 @@ impl SyncRuntime {
                 WorkerUpdate::Progress(_) => {}
             }
         }
-        self.view.workspace_key =
-            Some((active.workspace.descriptor.workspace_id, active.workspace.generation));
+        self.view.identify_workspace(&active.workspace);
         let paused = active.control.is_paused();
         let startup_workspace = received_view.then(|| active.workspace.clone());
         if self.disconnect_requested {
