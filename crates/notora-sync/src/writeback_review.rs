@@ -92,6 +92,13 @@ pub struct ReviewEntry {
 }
 
 impl ReviewEntry {
+    pub fn is_plain_create(&self) -> bool {
+        !self.is_copy_reapproval()
+            && matches!(&self.state, ReviewState::Changed(change)
+            if change.kind == ReviewChange::Create && change.attachments.is_empty()
+                && change.format_limitations == 0)
+    }
+
     pub fn can_save_as_new_note(&self) -> bool {
         self.copy_change().is_some()
     }
@@ -262,6 +269,34 @@ pub fn enqueue_selection(
     review: &WritebackReview,
     selected: &[NoteId],
 ) -> Result<Vec<QueuedSelection>, Error> {
+    enqueue_review(store, catalog, source, review, selected, ReviewScope::Individual)
+}
+
+/// Enqueue only previously unbound plain notes. Never reapprove a pending operation in bulk.
+pub fn enqueue_existing_notes(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    review: &WritebackReview,
+    selected: &[NoteId],
+) -> Result<Vec<QueuedSelection>, Error> {
+    enqueue_review(store, catalog, source, review, selected, ReviewScope::NewPlainNotes)
+}
+
+#[derive(PartialEq)]
+enum ReviewScope {
+    Individual,
+    NewPlainNotes,
+}
+
+fn enqueue_review(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    review: &WritebackReview,
+    selected: &[NoteId],
+    scope: ReviewScope,
+) -> Result<Vec<QueuedSelection>, Error> {
     let candidates = reviewed_entries(review, selected)?;
     let _lease = store.acquire_writer()?;
     store.require_active(source)?;
@@ -281,6 +316,14 @@ pub fn enqueue_selection(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
+    if scope == ReviewScope::NewPlainNotes
+        && (!review.mapping.directory.as_os_str().is_empty()
+            || !store.mappings_reviewed(source)?
+            || !store.writeback_enabled(source, &review.mapping)?
+            || candidates.iter().any(|entry| !entry.is_plain_create()))
+    {
+        return Err(Error::StaleReview);
+    }
     if candidates.iter().any(|candidate| candidate.is_copy_reapproval())
         && !store.writeback_enabled(source, &review.mapping)?
     {
@@ -294,6 +337,9 @@ pub fn enqueue_selection(
         .collect::<Result<Vec<_>, _>>()?;
     let outbox = Outbox::open(store)?;
     let latest = latest_operations(&outbox, source)?;
+    if scope == ReviewScope::NewPlainNotes && selected.iter().any(|id| latest.contains_key(id)) {
+        return Err(Error::StaleReview);
+    }
     Ok(queue_changes(
         &outbox,
         source,

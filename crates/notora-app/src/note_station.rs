@@ -2,6 +2,7 @@
 
 mod conflict_editor;
 mod credential_vault;
+mod existing_notes;
 mod worker;
 
 pub(crate) use conflict_editor::image_resource_directory;
@@ -9,6 +10,7 @@ pub(crate) use conflict_editor::image_resource_directory;
 pub(crate) use credential_vault::ReplayCredentialVault;
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
 pub(crate) use credential_vault::remove_native_fixture_credential;
+pub(crate) use existing_notes::ExistingNotes;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -102,6 +104,10 @@ pub enum SyncAction {
     PreviewRecycleBatch,
     DismissRecycleBatch,
     PreviewLocalChanges(String),
+    QueueExistingNotes {
+        review: Arc<WritebackReview>,
+        selected: Vec<NoteId>,
+    },
     QueueLocalChanges {
         review: Arc<WritebackReview>,
         selected: Vec<NoteId>,
@@ -556,6 +562,21 @@ impl SyncView {
 
     pub(crate) fn can_queue_review_entry(&self, mapping: &Mapping, entry: &ReviewEntry) -> bool {
         let ReviewState::Changed(change) = &entry.state else { return false };
+        if mapping.directory.as_os_str().is_empty() {
+            if !self.can_write_workspace(mapping) {
+                return false;
+            }
+            return match change.kind {
+                notora_sync::writeback_review::ReviewChange::Create => {
+                    self.can_queue_copy(mapping)
+                        && (change.attachments.is_empty()
+                            || self
+                                .mapping_write_setting(mapping)
+                                .is_some_and(|setting| setting.can_create_with_attachments))
+                }
+                _ => self.editable_notebooks.contains(&mapping.notebook_id),
+            };
+        }
         if !entry.is_copy_reapproval() {
             return self.can_queue(&mapping.notebook_id);
         }
@@ -1464,6 +1485,7 @@ fn requires_server(action: &SyncAction) -> bool {
         action,
         SyncAction::Connect { .. }
             | SyncAction::SetWritebackEnabled { enabled: true, .. }
+            | SyncAction::QueueExistingNotes { .. }
             | SyncAction::Preview
             | SyncAction::Adopt(_)
             | SyncAction::AdoptManual(_)

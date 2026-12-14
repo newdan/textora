@@ -5327,17 +5327,11 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
     let name = workspace.root().file_name().expect("工作区目录名").to_string_lossy();
     assert!(labels.contains(&format!("当前工作区 · {name}")));
-    let select = desktop
-        .settings
-        .sync_draft
-        .result_actions
-        .iter()
-        .find_map(|(id, action)| {
-            matches!(action, SyncAction::SelectNotebook(book) if book == FIRST_NOTEBOOK)
-                .then_some(*id)
-        })
-        .expect("可从界面选择指定 NAS 笔记本");
-    desktop.click(select);
+    choose_notebook(
+        &mut desktop,
+        ui::KeyCode::Home,
+        SyncAction::SelectNotebook(FIRST_NOTEBOOK.into()),
+    );
     let mapping = Mapping { notebook_id: FIRST_NOTEBOOK.into(), directory: PathBuf::new() };
     assert_eq!(desktop.runtime.view().mappings.as_slice(), std::slice::from_ref(&mapping));
     let source = confirmed_source(&workspace);
@@ -5366,7 +5360,14 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     let local_path = workspace.root().join(&first.relative_path);
     assert!(local_path.is_file());
 
-    switch_notebook(&mut desktop, FIRST_NOTEBOOK, "b-second");
+    choose_notebook(
+        &mut desktop,
+        ui::KeyCode::Down,
+        SyncAction::SwitchNotebook {
+            expected_notebook_id: FIRST_NOTEBOOK.into(),
+            notebook_id: "b-second".into(),
+        },
+    );
     let view = desktop.runtime.view();
     let second = Mapping { notebook_id: "b-second".into(), directory: PathBuf::new() };
     assert_eq!(view.mappings.as_slice(), std::slice::from_ref(&second));
@@ -5378,41 +5379,39 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     assert!(local_path.is_file());
     desktop.click(PREVIEW_ID);
     assert_eq!(desktop.runtime.view().preview, Some(1));
-    switch_notebook(&mut desktop, "b-second", FIRST_NOTEBOOK);
+    choose_notebook(
+        &mut desktop,
+        ui::KeyCode::Home,
+        SyncAction::SwitchNotebook {
+            expected_notebook_id: "b-second".into(),
+            notebook_id: FIRST_NOTEBOOK.into(),
+        },
+    );
     assert!(desktop.runtime.view().preview.is_none());
     assert!(local_path.is_file());
 
-    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
-    let remove = desktop
-        .settings
-        .sync_draft
-        .result_actions
-        .iter()
-        .find_map(|(id, action)| {
-            matches!(action, SyncAction::RemoveNotebook(book) if book == FIRST_NOTEBOOK)
-                .then_some(*id)
-        })
-        .expect("已选笔记本提供独立的解除按钮");
-    desktop.click(remove);
+    choose_notebook(
+        &mut desktop,
+        ui::KeyCode::End,
+        SyncAction::RemoveNotebook(FIRST_NOTEBOOK.into()),
+    );
     assert!(desktop.runtime.view().mappings.is_empty());
     assert!(local_path.is_file());
 }
 
-fn switch_notebook(desktop: &mut DesktopSetup, from: &str, to: &str) {
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
-    assert_eq!(labels.iter().filter(|text| *text == "● 已选中").count(), 1);
-    let switch = desktop
-        .settings
-        .sync_draft
-        .result_actions
-        .iter()
-        .find_map(|(id, action)| {
-            matches!(action, SyncAction::SwitchNotebook { expected_notebook_id, notebook_id }
-            if expected_notebook_id == from && notebook_id == to)
-            .then_some(*id)
-        })
-        .expect("已选一本时可直接改选另一本");
-    desktop.click(switch);
+fn choose_notebook(desktop: &mut DesktopSetup, navigation: ui::KeyCode, expected: SyncAction) {
+    super::tests::painted_sync_form_labels(&mut desktop.settings);
+    desktop.click(NOTEBOOK_PICKER_ID);
+    let theme = ui::theme::test_theme();
+    let mut context = ui::EventCtx::new(&theme, 1.0);
+    let mut send_key = |key| {
+        desktop.settings.route_event(&ui::Event::KeyDown(key, ui::Modifiers::NONE), &mut context)
+    };
+    assert_eq!(send_key(navigation), Some(SettingsOverlayAction::ViewChanged));
+    let action = send_key(ui::KeyCode::Enter);
+    assert_eq!(action, Some(SettingsOverlayAction::NoteStation(expected.clone())));
+    desktop.runtime.send(expected);
+    desktop.await_snapshot();
 }
 
 #[test]

@@ -20,6 +20,39 @@ const BOOK: &str = "fixture-notebook";
 const NOTES: &str = "会议";
 
 #[test]
+fn history_batch_rechecks_approval_queue_and_all_revisions_before_creating() {
+    let fixture = Fixture::new();
+    fixture.store.remove_mapping(&fixture.source, BOOK).expect("清除子目录映射");
+    fixture.store.select_root_mapping(&fixture.source, BOOK).expect("选择笔记本");
+    let first = fixture.note("一.md", "一", "第一篇", DocumentKind::Markdown);
+    let second = fixture.note("二.md", "二", "第二篇", DocumentKind::Markdown);
+    let review = fixture.preview();
+    let enqueue = |review, selected: &[NoteId]| {
+        enqueue_existing_notes(&fixture.store, &fixture.catalog, &fixture.source, review, selected)
+    };
+    assert!(enqueue(&review, &[first, second]).is_err());
+    fixture
+        .store
+        .confirm_mappings(&fixture.source, std::slice::from_ref(review.mapping()))
+        .expect("确认首次同步");
+    fixture.enable_capture();
+    let review = fixture.preview();
+    fixture.save_indexed(second, "二.md", "预览后修改");
+    assert!(enqueue(&review, &[first, second]).is_err());
+    assert!(fixture.queued_operations().is_empty());
+    let review = fixture.preview();
+    assert_eq!(enqueue(&review, &[first]).expect("明确批准").len(), 1);
+    assert!(enqueue(&review, &[first, second]).is_err());
+    assert_eq!(fixture.queued_operations().len(), 1);
+    fixture
+        .store
+        .set_writeback_enabled(&fixture.source, review.mapping(), false)
+        .expect("暂停写回");
+    assert!(enqueue(&review, &[second]).is_err());
+    assert_eq!(fixture.queued_operations().len(), 1);
+}
+
+#[test]
 fn root_mapping_captures_root_and_child_notes_without_internal_files_and_reopens_outbox() {
     let fixture = Fixture::new();
     let old_path = "会议/已有笔记.md";

@@ -662,6 +662,9 @@ impl Worker {
             SyncAction::QueueLocalChanges { review, selected } => {
                 self.queue_local_changes(&review, &selected)?
             }
+            SyncAction::QueueExistingNotes { review, selected } => {
+                self.queue_existing_notes(&review, &selected)?
+            }
             SyncAction::PreserveSimplifiedCopy { review, note_id } => {
                 self.preserve_simplified_copy(&review, note_id)?
             }
@@ -807,8 +810,18 @@ impl Worker {
                 Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
             let review =
                 writeback_review::enable_observed_writeback(store, &catalog, &source, mapping)?;
-            self.view.local_changes = Some(Arc::new(review));
-            self.view.message.clear();
+            if mapping.directory.as_os_str().is_empty()
+                && review
+                    .entries()
+                    .iter()
+                    .all(|entry| entry.state == writeback_review::ReviewState::Unchanged)
+            {
+                self.view.local_changes = None;
+                self.view.message = "已启用写入，没有需要确认的已有笔记。".into();
+            } else {
+                self.view.local_changes = Some(Arc::new(review));
+                self.view.message.clear();
+            }
         } else {
             store.set_writeback_enabled(&source, mapping, false)?;
             self.view.message = "已暂停此映射的写入，待发送记录仍保存在本机。".to_owned();
@@ -916,6 +929,51 @@ impl Worker {
         Ok(CapturedSaves { queued, failed: results.len() - queued })
     }
 
+    fn queue_existing_notes(
+        &mut self,
+        review: &WritebackReview,
+        selected: &[NoteId],
+    ) -> Result<(), Failure> {
+        use super::existing_notes::title_key;
+        if selected.is_empty()
+            || self.view.local_changes.as_deref() != Some(review)
+            || !self.view.can_queue_existing_notes(review.mapping())
+            || self.view.existing_notes(review).candidates != selected
+        {
+            return Err("可新增的笔记或写入权限已变化，请重新预览。".into());
+        }
+        let (store, source) = self.active_store()?;
+        let session = self.session_for_source(&source).ok_or("请先登录 DSM")?;
+        let target = &review.mapping().notebook_id;
+        if !write_dispatch::verified_write_capabilities(&source, session).allows_create(target)
+            || !session.notebooks()?.iter().any(|book| {
+                book.object_id == *target
+                    && book.kind == NotebookKind::Standard
+                    && book.access == NotebookAccess::ReadWrite
+            })
+        {
+            return Err("目标笔记本当前无法新建笔记。".into());
+        }
+        let ids = selected.iter().copied().collect::<HashSet<_>>();
+        let titles = review
+            .entries()
+            .iter()
+            .filter(|entry| ids.contains(&entry.note_id))
+            .map(|entry| title_key(&entry.title))
+            .collect::<HashSet<_>>();
+        if session
+            .notes()?
+            .iter()
+            .any(|note| note.parent_id == *target && titles.contains(&title_key(&note.title)))
+        {
+            return Err("群晖出现同名笔记，本次未加入队列。请同步后重新预览。".into());
+        }
+        let catalog = Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
+        let queued =
+            writeback_review::enqueue_existing_notes(store, &catalog, &source, review, selected)?;
+        self.finish_local_queue(&queued)
+    }
+
     fn queue_local_changes(
         &mut self,
         review: &WritebackReview,
@@ -928,10 +986,13 @@ impl Worker {
             return Err("当前笔记本的写入权限或发送队列不可用。".into());
         }
         if review.entries().iter().any(|entry| {
-            entry.is_copy_reapproval()
+            (entry.is_copy_reapproval() || review.mapping().directory.as_os_str().is_empty())
                 && selected.contains(&entry.note_id)
                 && !self.view.can_queue_review_entry(review.mapping(), entry)
         }) {
+            if review.mapping().directory.as_os_str().is_empty() {
+                return Err("所选笔记当前无法写入，请核对写入权限。".into());
+            }
             if self.view.can_queue_copy(review.mapping()) {
                 return Err(writeback_review::Error::CopyAttachmentsUnavailable.into());
             }
@@ -942,6 +1003,13 @@ impl Worker {
         let queued = notora_sync::writeback_review::enqueue_selection(
             store, &catalog, &source, review, selected,
         )?;
+        self.finish_local_queue(&queued)
+    }
+
+    fn finish_local_queue(
+        &mut self,
+        queued: &[writeback_review::QueuedSelection],
+    ) -> Result<(), Failure> {
         let success = queued.iter().filter(|selection| selection.operation.is_ok()).count();
         let failed = queued.len() - success;
         self.view.local_changes = None;

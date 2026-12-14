@@ -2,6 +2,7 @@
 //!
 //! 本模块只复用 `ui` 的基础表单控件，不复用 Textora 的 `SettingsView` 业务页面。
 
+mod notebook_menu;
 mod sync;
 
 use std::collections::HashMap;
@@ -9,8 +10,8 @@ use std::collections::HashMap;
 use ui::button::ButtonCollection;
 use ui::core::widget::{ControlAction, TextPayload, WidgetId};
 use ui::core::{
-    Dock, Event, EventCtx, FocusDirection, KeyCode, LayoutCtx, PaintCtx, Rect, Widget,
-    WidgetAction, next_focus_target,
+    AccessibilityContext, AccessibilityId, AccessibilityNode, Dock, Event, EventCtx,
+    FocusDirection, KeyCode, LayoutCtx, PaintCtx, Rect, Widget, WidgetAction, next_focus_target,
 };
 use ui::form::{FormView, FormViewStyle};
 use ui::label::LabelStyle;
@@ -205,6 +206,7 @@ pub(super) struct NotoraSettingsView {
     form_needs_layout: bool,
     text_drafts: HashMap<WidgetId, String>,
     sync_draft: sync::SyncDraft,
+    notebook_menu: Option<notebook_menu::NotebookMenu>,
     validation: Option<FieldValidation>,
     message_rect: Rect,
     settings_theme: SettingsTheme,
@@ -232,6 +234,7 @@ impl NotoraSettingsView {
             form_needs_layout: true,
             text_drafts: HashMap::new(),
             sync_draft: sync::SyncDraft::default(),
+            notebook_menu: None,
             validation: None,
             message_rect: Rect::ZERO,
             settings_theme,
@@ -243,6 +246,9 @@ impl NotoraSettingsView {
             return;
         }
         let previous = &self.input.sync;
+        if previous != &input.sync {
+            self.notebook_menu = None;
+        }
         if previous.workspace_key != input.sync.workspace_key
             || input.sync.source_changed_from(previous)
         {
@@ -314,6 +320,9 @@ impl NotoraSettingsView {
         paint_widget_at(&self.form, self.form_rect, context);
         self.paint_message(context);
         self.panel_buttons.paint(context);
+        if let Some(menu) = &self.notebook_menu {
+            menu.paint(context);
+        }
     }
 
     pub(super) fn route_event(
@@ -321,10 +330,32 @@ impl NotoraSettingsView {
         event: &Event,
         context: &mut EventCtx<'_>,
     ) -> Option<SettingsOverlayAction> {
+        if let Some(menu) = &mut self.notebook_menu {
+            let outcome = menu.route_event(event, context);
+            match outcome {
+                notebook_menu::NotebookMenuEvent::Continue => {}
+                notebook_menu::NotebookMenuEvent::Cancel => self.notebook_menu = None,
+                notebook_menu::NotebookMenuEvent::Select(index) => {
+                    let action = menu.take_action(index);
+                    self.notebook_menu = None;
+                    if let Some(action) = action {
+                        return Some(SettingsOverlayAction::NoteStation(action));
+                    }
+                }
+            }
+            if !matches!(event, Event::KeyDown(KeyCode::Tab, _)) {
+                return Some(SettingsOverlayAction::ViewChanged);
+            }
+        }
         if let Event::KeyDown(KeyCode::Tab, modifiers) = event {
             let direction =
                 if modifiers.shift { FocusDirection::Backward } else { FocusDirection::Forward };
             return self.cycle_focus(direction);
+        }
+        if matches!(event, Event::KeyDown(KeyCode::Down | KeyCode::Up, ui::Modifiers::NONE))
+            && self.form.focused_id() == Some(sync::NOTEBOOK_PICKER_ID)
+        {
+            return self.open_notebook_menu();
         }
         let route = fields::SettingsNavigationEvent::route(
             &mut self.panel_buttons,
@@ -339,6 +370,23 @@ impl NotoraSettingsView {
         self.dispatch_form_event(event, context).or(panel).or_else(|| {
             matches!(event, Event::InteractionCancel).then_some(SettingsOverlayAction::ViewChanged)
         })
+    }
+
+    pub(super) fn notebook_menu_is_open(&self) -> bool {
+        self.notebook_menu.is_some()
+    }
+
+    fn notebook_menu_anchor(&self) -> Option<Rect> {
+        let mut nodes = Vec::new();
+        let origin = AccessibilityContext::new(self.form_rect.x, self.form_rect.y);
+        self.form.collect_accessibility_nodes(&origin, &mut nodes);
+        let anchor_id = AccessibilityId::from(sync::NOTEBOOK_PICKER_ID);
+        fn find_bounds(nodes: &[AccessibilityNode], id: AccessibilityId) -> Option<Rect> {
+            nodes.iter().find_map(|node| {
+                if node.id == id { Some(node.bounds) } else { find_bounds(&node.children, id) }
+            })
+        }
+        find_bounds(&nodes, anchor_id)
     }
 
     fn layout_form_and_message(
@@ -363,6 +411,15 @@ impl NotoraSettingsView {
         }
         self.form.set_row_height_logical(self.row_height_logical());
         self.form.set_rect(Rect::new(0.0, 0.0, self.form_rect.w, self.form_rect.h), context);
+        if self.notebook_menu.is_some() {
+            if let Some(anchor) = self.notebook_menu_anchor()
+                && let Some(menu) = &mut self.notebook_menu
+            {
+                menu.layout(anchor, self.form_rect, context);
+            } else {
+                self.notebook_menu = None;
+            }
+        }
         let retry_rect = self.retry_is_visible().then(|| self.retry_button_rect());
         SettingsCategorySpec::layout_with_footer(
             &mut self.panel_buttons,

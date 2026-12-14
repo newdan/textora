@@ -208,6 +208,10 @@ impl SettingsOverlay {
         event: &Event,
         context: &mut EventCtx<'_>,
     ) -> Option<SettingsOverlayAction> {
+        if self.view.notebook_menu_is_open() {
+            let local_event = Dock::to_local(event, self.panel_rect.x, self.panel_rect.y);
+            return self.view.route_event(local_event.as_ref(), context);
+        }
         if matches!(event, Event::KeyDown(ui::KeyCode::Escape, _)) {
             return self.dismiss(context);
         }
@@ -327,4 +331,35 @@ mod tests {
         assert!(compact.w <= 452.0);
         assert!(compact.h <= 352.0);
     }
+}
+#[test]
+fn escape_closes_the_notebook_menu_before_dismissing_settings() {
+    use notora_sync::synology::{Notebook, NotebookAccess, NotebookKind};
+    use ui::{KeyCode, Modifiers, NoopMeasure};
+
+    let mut overlay = SettingsOverlay::new();
+    let mut input = SettingsOverlayInput::default();
+    input.sync.workspace_open = true;
+    input.sync.connected = true;
+    input.sync.notebooks = std::sync::Arc::new(vec![Notebook {
+        object_id: "notebook-1".into(),
+        title: "项目".into(),
+        kind: NotebookKind::Standard,
+        access: NotebookAccess::ReadOnly,
+    }]);
+    overlay.set_input(input);
+    overlay.focus_note_station();
+    let theme = ui::theme::test_theme();
+    let mut measure = NoopMeasure;
+    overlay.set_rect(
+        Rect::new(0.0, 0.0, 1200.0, 800.0),
+        &mut LayoutCtx { measure: &mut measure, ui_measure: None, theme: &theme, dpi: 1.0 },
+    );
+    let mut context = EventCtx::new(&theme, 1.0);
+    let mut send_key =
+        |key| overlay.route_event(&Event::KeyDown(key, Modifiers::NONE), &mut context);
+    assert_eq!(send_key(KeyCode::Tab), Some(SettingsOverlayAction::ViewChanged));
+    assert_eq!(send_key(KeyCode::Enter), Some(SettingsOverlayAction::ViewChanged));
+    assert_eq!(send_key(KeyCode::Escape), Some(SettingsOverlayAction::ViewChanged));
+    assert_eq!(send_key(KeyCode::Escape), Some(SettingsOverlayAction::Dismiss));
 }

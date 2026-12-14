@@ -6,7 +6,9 @@ use notora_core::NoteId;
 use notora_sync::engine::{Baseline, ConflictRemoteState, Disposition, Item, ItemState, Resource};
 use notora_sync::legacy_import::{LegacyPreview, ReviewReason};
 use notora_sync::store::{LegacyDecision, Mapping};
-use notora_sync::synology::{Notebook, NotebookAccess, NotebookKind};
+#[cfg(test)]
+use notora_sync::synology::NotebookAccess;
+use notora_sync::synology::{Notebook, NotebookKind};
 use notora_sync::write_settings::WritebackPreference;
 use notora_sync::writeback_lifecycle::{
     DeferredReason, DetachIntent, RecycleReviewEntry, RecycleReviewState,
@@ -29,10 +31,13 @@ use crate::note_station::{
 };
 use crate::settings_overlay::SettingsOverlayAction;
 
+use super::notebook_menu::{NotebookMenu, NotebookOption};
 use super::{NotoraSettingsView, TEXT_BOX_WIDTH_LOGICAL};
 
 #[cfg(test)]
 mod first_pull_tests;
+
+mod existing_notes;
 
 pub(super) const CATEGORY_ID: WidgetId = WidgetId(0x6e73_796e_0000_0001);
 const SERVER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0002);
@@ -52,11 +57,11 @@ const QUEUE_LOCAL_ID: WidgetId = WidgetId(0x6e73_796e_0000_000f);
 const MORE_OUTBOX_ID: WidgetId = WidgetId(0x6e73_796e_0000_0010);
 const CHECK_ATTACHMENTS_ID: WidgetId = WidgetId(0x6e73_796e_0000_0011);
 const RETRY_FAILED_ID: WidgetId = WidgetId(0x6e73_796e_0000_0012);
+const CHOOSE_INDIVIDUALLY_ID: WidgetId = WidgetId(0x6e73_796e_0000_0015);
 const RESULT_ID_START: u64 = 0x6e73_796e_0200_0000;
 const RESULTS_PAGE_SIZE: usize = 20;
 const NOTEBOOK_ID_SUFFIX_LENGTH: usize = 8;
-const NOTEBOOK_SELECTED: &str = "● 已选中";
-const NOTEBOOK_CHOICE: &str = "○ 选择";
+pub(super) const NOTEBOOK_PICKER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0013);
 const LEGACY_PATH_ID_START: u64 = 0x6e73_796e_0400_0000;
 const LEGACY_ID_START: u64 = 0x6e73_796e_0300_0000;
 
@@ -70,9 +75,17 @@ pub(super) struct SyncDraft {
     result_actions: HashMap<WidgetId, SyncAction>,
     local_selection_controls: HashMap<WidgetId, NoteId>,
     selected_local_notes: HashSet<NoteId>,
+    existing_note_mode: ExistingNoteMode,
     outbox_pages: usize,
     legacy_actions: HashMap<WidgetId, SyncAction>,
     legacy_paths: HashMap<WidgetId, String>,
+}
+
+#[derive(Default, PartialEq)]
+enum ExistingNoteMode {
+    #[default]
+    Summary,
+    Individual,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +124,11 @@ impl NotoraSettingsView {
         self.sync_draft.result_actions.clear();
         self.sync_draft.next_result_index = 0;
         let mut sections = vec![self.workspace_notebook_section(&snapshot)];
+        if let [mapping] = snapshot.mappings.as_slice()
+            && mapping.directory.as_os_str().is_empty()
+        {
+            sections.push(self.existing_notes_section(mapping));
+        }
         if let Some(section) = self.current_sync_note_section(&snapshot) {
             sections.push(section);
         }
@@ -311,81 +329,56 @@ impl NotoraSettingsView {
                 );
             }
         };
-        let mut rows = Vec::new();
-        if snapshot.connected {
-            for book in snapshot.notebooks.iter().filter(|book| {
-                book.kind == NotebookKind::Standard
-                    && snapshot.notebook_is_available(&book.object_id)
-            }) {
-                rows.push(self.notebook_choice_row(book, selected));
-            }
-        }
-        if let Some(mapping) = selected {
-            rows.push(self.selected_notebook_row(snapshot, mapping));
-        } else if !snapshot.connected {
-            rows.push(self.sync_detail_row("同步目标", "连接后选择一本笔记本"));
-        } else if rows.is_empty() {
-            rows.push(self.sync_detail_row("同步目标", "没有可用的普通笔记本"));
-        }
-        self.schema().section("群晖笔记本", &workspace, rows)
+        let row = self.notebook_dropdown_row(snapshot, selected);
+        self.schema().section("群晖笔记本", &workspace, vec![row])
     }
 
-    fn notebook_choice_row(&mut self, book: &Notebook, current: Option<&Mapping>) -> FormRow {
-        let action = match current {
-            None => Some(SyncAction::SelectNotebook(book.object_id.clone())),
-            Some(mapping) if mapping.notebook_id == book.object_id => None,
-            Some(mapping) => Some(SyncAction::SwitchNotebook {
-                expected_notebook_id: mapping.notebook_id.clone(),
-                notebook_id: book.object_id.clone(),
-            }),
+    fn notebook_dropdown_row(&self, snapshot: &SyncView, selected: Option<&Mapping>) -> FormRow {
+        let status = match (snapshot.connected, selected) {
+            (false, None) => return self.sync_detail_row("同步目标", "连接后选择一本笔记本"),
+            (true, None) if available_notebooks(snapshot).next().is_none() => {
+                return self.sync_detail_row("同步目标", "没有可用的普通笔记本");
+            }
+            (false, Some(_)) => "等待登录 · 工作区根目录",
+            (true, Some(mapping)) if !snapshot.notebook_is_available(&mapping.notebook_id) => {
+                "笔记本当前不可访问 · 工作区根目录"
+            }
+            (true, Some(_)) => "工作区根目录 · 切换后需重新预览",
+            (true, None) => "工作区根目录",
         };
-        let selected = action.is_none();
-        let enabled = !selected && !self.input.sync.busy;
-        let id = self.add_result_action(action.filter(|_| enabled));
-        let label = if selected { NOTEBOOK_SELECTED } else { NOTEBOOK_CHOICE };
-        let mut choice =
-            SettingsActionButton::new(id, label, enabled).build(self.settings_theme.application);
-        if selected {
-            let mut style = ui::button::ButtonStyle::segmented(self.settings_theme.application);
-            style.disabled_foreground = style.selected_foreground;
-            style.disabled_background = style.selected_background;
-            choice.set_style(style);
-            choice.set_selected(true);
+        let title = selected.map_or_else(
+            || "选择笔记本".to_owned(),
+            |mapping| mapped_notebook_title(snapshot, &mapping.notebook_id),
+        );
+        let label = format!("▾ {title}");
+        let choice = SettingsActionButton::new(NOTEBOOK_PICKER_ID, &label, !snapshot.busy)
+            .build(self.settings_theme.application);
+        settings_form_row("同步目标", Some(status), Box::new(choice), self.schema().row_style())
+            .with_column_control_width_logical(TEXT_BOX_WIDTH_LOGICAL)
+    }
+
+    pub(super) fn open_notebook_menu(&mut self) -> Option<SettingsOverlayAction> {
+        let snapshot = &self.input.sync;
+        if snapshot.busy || self.notebook_menu_anchor().is_none() {
+            return None;
         }
-        let access = match book.access {
-            NotebookAccess::ReadWrite => "远端允许编辑",
-            NotebookAccess::ReadOnly => "远端只读",
-            NotebookAccess::Unknown => "可读取",
+        let current = match snapshot.mappings.as_slice() {
+            [] => None,
+            [mapping] if mapping.directory.as_os_str().is_empty() => {
+                Some(mapping.notebook_id.as_str())
+            }
+            _ => return None,
         };
-        settings_form_row(
-            &notebook_picker_title(&book.title, &book.object_id),
-            Some(access),
-            Box::new(choice),
-            self.schema().row_style(),
-        )
-        .with_column_control_width_logical(TEXT_BOX_WIDTH_LOGICAL)
+        let options = notebook_menu_options(snapshot, current);
+        if options.is_empty() {
+            return None;
+        }
+        self.notebook_menu = Some(NotebookMenu::new(options));
+        Some(SettingsOverlayAction::ViewChanged)
     }
 
     fn selected_notebook_row(&mut self, snapshot: &SyncView, mapping: &Mapping) -> FormRow {
-        if mapping.directory.as_os_str().is_empty()
-            && snapshot.connected
-            && snapshot.notebook_is_available(&mapping.notebook_id)
-        {
-            return self.sync_action_row(
-                SyncAction::RemoveNotebook(mapping.notebook_id.clone()),
-                "同步范围",
-                "切换后需重新预览。本地笔记和附件会保留。",
-                "解除同步",
-            );
-        }
-        let title = snapshot
-            .notebooks
-            .iter()
-            .find(|book| book.object_id == mapping.notebook_id)
-            .map_or_else(
-                || mapping.notebook_id.clone(),
-                |book| notebook_picker_title(&book.title, &book.object_id),
-            );
+        let title = mapped_notebook_title(snapshot, &mapping.notebook_id);
         let availability = if !snapshot.connected {
             "等待登录"
         } else if !snapshot.notebook_is_available(&mapping.notebook_id) {
@@ -494,6 +487,9 @@ impl NotoraSettingsView {
             status.push_str(failure);
         }
         for mapping in snapshot.mappings.iter() {
+            if mapping.directory.as_os_str().is_empty() {
+                continue;
+            }
             rows.push(self.mapping_writeback_row(mapping));
             rows.push(self.sync_action_row(
                 SyncAction::PreviewLocalChanges(mapping.notebook_id.clone()),
@@ -864,16 +860,49 @@ impl NotoraSettingsView {
         self.sync_draft.result_actions.clear();
         self.sync_draft.local_selection_controls.clear();
         self.sync_draft.next_result_index = 0;
-        let mut rows =
-            vec![self.sync_action_row(SyncAction::DismissLocalChanges, "同步中心", "", "返回")];
-        let may_queue = self.input.sync.can_queue(&review.mapping().notebook_id);
-        let may_queue_copy = self.input.sync.can_queue_copy(review.mapping());
+        let workspace = review.mapping().directory.as_os_str().is_empty();
+        let may_queue = if workspace {
+            self.input.sync.can_write_workspace(review.mapping())
+        } else {
+            self.input.sync.can_queue(&review.mapping().notebook_id)
+        };
+        let mut rows = if workspace && may_queue {
+            vec![self.sync_action_row(
+                SyncAction::DismissLocalChanges,
+                "已有笔记留在本机",
+                "以后可从「已有笔记」重新打开预览。",
+                "暂不上传",
+            )]
+        } else {
+            vec![self.sync_action_row(SyncAction::DismissLocalChanges, "同步中心", "", "返回")]
+        };
+        let batch = workspace.then(|| self.input.sync.existing_notes(&review));
+        if let Some(batch) = &batch
+            && self.sync_draft.existing_note_mode == ExistingNoteMode::Summary
+            && !batch.candidates.is_empty()
+            && self.input.sync.can_queue_existing_notes(review.mapping())
+        {
+            return self.existing_batch_section(&review, batch, rows);
+        }
+        let may_queue_copy = may_queue && self.input.sync.can_queue_copy(review.mapping());
         let may_queue_copy_attachments = self
             .input
             .sync
             .mapping_write_setting(review.mapping())
             .is_some_and(|setting| setting.can_create_with_attachments);
         let selected = self.selected_local_notes(&review);
+        if let Some(batch) = &batch
+            && !may_queue
+        {
+            rows.push(self.sync_detail_row(
+                "已有笔记",
+                &format!(
+                    "纯正文候选 {} 篇 · 另有 {} 篇需核对",
+                    batch.candidates.len(),
+                    batch.separate
+                ),
+            ));
+        }
         let can_confirm = may_queue && !selected.is_empty() && !self.input.sync.busy;
         if can_confirm {
             self.sync_draft.result_actions.insert(
@@ -884,11 +913,11 @@ impl NotoraSettingsView {
                 },
             );
         }
-        if may_queue {
+        if may_queue && (!workspace || !selected.is_empty()) {
             rows.push(self.sync_button(
                 QUEUE_LOCAL_ID,
                 "待发送队列",
-                &format!("已勾选 {} 篇。当前仅在本机保存队列。", selected.len()),
+                &format!("已勾选 {} 篇，确认后按同步设置发送。", selected.len()),
                 "加入待发送",
                 can_confirm,
             ));
@@ -900,7 +929,9 @@ impl NotoraSettingsView {
             .filter(|entry| entry.state != ReviewState::Unchanged)
             .collect::<Vec<_>>();
         for entry in entries.iter().take(limit) {
-            rows.push(self.local_change_row(entry, review.mapping()));
+            let duplicate =
+                batch.as_ref().is_some_and(|batch| batch.duplicate_titles.contains(&entry.note_id));
+            rows.push(self.local_change_row(entry, review.mapping(), duplicate));
             if may_queue_copy && entry.can_save_as_new_note() {
                 let row = if review.copy_requires_attachments(entry.note_id)
                     && !may_queue_copy_attachments
@@ -947,6 +978,8 @@ impl NotoraSettingsView {
             snapshot.message.clone()
         } else if entries.is_empty() {
             "此映射没有待核对的本地变更。".to_owned()
+        } else if workspace {
+            self.existing_notes_description(review.mapping(), may_queue)
         } else if !may_queue {
             "可以预览，加入队列需要确认此笔记本的写入权限。".to_owned()
         } else {
@@ -1008,9 +1041,16 @@ impl NotoraSettingsView {
             .collect()
     }
 
-    fn local_change_row(&mut self, entry: &ReviewEntry, mapping: &Mapping) -> FormRow {
+    fn local_change_row(
+        &mut self,
+        entry: &ReviewEntry,
+        mapping: &Mapping,
+        duplicate_title: bool,
+    ) -> FormRow {
         let may_queue = self.input.sync.can_queue_review_entry(mapping, entry);
-        let status = if entry.is_copy_reapproval()
+        let status = if duplicate_title {
+            "发现同名笔记，未纳入批量新增".to_owned()
+        } else if entry.is_copy_reapproval()
             && self.input.sync.can_queue_copy(mapping)
             && !may_queue
         {
@@ -1457,6 +1497,13 @@ impl NotoraSettingsView {
 
     fn activate_sync_control(&mut self, id: WidgetId) -> Option<SettingsOverlayAction> {
         let action = match id {
+            CHOOSE_INDIVIDUALLY_ID => {
+                self.sync_draft.existing_note_mode = ExistingNoteMode::Individual;
+                self.form_needs_layout = true;
+                self.form.reset_scroll();
+                return Some(SettingsOverlayAction::ViewChanged);
+            }
+            NOTEBOOK_PICKER_ID => return self.open_notebook_menu(),
             CONNECT_ID => {
                 let snapshot = &self.input.sync;
                 let server = self.text_drafts.get(&SERVER_ID).unwrap_or(&snapshot.server).clone();
@@ -1543,6 +1590,7 @@ impl NotoraSettingsView {
     }
 
     pub(crate) fn focus_sync_category(&mut self) {
+        self.notebook_menu = None;
         self.active_category = &super::SYNC_CATEGORY;
         self.set_control_focus(Some(CATEGORY_ID));
         self.validation = None;
@@ -1559,6 +1607,7 @@ impl NotoraSettingsView {
     }
 
     pub(super) fn clear_local_selection(&mut self) {
+        self.sync_draft.existing_note_mode = ExistingNoteMode::Summary;
         self.sync_draft.local_selection_controls.clear();
         self.sync_draft.selected_local_notes.clear();
     }
@@ -1632,9 +1681,73 @@ fn mapping_directory_title(directory: &Path) -> String {
 }
 
 fn notebook_picker_title(title: &str, notebook_id: &str) -> String {
-    let suffix_start = notebook_id.chars().count().saturating_sub(NOTEBOOK_ID_SUFFIX_LENGTH);
-    let short_id: String = notebook_id.chars().skip(suffix_start).collect();
-    format!("{title} · {short_id}")
+    format!("{title} · {}", notebook_id_suffix(notebook_id))
+}
+
+fn notebook_id_suffix(notebook_id: &str) -> &str {
+    let start = notebook_id
+        .char_indices()
+        .rev()
+        .nth(NOTEBOOK_ID_SUFFIX_LENGTH - 1)
+        .map_or(0, |(start, _)| start);
+    &notebook_id[start..]
+}
+
+fn available_notebooks(snapshot: &SyncView) -> impl Iterator<Item = &Notebook> {
+    snapshot.notebooks.iter().filter(|book| {
+        snapshot.connected
+            && book.kind == NotebookKind::Standard
+            && snapshot.notebook_is_available(&book.object_id)
+    })
+}
+
+fn mapped_notebook_title(snapshot: &SyncView, notebook_id: &str) -> String {
+    snapshot.notebooks.iter().find(|book| book.object_id == notebook_id).map_or_else(
+        || notebook_id.to_owned(),
+        |book| notebook_picker_title(&book.title, &book.object_id),
+    )
+}
+
+fn notebook_menu_options(snapshot: &SyncView, current: Option<&str>) -> Vec<NotebookOption> {
+    let mut suffix_counts = HashMap::new();
+    for book in available_notebooks(snapshot) {
+        *suffix_counts.entry(notebook_id_suffix(&book.object_id)).or_insert(0) += 1;
+    }
+    let mut options = available_notebooks(snapshot)
+        .map(|book| {
+            let selected = current == Some(book.object_id.as_str());
+            let action = match current {
+                None => Some(SyncAction::SelectNotebook(book.object_id.clone())),
+                Some(_) if selected => None,
+                Some(expected) => Some(SyncAction::SwitchNotebook {
+                    expected_notebook_id: expected.to_owned(),
+                    notebook_id: book.object_id.clone(),
+                }),
+            };
+            let suffix = notebook_id_suffix(&book.object_id);
+            let display_id =
+                if suffix_counts.get(suffix) == Some(&1) { suffix } else { &book.object_id };
+            NotebookOption { label: format!("{display_id} · {}", book.title), selected, action }
+        })
+        .collect::<Vec<_>>();
+    if let Some(current) = current {
+        if options.iter().all(|option| !option.selected) {
+            options.insert(
+                0,
+                NotebookOption {
+                    label: mapped_notebook_title(snapshot, current),
+                    selected: true,
+                    action: None,
+                },
+            );
+        }
+        options.push(NotebookOption {
+            label: "解除同步（保留本地笔记和附件）".to_owned(),
+            selected: false,
+            action: Some(SyncAction::RemoveNotebook(current.to_owned())),
+        });
+    }
+    options
 }
 
 fn result_notebook_title(snapshot: &SyncView, notebook_id: &str) -> String {
@@ -2416,19 +2529,13 @@ mod tests {
         );
         let mut view = NotoraSettingsView::new(input.clone());
         let labels = sync_center_labels(&mut view);
-        assert_eq!(labels.iter().filter(|label| *label == "○ 选择").count(), 2);
-        let first_choice = labels.iter().position(|label| label == "○ 选择").expect("直接单选");
+        assert_eq!(labels.iter().filter(|label| label.starts_with('▾')).count(), 1);
+        let first_choice =
+            labels.iter().position(|label| label.starts_with('▾')).expect("笔记本下拉");
         let credentials = labels.iter().position(|label| label == "服务地址").expect("连接区");
         assert!(first_choice < credentials);
         assert!(!labels.iter().any(|label| label.contains("输入相对目录")));
-        assert_eq!(
-            view.sync_draft
-                .result_actions
-                .values()
-                .filter(|action| matches!(action, SyncAction::SelectNotebook(_)))
-                .count(),
-            2
-        );
+        assert!(!labels.iter().any(|label| label == "available · available"));
 
         input.sync.mappings = Arc::new(vec![
             Mapping { notebook_id: "selected".into(), directory: "旧目录".into() },
@@ -2438,7 +2545,7 @@ mod tests {
         let labels = sync_center_labels(&mut view);
         assert!(labels.iter().any(|label| label.contains("旧目录")));
         assert!(labels.iter().any(|label| label.contains("离线目录")));
-        assert!(!labels.iter().any(|label| label == "○ 选择"));
+        assert!(!labels.iter().any(|label| label.starts_with('▾')));
         for notebook_id in ["selected", "unavailable"] {
             assert!(view.sync_draft.result_actions.values().any(|action| {
                 matches!(action, SyncAction::RemoveNotebook(id) if id == notebook_id)
@@ -2450,12 +2557,26 @@ mod tests {
         view.set_input(input);
         let labels = sync_center_labels(&mut view);
         assert!(labels.iter().any(|label| label == "写入 · 工作区根目录"));
-        assert_eq!(labels.iter().filter(|label| *label == "● 已选中").count(), 1);
-        assert_eq!(labels.iter().filter(|label| *label == "○ 选择").count(), 1);
-        assert!(view.sync_draft.result_actions.values().any(|action| matches!(
-            action, SyncAction::SwitchNotebook { expected_notebook_id, notebook_id }
-            if expected_notebook_id == "selected" && notebook_id == "available"
-        )));
+        assert!(labels.iter().any(|label| label.starts_with('▾') && label.contains("selected")));
+        assert!(matches!(
+            view.activate_sync_control(NOTEBOOK_PICKER_ID),
+            Some(SettingsOverlayAction::ViewChanged)
+        ));
+        let theme = ui::theme::test_theme();
+        let mut event_context = ui::core::EventCtx::new(&theme, 1.0);
+        for key in [ui::KeyCode::Down, ui::KeyCode::Enter] {
+            let action = view.route_event(
+                &ui::core::Event::KeyDown(key, ui::core::Modifiers::NONE),
+                &mut event_context,
+            );
+            if key == ui::KeyCode::Enter {
+                assert!(matches!(action,
+                    Some(SettingsOverlayAction::NoteStation(SyncAction::SwitchNotebook {
+                        expected_notebook_id, notebook_id
+                    })) if expected_notebook_id == "selected" && notebook_id == "available"
+                ));
+            }
+        }
     }
 
     #[test]
