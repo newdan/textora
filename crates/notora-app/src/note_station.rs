@@ -8,7 +8,7 @@ mod worker;
 pub(crate) use conflict_editor::image_resource_directory;
 #[cfg(test)]
 pub(crate) use credential_vault::ReplayCredentialVault;
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, target_os = "windows"))]
 pub(crate) use credential_vault::remove_native_fixture_credential;
 pub(crate) use existing_notes::ExistingNotes;
 

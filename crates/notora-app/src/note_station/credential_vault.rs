@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use notora_sync::store::Source;
 use ui::core::widget::SensitiveText;
 
+#[cfg(target_os = "macos")]
+mod local;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -14,10 +16,8 @@ use windows::{
 };
 
 const FORGOTTEN_CREDENTIALS_DIRECTORY: &str = "note-station-forgotten-credentials";
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 const CREDENTIAL_SERVICE: &str = "Notora/Synology Note Station";
-#[cfg(target_os = "macos")]
-const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 pub(super) enum ForgetOutcome {
     Removed,
@@ -35,21 +35,29 @@ impl ForgetOutcome {
     pub(super) fn notice(&self) -> Option<&'static str> {
         match self {
             Self::Removed => None,
-            Self::SuppressedOnDevice => Some("系统凭据库未能删除密码。本设备已停用自动登录。"),
-            Self::Failed => Some("系统凭据库未能删除密码，也无法保存本设备的取消选择。"),
+            Self::SuppressedOnDevice => Some("未能删除本机保存的密码。本设备已停用自动登录。"),
+            Self::Failed => Some("未能删除本机保存的密码，也无法保存本设备的取消选择。"),
         }
     }
 }
 
 pub(super) struct CredentialVault {
     profile: PathBuf,
+    #[cfg(target_os = "macos")]
+    key_directory: Option<PathBuf>,
     #[cfg(test)]
     replay: Option<ReplayCredentialVault>,
 }
 
 impl CredentialVault {
     pub(super) fn new(profile: PathBuf) -> Self {
+        #[cfg(all(target_os = "macos", not(test)))]
+        let key_directory = dirs::data_local_dir().map(|root| root.join("notora-keys"));
+        #[cfg(all(target_os = "macos", test))]
+        let key_directory = Some(profile.join("test-keys"));
         Self {
+            #[cfg(target_os = "macos")]
+            key_directory,
             profile,
             #[cfg(test)]
             replay: None,
@@ -68,8 +76,10 @@ impl CredentialVault {
         }
         #[cfg(target_os = "windows")]
         return windows::available();
-        #[cfg(not(target_os = "windows"))]
-        cfg!(target_os = "macos")
+        #[cfg(target_os = "macos")]
+        return self.key_directory.is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        false
     }
 
     pub(super) fn read(&self, source: &Source) -> Option<SensitiveText> {
@@ -80,6 +90,9 @@ impl CredentialVault {
         if let Some(replay) = &self.replay {
             return replay.snapshot().passwords.get(&source.id).cloned();
         }
+        #[cfg(target_os = "macos")]
+        return local::read(self, source).ok();
+        #[cfg(not(target_os = "macos"))]
         read_system_credential(source)
     }
 
@@ -127,6 +140,9 @@ impl CredentialVault {
             snapshot.passwords.insert(source.id, password.clone());
             return true;
         }
+        #[cfg(target_os = "macos")]
+        return local::write(self, source, password).is_ok();
+        #[cfg(not(target_os = "macos"))]
         write_system_credential(source, password)
     }
 
@@ -141,6 +157,9 @@ impl CredentialVault {
             snapshot.passwords.remove(&source.id);
             return true;
         }
+        #[cfg(target_os = "macos")]
+        return local::remove(self, source).is_ok();
+        #[cfg(not(target_os = "macos"))]
         remove_system_credential(source)
     }
 
@@ -223,29 +242,9 @@ fn sync_directory(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn read_system_credential(source: &Source) -> Option<SensitiveText> {
-    let bytes = security_framework::passwords::get_generic_password(
-        CREDENTIAL_SERVICE,
-        &source.id.to_string(),
-    )
-    .ok()?;
-    String::from_utf8(bytes).ok().map(SensitiveText::new)
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_system_credential(_: &Source) -> Option<SensitiveText> {
     None
-}
-
-#[cfg(target_os = "macos")]
-fn write_system_credential(source: &Source, password: &SensitiveText) -> bool {
-    security_framework::passwords::set_generic_password(
-        CREDENTIAL_SERVICE,
-        &source.id.to_string(),
-        password.expose().as_bytes(),
-    )
-    .is_ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -253,28 +252,17 @@ fn write_system_credential(_: &Source, _: &SensitiveText) -> bool {
     false
 }
 
-#[cfg(target_os = "macos")]
-fn remove_system_credential(source: &Source) -> bool {
-    match security_framework::passwords::delete_generic_password(
-        CREDENTIAL_SERVICE,
-        &source.id.to_string(),
-    ) {
-        Ok(()) => true,
-        Err(error) => error.code() == ERR_SEC_ITEM_NOT_FOUND,
-    }
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn remove_system_credential(_: &Source) -> bool {
     true
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, target_os = "windows"))]
 pub(crate) fn remove_native_fixture_credential(source: &Source) -> bool {
     remove_system_credential(source)
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, target_os = "windows"))]
 #[test]
 #[ignore = "需要可写的本机系统凭据库"]
 fn native_system_vault_recovers_and_forgets_only_the_selected_source() {
@@ -394,3 +382,6 @@ impl ReplayCredentialVault {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod local_tests;

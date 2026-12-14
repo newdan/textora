@@ -106,7 +106,7 @@ impl NotoraSettingsView {
             rows.push(self.switch_row(
                 REMEMBER_ID,
                 "记住登录",
-                "保存在此设备的系统凭据库。",
+                "密码加密保存在本机。",
                 self.remember_login_checked(),
             ));
         }

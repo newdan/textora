@@ -158,7 +158,7 @@ impl CredentialRetention {
         match self {
             Self::RememberAfterLogin if vault.write(source, password) => (Self::Remembered, None),
             Self::RememberAfterLogin => {
-                (Self::SessionOnly, Some("系统凭据库不可用，密码仅用于本次会话。"))
+                (Self::SessionOnly, Some("无法保存登录凭据，密码仅用于本次会话。"))
             }
             Self::ForgetAfterLogin => (Self::SessionOnly, vault.forget(source).notice()),
             Self::SessionOnly
@@ -3725,7 +3725,7 @@ mod tests {
         let source_at_removal = source.clone();
         let reopened = CredentialVault::with_replay(profile.clone(), Some(replay.clone()));
         replay.before_next_change(move || {
-            let store = Store::open(&workspace).expect("在删除系统凭据前重新打开工作区");
+            let store = Store::open(&workspace).expect("在删除本机凭据前重新打开工作区");
             assert_eq!(store.active_source().expect("来源已停用"), None);
             assert_eq!(reopened.read(&source_at_removal), None, "此时退出也应屏蔽密码");
         });

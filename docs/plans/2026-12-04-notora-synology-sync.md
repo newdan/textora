@@ -172,11 +172,11 @@ HTTPS 回环验收从空工作区出发，通过设置表单提交账号和验�
 
 断开时先取得同步写入租约并核对活动来源，再在设备配置写入取消记住的标记，随后提交来源停用并清理系统凭据。回归在标记写入前看到原来源仍活跃，在旧凭据尚待删除时重新打开工作区并确认来源已停用、旧密码已屏蔽。模拟系统删除未完成后，重新启用同一来源仍需手工登录。写入租约被其他窗口占用时，既有凭据可继续使用。
 
-macOS 使用钥匙串，Windows 使用当前用户的 Credential Manager。Windows 先查询当前登录会话是否允许同机持久化，再按来源 ID 保存通用凭据。系统库不可用时仍可仅使用本次会话，取消记住的标记仍保存在设备配置中。Windows x64 交叉构建已链接桌面程序及测试程序，确认桌面程序导入系统凭据的查询、读取、写入、删除和释放接口。合成凭据的原生回归设计覆盖按来源隔离、重新打开后读取及删除，仍需在有可用系统凭据库的 Windows 用户会话运行。[凭据结构](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) · [会话持久化查询](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credgetsessiontypes)
+macOS 的钥匙串方案已于 2026-12-14 替换为[本机加密凭据](../specs/2026-12-04-notora-synology-sync.md#macos-记住群晖登录)。Windows 使用当前用户的 Credential Manager。Windows 先查询当前登录会话是否允许同机持久化，再按来源 ID 保存通用凭据。系统库不可用时仍可仅使用本次会话，取消记住的标记仍保存在设备配置中。Windows x64 交叉构建已链接桌面程序及测试程序，确认桌面程序导入系统凭据的查询、读取、写入、删除和释放接口。合成凭据的原生回归设计覆盖按来源隔离、重新打开后读取及删除，仍需在有可用系统凭据库的 Windows 用户会话运行。[凭据结构](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) · [会话持久化查询](https://learn.microsoft.com/en-us/windows/win32/api/wincred/nf-wincred-credgetsessiontypes)
 
-macOS 原生钥匙串验收使用随机来源 ID 与两条合成凭据。独立进程使用同一设备配置成功读取原凭据。取消第一条后，系统钥匙串已查不到该项，另一条仍可读取。测试结束确认两条均已删除。Rust 验收入口为 `native_system_vault_recovers_and_forgets_only_the_selected_source`，常规测试保持忽略。
+旧版 macOS 原生钥匙串验收使用随机来源 ID 与两条合成凭据。独立进程使用同一设备配置成功读取原凭据。取消第一条后，系统钥匙串已查不到该项，另一条仍可读取。测试结束确认两条均已删除。Rust 验收入口为 `native_system_vault_recovers_and_forgets_only_the_selected_source`，常规测试保持忽略。
 
-macOS 设置页的「记住登录」已结合真实钥匙串和本机 HTTPS 回放验收。首次连接通过验证码后保存合成凭据，新进程打开同一工作区时自动进入验证码页，只需输入验证码即可重连。取消「记住登录」并验证连接后，再次打开工作区停在手动登录页，回放服务收到零次登录请求。测试结束清理合成凭据。Rust 验收入口为 `desktop_reauthenticates_after_process_restart_with_native_system_credentials`，常规测试保持忽略。
+旧版 macOS 设置页的「记住登录」已结合真实钥匙串和本机 HTTPS 回放验收。首次连接通过验证码后保存合成凭据，新进程打开同一工作区时自动进入验证码页，只需输入验证码即可重连。取消「记住登录」并验证连接后，再次打开工作区停在手动登录页，回放服务收到零次登录请求。测试结束清理合成凭据。Rust 验收入口为 `desktop_reauthenticates_after_process_restart_with_native_system_credentials`，常规测试保持忽略。
 
 开启自动同步且映射已确认的工作区，会将启动检查保留到登录完成。无论使用已保存的密码还是手动登录，本机 HTTPS 回放都验证了验证码通过后立即执行一次同步。验证码错误时不会读取笔记列表。验证期间在另一窗口切到仅手动时，仍可完成登录，笔记在用户发起手动同步后才更新。
 

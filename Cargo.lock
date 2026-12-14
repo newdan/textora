@@ -2364,6 +2364,7 @@ name = "notora-app"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "chacha20poly1305",
  "criterion",
  "dirs",
  "image",
@@ -2373,8 +2374,8 @@ dependencies = [
  "rcgen",
  "rfd",
  "rusqlite",
+ "rustix 1.1.4",
  "rustls",
- "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",

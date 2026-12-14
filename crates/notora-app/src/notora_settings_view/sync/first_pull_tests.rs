@@ -2149,6 +2149,7 @@ fn pause_next_credential_change(
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_login {
     use super::*;
+    #[cfg(target_os = "windows")]
     use crate::note_station::remove_native_fixture_credential;
 
     const CHILD_DIRECTORY: &str = "NOTORA_NATIVE_LOGIN_TEST_CHILD_DIRECTORY";
@@ -2157,11 +2158,13 @@ mod native_login {
     const PROFILE_DIRECTORY: &str = "profile";
     const FIXTURE_ROOT_CERTIFICATE: &str = "fixture-ca.der";
 
+    #[cfg(target_os = "windows")]
     struct CredentialCleanup<'a> {
         workspace: &'a Workspace,
         server: &'a str,
     }
 
+    #[cfg(target_os = "windows")]
     impl Drop for CredentialCleanup<'_> {
         fn drop(&mut self) {
             if Store::exists(self.workspace)
@@ -2212,11 +2215,11 @@ mod native_login {
         expectation: &str,
         expected_login_attempts: usize,
     ) {
-        const TEST_NAME: &str = "notora_settings_view::sync::first_pull_tests::native_login::desktop_reauthenticates_after_process_restart_with_native_system_credentials";
+        const TEST_NAME: &str = "notora_settings_view::sync::first_pull_tests::native_login::desktop_reauthenticates_after_process_restart_with_saved_credentials";
         let login_attempts = || replay.lock().expect("读取回环登录次数").login_attempts;
         let previous_attempts = login_attempts();
         let status = std::process::Command::new(std::env::current_exe().expect("定位当前测试程序"))
-            .args(["--ignored", "--exact", TEST_NAME])
+            .args(["--include-ignored", "--exact", TEST_NAME])
             .env(CHILD_DIRECTORY, directory)
             .env(CHILD_EXPECTATION, expectation)
             .status()
@@ -2226,8 +2229,8 @@ mod native_login {
     }
 
     #[test]
-    #[ignore = "需要可写的本机系统凭据库"]
-    fn desktop_reauthenticates_after_process_restart_with_native_system_credentials() {
+    #[cfg_attr(target_os = "windows", ignore = "需要可写的本机系统凭据库")]
+    fn desktop_reauthenticates_after_process_restart_with_saved_credentials() {
         if let Some(directory) = std::env::var_os(CHILD_DIRECTORY) {
             check_restarted_desktop(Path::new(&directory));
             return;
@@ -2249,6 +2252,7 @@ mod native_login {
         let workspace =
             Workspace::open_or_initialize(&workspace_directory).expect("打开测试工作区");
         let profile = directory.path().join(PROFILE_DIRECTORY);
+        #[cfg(target_os = "windows")]
         let _cleanup = CredentialCleanup { workspace: &workspace, server: &server };
         let open = || {
             DesktopSetup::open_with_credentials(&workspace, &profile, Some(client.clone()), None)
@@ -2275,12 +2279,13 @@ mod native_login {
         assert_eq!(confirmed_source(&workspace), source);
         drop(desktop);
         check_login_after_process_restart(directory.path(), &replay, "forgotten", 0);
+        #[cfg(target_os = "windows")]
         assert!(remove_native_fixture_credential(&source), "清除合成凭据失败");
     }
 }
 
 #[test]
-fn cancelling_remember_login_survives_a_keychain_delete_failure_and_restart() {
+fn cancelling_remember_login_survives_a_credential_delete_failure_and_restart() {
     let replay = Mutex::new(DsmReplay::default());
     let dsm =
         MockDsm::start_https(move |request| replay.lock().expect("读取回环请求").respond(request));
