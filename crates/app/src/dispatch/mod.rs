@@ -136,6 +136,8 @@ impl App {
                 self.close_window(event_loop.expect("window close requires an active event loop"));
                 AppEffect::NONE
             }
+            AppAction::ApplyEditIntent(intent) => self.dispatch_transactional_edit(intent),
+            AppAction::ExecuteSemanticEdit(command) => self.dispatch_semantic_edit(command),
             AppAction::ExecuteAppCommands(commands) => self.execute_commands(
                 commands,
                 event_loop
@@ -397,8 +399,8 @@ pub(crate) mod canvas_drag_test_support {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
-            Some(Some(EditHitTarget::SourceObject { source_range: 1..2 }))
+        ) -> ui::plugin::EditHitResult {
+            ui::plugin::EditHitResult::Hit(EditHitTarget::SourceObject { source_range: 1..2 })
         }
     }
 
@@ -660,6 +662,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "markdown")]
     fn table_picker_confirmation_executes_one_semantic_insert_table_transaction() {
         let directory = tempfile::tempdir().expect("table-picker test directory should exist");
         let path = directory.path().join("insert-table.md");

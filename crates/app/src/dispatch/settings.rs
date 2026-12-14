@@ -215,43 +215,6 @@ mod tests {
     use super::*;
     use crate::actions::AppAction;
 
-    fn has_direct_sync_controller_field_access(compact_source: &str) -> bool {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        compact_source.match_indices(&sync_controller_field).any(|(index, _)| {
-            let suffix = &compact_source[index + sync_controller_field.len()..];
-            !suffix.starts_with("()") && !suffix.starts_with("_mut()")
-        })
-    }
-
-    #[test]
-    fn dispatch_routes_sync_controller_access_through_app_accessors() {
-        let production_source = include_str!("settings.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("dispatch production source should precede tests");
-        let compact_production_source = production_source.split_whitespace().collect::<String>();
-
-        assert!(
-            !has_direct_sync_controller_field_access(&compact_production_source),
-            "dispatch must use App sync-controller accessors"
-        );
-    }
-
-    #[test]
-    fn sync_controller_boundary_rejects_fields_without_rejecting_accessors() {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        assert!(has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}.as_ref()"
-        )));
-        assert!(has_direct_sync_controller_field_access(&format!("{sync_controller_field}=None;")));
-        assert!(!has_direct_sync_controller_field_access(&format!("{sync_controller_field}()")));
-        assert!(!has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}_mut()"
-        )));
-    }
-
     #[test]
     fn settings_actions_apply_values_and_return_required_effects() {
         let mut app = App::new(None);
@@ -284,7 +247,10 @@ mod tests {
     #[test]
     #[cfg(feature = "sync")]
     fn sync_settings_action_reaches_existing_controller_validation() {
-        let mut app = App::new(None);
+        use crate::sync_controller::{SyncController, SyncNotice};
+        let home = tempfile::tempdir().expect("创建独立同步配置目录");
+        let mut app = App::new_with_test_home(home.path());
+        app.set_sync_controller(SyncController::isolated_for_test(home.path()));
         let sync_action = SyncSettingsAction::TestConnection {
             endpoint: "https://example.com".to_owned(),
             api_key: ui::core::widget::SensitiveText::new("secret".to_owned()),
@@ -295,6 +261,11 @@ mod tests {
 
         let effect = app.reduce_action(AppAction::Sync(sync_action), None);
         assert!(effect.redraw);
+        let controller = app.product.sync_controller_mut().expect("产品持有当前控制器");
+        assert!(matches!(controller.drain_notices().as_slice(),
+            [SyncNotice::LocalError { message }] if message == SYNC_INVALID_ENDPOINT_NOTICE));
+        assert!(controller.drain_notices().is_empty(), "一次操作只产生一次校验错误");
+        app.product.take_sync_controller().expect("测试控制器仍在").shutdown();
     }
 
     #[test]

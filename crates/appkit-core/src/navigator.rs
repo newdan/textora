@@ -1,13 +1,12 @@
 //! Navigator trait — 纯数据导航接口。
 //!
-//! 条目集合 + 激活项切换。不涉及渲染、滚动、命中测试。
-//! Workspace 是默认实现。
+//! 提供条目列表、激活索引和固定状态。标签切换与关闭由宿主的 EditorTabSet 处理。
 
 use std::any::Any;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// 条目的 UI 投影，不引用 DocumentView。
+/// 导航条目只包含展示所需的文档属性。
 #[derive(Debug, Clone)]
 pub struct NavEntry {
     pub title: String,

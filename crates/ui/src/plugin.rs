@@ -38,6 +38,15 @@ pub struct VisualCaretPosition {
     pub affinity: CursorAffinity,
 }
 
+/// 只有 DelegateToHost 允许宿主继续尝试按字节命中。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EditHitResult {
+    #[default]
+    DelegateToHost,
+    Miss,
+    Hit(EditHitTarget),
+}
+
 /// Semantic destination for editing interactions in a custom-rendered view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditHitTarget {
@@ -681,15 +690,15 @@ pub trait EditableView: EditPolicy {
         None
     }
 
-    /// Outer `None` delegates to host caret hit-testing. `Some(None)` is a handled miss.
+    /// 插件已检查但未命中时返回 `EditHitResult::Miss`，避免在空白处移动光标。
     fn hit_test_edit_target(
         &self,
         _x: f32,
         _y: f32,
         _offset_x: f32,
         _offset_y: f32,
-    ) -> Option<Option<EditHitTarget>> {
-        None
+    ) -> EditHitResult {
+        EditHitResult::DelegateToHost
     }
 
     /// Find an object or scoped text target for directional editing.

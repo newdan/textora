@@ -177,7 +177,9 @@ impl ProductHost for TextoraProduct {
 mod tests {
     use std::path::PathBuf;
 
-    use appkit_shell::{ProductHost, ShellEffect};
+    use appkit_shell::ProductHost;
+    #[cfg(feature = "sync")]
+    use appkit_shell::ShellEffect;
 
     use super::TextoraProduct;
 

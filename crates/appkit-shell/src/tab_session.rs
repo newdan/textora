@@ -155,13 +155,6 @@ impl<'a> TabSession<'a> {
         String::new()
     }
 
-    fn selection_cursor(&self) -> Option<(usize, usize)> {
-        if let Some(selection) = self.runtime.plugin.selection() {
-            return selection.selection_cursor().map(ui::plugin::ReadingPosition::indices);
-        }
-        None
-    }
-
     pub fn flat_lines(&self) -> Vec<ui::plugin::FlatLine> {
         if let Some(selection) = self.runtime.plugin.selection() {
             return selection.flat_lines();
@@ -234,8 +227,11 @@ impl<'a> TabSession<'a> {
         y: f32,
         offset_x: f32,
         offset_y: f32,
-    ) -> Option<Option<ui::plugin::EditHitTarget>> {
-        self.runtime.plugin.editable()?.hit_test_edit_target(x, y, offset_x, offset_y)
+    ) -> ui::plugin::EditHitResult {
+        let Some(view) = self.runtime.plugin.editable() else {
+            return ui::plugin::EditHitResult::DelegateToHost;
+        };
+        view.hit_test_edit_target(x, y, offset_x, offset_y)
     }
 
     pub fn hit_test_canvas_control(
@@ -575,13 +571,17 @@ impl<'a> TabSessionMut<'a> {
     }
 
     pub fn set_plugin_selection_cursor(&mut self, position: Option<(usize, usize)>) -> bool {
+        self.set_reading_cursor(
+            position.map(|(line, grapheme)| ui::plugin::ReadingPosition::new(line, grapheme)),
+        )
+    }
+
+    pub fn set_reading_cursor(&mut self, position: Option<ui::plugin::ReadingPosition>) -> bool {
         let Some(selection) = self.runtime.plugin.selection_mut() else {
             return false;
         };
         let document =
             PresentedDocument { document: self.document, presentation: &self.runtime.presentation };
-        let position =
-            position.map(|(line, grapheme)| ui::plugin::ReadingPosition::new(line, grapheme));
         selection.set_selection_cursor(position, &document)
     }
 
@@ -629,7 +629,11 @@ impl<'a> TabSessionMut<'a> {
     }
 
     pub fn selection_cursor(&self) -> Option<(usize, usize)> {
-        self.as_ref().selection_cursor()
+        self.reading_cursor().map(ui::plugin::ReadingPosition::indices)
+    }
+
+    pub fn reading_cursor(&self) -> Option<ui::plugin::ReadingPosition> {
+        self.runtime.plugin.selection()?.selection_cursor()
     }
 
     pub fn flat_lines(&self) -> Vec<ui::plugin::FlatLine> {
@@ -672,7 +676,7 @@ impl<'a> TabSessionMut<'a> {
         y: f32,
         offset_x: f32,
         offset_y: f32,
-    ) -> Option<Option<ui::plugin::EditHitTarget>> {
+    ) -> ui::plugin::EditHitResult {
         self.as_ref().hit_test_edit_target(x, y, offset_x, offset_y)
     }
 

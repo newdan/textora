@@ -12,8 +12,8 @@ impl MarkdownEditorView {
         inactive_color: [f32; 4],
     ) -> DrawList {
         let mut highlights = DrawList::new();
-        let engine = &self.engine;
-        let window_byte_ranges = engine
+        let layout = &self.engine.document_layout;
+        let window_byte_ranges = layout
             .lazy
             .as_ref()
             .filter(|lazy| lazy.window_scoped_projections)
@@ -38,11 +38,11 @@ impl MarkdownEditorView {
             highlights.cmds.extend(
                 selection
                     .highlights(
-                        engine.flat_lines(),
-                        engine.scroll_y,
-                        engine.cached_offset_x,
-                        engine.cached_offset_y,
-                        engine.cached_dl_viewport.1,
+                        layout.flat_lines(),
+                        layout.scroll_y,
+                        layout.cached_offset_x,
+                        layout.cached_offset_y,
+                        layout.cached_dl_viewport.1,
                         color,
                     )
                     .cmds,
@@ -83,27 +83,31 @@ impl MarkdownEditorView {
                 push_match(index, matched);
             }
         }
-        engine.clip_code_highlights(highlights)
+        layout.clip_code_highlights(highlights)
     }
 
     fn search_position_for_byte(&self, byte: SourceByte, is_end: bool) -> Option<ViewPos> {
-        if let Some(position) = self.engine.selection_position_for_byte(byte, is_end) {
+        if let Some(position) =
+            self.engine.document_layout.selection_position_for_byte(byte, is_end)
+        {
             return Some(position);
         }
         // Search can match only the combining mark or one scalar of an emoji.
         // Expand that match to its visible grapheme without changing source offsets.
-        self.engine.flat_lines().iter().enumerate().find_map(|(line_index, line)| {
-            let projection = line.source_projection.as_ref()?;
-            projection.boundaries.windows(2).enumerate().find_map(|(grapheme, anchors)| {
-                let range = anchors[0].byte..anchors[1].byte;
-                (range.start < byte
-                    && byte < range.end
-                    && crate::grapheme_map::grapheme_count(
-                        self.source.get(range.start.get()..range.end.get())?,
-                    ) == 1)
-                    .then(|| ViewPos::from_indices(line_index, grapheme + usize::from(is_end)))
-            })
-        })
+        self.engine.document_layout.flat_lines().iter().enumerate().find_map(
+            |(line_index, line)| {
+                let projection = line.source_projection.as_ref()?;
+                projection.boundaries.windows(2).enumerate().find_map(|(grapheme, anchors)| {
+                    let range = anchors[0].byte..anchors[1].byte;
+                    (range.start < byte
+                        && byte < range.end
+                        && crate::grapheme_map::grapheme_count(
+                            self.source.get(range.start.get()..range.end.get())?,
+                        ) == 1)
+                        .then(|| ViewPos::from_indices(line_index, grapheme + usize::from(is_end)))
+                })
+            },
+        )
     }
 
     pub(super) fn query_search_highlights(
@@ -166,7 +170,7 @@ impl ui::plugin::SearchView for MarkdownEditorView {
 
 impl ui::plugin::SearchView for MarkdownView {
     fn search_highlights(&self, request: ui::plugin::SearchHighlightsRequest<'_>) -> DrawList {
-        self.engine.search_highlights(
+        self.engine.document_layout.search_highlights(
             request.query,
             request.match_case,
             request.use_regex,
@@ -177,6 +181,6 @@ impl ui::plugin::SearchView for MarkdownView {
     }
 
     fn scroll_to_search_match(&mut self, query: &str, match_case: bool, active_idx: usize) {
-        self.engine.scroll_to_search_match(query, match_case, active_idx);
+        self.engine.document_layout.scroll_to_search_match(query, match_case, active_idx);
     }
 }

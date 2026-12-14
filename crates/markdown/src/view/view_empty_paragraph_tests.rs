@@ -54,7 +54,7 @@ fn render_at(
     );
     let (x, y, _, height) =
         view.engine.cursor_screen_pos().expect("editable empty paragraph must have a caret");
-    (x, y + view.engine.scroll_y, height)
+    (x, y + view.engine.document_layout.scroll_y, height)
 }
 
 #[test]
@@ -143,7 +143,8 @@ fn quote_before_extra_empty_line_is_shifted_by_one_paragraph_extent() {
         .expect("expanded quote exists")
         .rect
         .y;
-    let paragraph_extent = view.engine.base_line_height + view.engine.paragraph_spacing;
+    let paragraph_extent = view.engine.document_layout.base_line_height
+        + view.engine.document_layout.paragraph_spacing;
     assert!(
         (expanded_y - baseline_y - paragraph_extent).abs() < GEOMETRY_TOLERANCE,
         "one extra empty paragraph reserved {}px instead of {paragraph_extent}px",

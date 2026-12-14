@@ -63,7 +63,7 @@ fn assert_committed_edit(
     assert_eq!(frame_parses, 0, "first frame after synchronization");
     assert_eq!(view.source.as_bytes(), expected_source.as_bytes());
     assert_eq!(
-        view.engine.edit_ctx.as_ref().map(|context| context.cursor_byte),
+        view.engine.document_layout.edit_ctx.as_ref().map(|context| context.cursor_byte),
         Some(expected_caret)
     );
 }
@@ -136,7 +136,8 @@ fn source_snapshot_shares_text_between_editor_and_engine() {
     let text_ptr = text.as_ptr();
     view.set_source(text, 1);
 
-    let engine_source = view.engine.edit_source.as_deref().expect("editor owns a source");
+    let engine_source =
+        view.engine.document_layout.edit_source.as_deref().expect("editor owns a source");
     assert_eq!(view.source.as_ptr(), text_ptr);
     assert_eq!(engine_source.as_ptr(), text_ptr);
     assert_eq!(view.source.parsed().source.as_ptr(), text_ptr);
@@ -453,7 +454,7 @@ fn layout_reflow_reuses_the_current_source_parse() {
     assert_eq!(SOURCE_LINE_MAP_BUILD_COUNT.with(std::cell::Cell::get), 1);
 
     MARKDOWN_PARSE_COUNT.with(|count| count.set(0));
-    view.engine.base_font_size *= 2.0;
+    view.engine.document_layout.base_font_size *= 2.0;
     render(&mut view);
     assert_eq!(MARKDOWN_PARSE_COUNT.with(std::cell::Cell::get), 0);
     assert_eq!(SOURCE_LINE_MAP_BUILD_COUNT.with(std::cell::Cell::get), 1);
@@ -492,7 +493,10 @@ fn width_reflow_reuses_editor_structure_and_matches_cold_projection() {
         assert_eq!(reflowed_line.source_projection, cold_line.source_projection);
         assert_eq!(reflowed_line.atomic_source_range, cold_line.atomic_source_range);
     }
-    assert_eq!(reflowed.engine.content_height, cold.engine.content_height);
+    assert_eq!(
+        reflowed.engine.document_layout.content_height,
+        cold.engine.document_layout.content_height
+    );
     assert_eq!(reflowed.engine.cursor_screen_pos(), cold.engine.cursor_screen_pos());
 }
 

@@ -1068,10 +1068,7 @@ mod spacing_tests {
         )
         .expect("untitled Markdown should prepare");
         let source = "正文,继续 `代码,中文`";
-        prepared.document.tb.write_raw(source.as_bytes());
-        prepared.document.line_index =
-            appkit_core::line_index::LineIndex::rebuild_from(&prepared.document.tb);
-        prepared.document.mark_content_changed();
+        prepared.document.insert_at_cursor(source.as_bytes());
         editor.install_prepared_tab(
             prepared,
             None,

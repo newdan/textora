@@ -82,7 +82,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
         )
     }
 
-    pub(in crate::view) fn hit_test_anchor(
+    pub(in crate::view) fn hit_test_layout_anchor(
         &self,
         x: f32,
         y: f32,
@@ -256,7 +256,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
     /// 视觉方向导航。Uses canonical source projections when translating between visual rows and
     /// source bytes.
-    pub(in crate::view) fn visual_move_anchor(
+    pub(in crate::view) fn visual_move_layout_anchor(
         &self,
         current_byte: usize,
         direction: ui::plugin::MoveDirection,
@@ -612,10 +612,10 @@ impl<S: BlockSource> BlockViewEngine<S> {
     /// 输入 y/offset_y 为插件渲染空间坐标；内部加回 scroll_y 以匹配
     /// flat_line 的文档绝对 y（与 render_line_with_embedded 的投影互逆）。
     pub fn hit_test_byte(&self, x: f32, y: f32, offset_x: f32, offset_y: f32) -> Option<usize> {
-        self.hit_test_anchor(x, y, offset_x, offset_y).map(|anchor| anchor.byte.get())
+        self.hit_test_source_anchor(x, y, offset_x, offset_y).map(|anchor| anchor.byte.get())
     }
 
-    pub(in crate::view) fn hit_test_anchor(
+    pub(in crate::view) fn hit_test_source_anchor(
         &self,
         x: f32,
         y: f32,
@@ -623,7 +623,7 @@ impl<S: BlockSource> BlockViewEngine<S> {
         offset_y: f32,
     ) -> Option<SourceAnchor> {
         self.displayed_layout()
-            .hit_test_anchor(x, y, offset_x, offset_y)
+            .hit_test_layout_anchor(x, y, offset_x, offset_y)
             .map(|anchor| self.source_anchor(anchor))
     }
 
@@ -641,7 +641,7 @@ impl<S: BlockSource> BlockViewEngine<S> {
         &self,
         source_byte: usize,
     ) -> Option<ViewPos> {
-        self.displayed_layout().find_flat_and_grapheme_for_byte(self.preview_byte(source_byte))
+        self.displayed_layout().find_flat_and_grapheme_for_byte(self.preedit_byte(source_byte))
     }
 
     pub fn visual_move(
@@ -660,7 +660,7 @@ impl<S: BlockSource> BlockViewEngine<S> {
         target_x: Option<f32>,
     ) -> Option<SourceAnchor> {
         self.displayed_layout()
-            .visual_move_anchor(self.preview_byte(current_byte), direction, target_x)
+            .visual_move_layout_anchor(self.preedit_byte(current_byte), direction, target_x)
             .map(|anchor| self.source_anchor(anchor))
     }
 }

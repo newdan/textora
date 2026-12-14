@@ -2,7 +2,7 @@
 //!
 //! Extracts the heavy shaping/rendering logic from App.
 
-use crate::cursor_motion::{CursorRenderState, find_visual_line_index};
+use crate::cursor_motion::CursorRenderState;
 use crate::document_presentation::DocumentPresentation;
 use crate::frame_cache::{FrameCache, LineCache};
 use crate::render_cache::{CachedLine, GlyphInstance};
@@ -132,7 +132,7 @@ fn highlights_for_line<'a>(
     };
 
     let arena = scratch_arena(None);
-    let mut highlighter = CoreHighlighter::new(&document.tb, language);
+    let mut highlighter = CoreHighlighter::new(document.text_buffer(), language);
     presentation.highlighter_cache.parse_line(
         &arena,
         &mut highlighter,
@@ -156,13 +156,12 @@ fn render_cache_metadata_for_shaped_line(
     scope: ShapedLineScope,
     shaped_visual_line_count: usize,
     doc_visual_line_count: u16,
-    skip_visual_local: usize,
     subset_start_visual_line: usize,
 ) -> RenderCacheMetadata {
     match scope {
         ShapedLineScope::FullLine => RenderCacheMetadata {
             visual_line_count: visual_line_count_from_len(shaped_visual_line_count),
-            subset_start: skip_visual_local,
+            subset_start: 0,
         },
         ShapedLineScope::VisualSubset => RenderCacheMetadata {
             visual_line_count: doc_visual_line_count,
@@ -648,57 +647,52 @@ fn emit_cached_line_and_gutter_vertices(
     Some(CachedLineEmission { relative_skip, rows_advanced })
 }
 
-fn update_cursor_from_cached_line(
-    document: &mut DocumentModel,
-    cursor: &mut CursorRenderState,
-    cached: &CachedLine,
-    placement: LinePlacement,
-    relative_skip: usize,
-    left_margin: f32,
-) {
-    let cursor_col = document.cursor_column();
-    let bounds = cached
-        .visual_lines
-        .iter()
-        .map(|&(start, end, _)| {
-            let first_byte = cached.cluster_data.get(start).map_or(usize::MAX, |cluster| cluster.0);
-            let last_byte = end
-                .checked_sub(1)
-                .and_then(|last| cached.cluster_data.get(last))
-                .map_or(usize::MAX, |cluster| cluster.1);
-            (first_byte, last_byte)
-        })
-        .collect::<Vec<_>>();
-    let cursor_row = find_visual_line_index(&bounds, cursor_col);
-    let full_row = cursor_row + cached.subset_start;
-    cursor.cursor_visual_line_in_doc = full_row;
-    cursor.cursor_visual_line =
-        Some((placement.screen_row + full_row).saturating_sub(placement.skipped_rows));
-    if cursor_row < relative_skip {
-        return;
-    }
+fn cursor_x_in_row(row: &AdvanceCacheEntry, byte_in_row: usize, left_margin: f32) -> f32 {
+    // 折行可能跳过连续空格，空白中的光标贴在前一行最后一个可见字形之后。
+    let completed = row.clusters.partition_point(|cluster| cluster.0 <= byte_in_row);
+    row.clusters[..completed].last().map_or(left_margin, |cluster| cluster.1)
+}
 
-    if let Some(&(start, end, _)) = cached.visual_lines.get(cursor_row) {
-        let cluster_end =
-            cached.cluster_data.get(end.saturating_sub(1)).map_or(0, |cluster| cluster.1);
-        if let Some(cursor_x) = compute_cursor_pixel_x_cached(
-            &cached.cluster_data,
-            start,
-            end,
-            cursor_col,
-            cluster_end,
-            left_margin,
-        ) {
-            cursor.cursor_pixel_x = cursor_x;
-        }
-    }
-    if cursor.sticky_x_dirty
-        && document.cursor().offset.to_usize()
-            >= document.line_byte_offset(placement.doc_index).unwrap_or(0)
-    {
-        cursor.sticky_x = cursor.cursor_pixel_x;
+fn place_cursor(
+    cursor: &mut CursorRenderState,
+    placement: LinePlacement,
+    visible_row: usize,
+    x: f32,
+) {
+    cursor.cursor_visual_line = Some(placement.screen_row + visible_row);
+    cursor.cursor_visual_line_in_doc = placement.skipped_rows + visible_row;
+    cursor.cursor_pixel_x = x;
+    if cursor.sticky_x_dirty {
+        cursor.sticky_x = x;
         cursor.sticky_x_dirty = false;
     }
+}
+
+/// 两条绘制路径都已去除视口上方的行，计算屏幕行时不再扣除滚动偏移。
+fn update_cursor_from_rows(
+    document: &DocumentModel,
+    cursor: &mut CursorRenderState,
+    rows: &[AdvanceCacheEntry],
+    placement: LinePlacement,
+    remaining_rows: usize,
+    left_margin: f32,
+) {
+    cursor.cursor_visual_line = None;
+    let column = document.cursor_column();
+    let after_end = document.cursor().last_command_was_end;
+    // 按 End 后，共用的边界属于上一行。上一行若已滚出视口，就没有可见落点。
+    let preceding = rows.partition_point(|row| {
+        row.vl_byte_start < column || (row.vl_byte_start == column && (!after_end || column == 0))
+    });
+    let Some(index) = preceding.checked_sub(1) else { return };
+    let row = &rows[index];
+    let byte = column - row.vl_byte_start;
+    let end = row.clusters.last().map_or(0, |cluster| cluster.0);
+    let truncated = index + 1 == rows.len() && rows.len() < remaining_rows;
+    if truncated && (byte > end || (byte == end && !after_end)) {
+        return;
+    }
+    place_cursor(cursor, placement, index, cursor_x_in_row(row, byte, left_margin));
 }
 
 #[derive(Clone, Copy)]
@@ -1016,83 +1010,6 @@ fn update_frame_edge_lines(
     }
 }
 
-fn update_cursor_from_shaped_line(
-    document: &mut DocumentModel,
-    cursor: &mut CursorRenderState,
-    line: ShapedLineView<'_>,
-    placement: LinePlacement,
-    is_cursor_doc_line: bool,
-    scope: ShapedLineScope,
-    left_margin: f32,
-) {
-    let cursor_col = document.cursor_column();
-    let bounds = line
-        .visual_lines
-        .iter()
-        .map(|&(start, end, _)| {
-            (
-                line.shaped.clusters[start].byte_range.start,
-                line.shaped.clusters[end - 1].byte_range.end,
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut cursor_row = find_visual_line_index(&bounds, cursor_col);
-
-    // After End, a cursor at a shared boundary stays on the previous visual row.
-    if document.cursor().last_command_was_end
-        && cursor_row > 0
-        && cursor_col == bounds[cursor_row - 1].1
-    {
-        cursor_row -= 1;
-    }
-    if cursor_row >= placement.skipped_rows {
-        if is_cursor_doc_line {
-            let doc_row = match scope {
-                ShapedLineScope::FullLine => cursor_row,
-                ShapedLineScope::VisualSubset => cursor_row + placement.skipped_rows,
-            };
-            cursor.cursor_visual_line_in_doc = doc_row;
-            cursor.cursor_visual_line =
-                Some((placement.screen_row + doc_row).saturating_sub(placement.skipped_rows));
-        }
-        if let Some(cursor_x) = shaped_cursor_x(line, cursor_row, cursor_col, left_margin) {
-            cursor.cursor_pixel_x = cursor_x;
-        }
-    }
-    if is_cursor_doc_line && cursor.sticky_x_dirty {
-        cursor.sticky_x = cursor.cursor_pixel_x;
-        cursor.sticky_x_dirty = false;
-    }
-}
-
-fn shaped_cursor_x(
-    line: ShapedLineView<'_>,
-    row: usize,
-    byte_column: usize,
-    left_margin: f32,
-) -> Option<f32> {
-    let &(start, end, _) = line.visual_lines.get(row)?;
-    let first_byte = line.shaped.clusters[start].byte_range.start;
-    let mut cluster_positions: smallvec::SmallVec<[(usize, f32, u32); 64]> =
-        smallvec::SmallVec::new();
-    let mut x = left_margin;
-    for cluster in &line.shaped.clusters[start..end] {
-        let (_, advance) = precise_cluster_advance(
-            &line.bytes[cluster.byte_range.clone()],
-            cluster.advance,
-            line.char_width,
-        );
-        x += advance;
-        cluster_positions.push((cluster.byte_range.end - first_byte, x, 0));
-    }
-    Some(ui::render_geom::byte_to_x(
-        byte_column.saturating_sub(first_byte),
-        &cluster_positions,
-        left_margin,
-        false,
-    ))
-}
-
 pub fn shape_visible_lines(
     options: SourceLayoutOptions<'_>,
     document: &mut DocumentModel,
@@ -1207,10 +1124,17 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
             self.emit_placeholder(placement, 1);
             return LineProgress::CheckViewport;
         };
-        let bytes = self.document.doc_line_bytes(doc_index).map(|bytes| bytes.into_owned());
+        let bytes = self.document.document_line_bytes(doc_index).map(|bytes| bytes.into_owned());
         let Some(bytes) = bytes.filter(|bytes| length > 0 && !bytes.is_empty()) else {
             let started_at = std::time::Instant::now();
-            self.update_empty_line_cursor(placement, doc_offset);
+            if self.viewport.cursor_doc_line == placement.doc_index {
+                place_cursor(
+                    &mut self.presentation.cursor_render_state,
+                    placement,
+                    0,
+                    self.options.render_context.left_margin,
+                );
+            }
             self.emit_placeholder(placement, 1);
             self.timing.empty_us += started_at.elapsed().as_micros();
             return LineProgress::CheckViewport;
@@ -1239,7 +1163,7 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
                 self.text.shaper.font_family().unwrap_or("sans-serif"),
             );
         if let Some(cached) = cached
-            && self.render_cached_line(&cached, placement, relative_line)
+            && self.render_cached_line(&cached, placement)
         {
             return LineProgress::CheckViewport;
         }
@@ -1257,12 +1181,27 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
         })
     }
 
-    fn render_cached_line(
+    fn record_visible_rows(
         &mut self,
-        cached: &CachedLine,
+        rows: Vec<AdvanceCacheEntry>,
         placement: LinePlacement,
-        relative_line: usize,
-    ) -> bool {
+        rows_advanced: usize,
+    ) {
+        if self.viewport.cursor_doc_line == placement.doc_index {
+            update_cursor_from_rows(
+                self.document,
+                &mut self.presentation.cursor_render_state,
+                &rows,
+                placement,
+                rows_advanced,
+                self.options.render_context.left_margin,
+            );
+        }
+        self.presentation.display.advance_cache.extend(rows);
+        self.rendered_rows += rows_advanced;
+    }
+
+    fn render_cached_line(&mut self, cached: &CachedLine, placement: LinePlacement) -> bool {
         let started_at = std::time::Instant::now();
         let rows_needed = self.viewport.viewport_visual_rows.saturating_sub(self.rendered_rows);
         let Some(emission) = emit_cached_line_and_gutter_vertices(
@@ -1276,26 +1215,15 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
         ) else {
             return false;
         };
-        let left_margin = self.options.render_context.left_margin;
-        self.presentation.display.advance_cache.extend(build_cached_advance_cache_entries(
+        let rows = build_cached_advance_cache_entries(
             cached,
             placement.doc_index,
             emission.relative_skip,
-            left_margin,
-        ));
-        if self.viewport.cursor_relative_line == Some(relative_line) {
-            update_cursor_from_cached_line(
-                self.document,
-                &mut self.presentation.cursor_render_state,
-                cached,
-                placement,
-                emission.relative_skip,
-                left_margin,
-            );
-        }
+            self.options.render_context.left_margin,
+        );
+        self.record_visible_rows(rows, placement, emission.rows_advanced);
         self.timing.cache_hits += 1;
         self.timing.hit_block_us += started_at.elapsed().as_micros();
-        self.rendered_rows += emission.rows_advanced;
         true
     }
 
@@ -1408,35 +1336,23 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
             &mut self.frame_cache.last_line,
         );
 
-        let cursor_doc_line = self.document.cursor_line_cached();
-        let range = self.presentation.display.viewport.visible_doc_range_from_anchor(
-            &self.presentation.display.display_map,
-            self.options.metrics.line_height,
-        );
-        let left_margin = self.options.render_context.left_margin;
-        if range.contains(&cursor_doc_line) && cursor_doc_line - range.start == line.relative_line {
-            update_cursor_from_shaped_line(
-                self.document,
-                &mut self.presentation.cursor_render_state,
-                shaped,
-                line.placement,
-                cursor_doc_line == line.placement.doc_index,
-                plan.scope(),
-                left_margin,
-            );
-        }
-
-        let projected_doc_index = range.start + line.relative_line;
-        self.presentation.display.advance_cache.extend(build_advance_cache_entries(
+        let rows = build_advance_cache_entries(
             shaped.visual_lines,
             skip_visual,
             shaped.shaped,
             shaped.bytes,
             shaped.char_width,
-            projected_doc_index,
+            line.placement.doc_index,
             &mut self.frame_cache.cluster_pool,
-            left_margin,
-        ));
+            self.options.render_context.left_margin,
+        );
+        let rows_advanced = match plan.scope() {
+            ShapedLineScope::FullLine => shaped.visual_lines.len().saturating_sub(skip_visual),
+            ShapedLineScope::VisualSubset => {
+                plan.doc_rows.saturating_sub(line.placement.skipped_rows)
+            }
+        };
+        self.record_visible_rows(rows, line.placement, rows_advanced);
 
         let elapsed_us = timing.started_at.elapsed().as_micros();
         self.timing.shape_us += elapsed_us;
@@ -1448,28 +1364,17 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
         emit_line_and_gutter_vertices(
             FreshLineEmission {
                 line: shaped,
-                placement: LinePlacement {
-                    doc_index: projected_doc_index,
-                    skipped_rows: skip_visual,
-                    ..line.placement
-                },
+                placement: LinePlacement { skipped_rows: skip_visual, ..line.placement },
                 show_line_number,
-                preedit_on_cursor_line: self.options.render_context.preedit_advance_px > 0.0
-                    && projected_doc_index == cursor_doc_line,
+                preedit_on_cursor_line: line.preedit_on_cursor_line,
             },
             self.options,
             self.text,
             self.gpu,
             &mut self.vertices,
         );
-        self.rendered_rows += match plan.scope() {
-            ShapedLineScope::FullLine => shaped.visual_lines.len().saturating_sub(skip_visual),
-            ShapedLineScope::VisualSubset => {
-                plan.doc_rows.saturating_sub(line.placement.skipped_rows)
-            }
-        };
         self.timing.vertex_us += started_at.elapsed().as_micros();
-        self.cache_fresh_line(line, shaped, plan, skip_visual);
+        self.cache_fresh_line(line, shaped, plan);
     }
 
     fn cache_fresh_line(
@@ -1477,7 +1382,6 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
         line: UncachedLine<'_>,
         shaped: ShapedLineView<'_>,
         plan: &LineShapePlan<'_>,
-        skip_visual: usize,
     ) {
         let doc_index = line.placement.doc_index;
         let cache_exists = self.presentation.display.render_cache.contains(doc_index);
@@ -1492,7 +1396,6 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
             plan.scope(),
             shaped.visual_lines.len(),
             visual_line_count_from_len(plan.doc_rows),
-            skip_visual,
             plan.start_row,
         );
         self.tree_dirty |= cache_shaped_line(
@@ -1536,21 +1439,6 @@ impl<'resources, 'options> SourceRenderFrame<'resources, 'options> {
             clusters: Vec::new(),
         });
         self.rendered_rows += rows;
-    }
-
-    fn update_empty_line_cursor(&mut self, placement: LinePlacement, doc_offset: usize) {
-        let cursor = &mut self.presentation.cursor_render_state;
-        if self.viewport.cursor_doc_line == placement.doc_index {
-            cursor.cursor_visual_line = Some(placement.screen_row);
-            cursor.cursor_visual_line_in_doc = 0;
-        }
-        if self.document.cursor().offset.to_usize() == doc_offset {
-            cursor.cursor_pixel_x = self.options.render_context.left_margin;
-            if cursor.sticky_x_dirty {
-                cursor.sticky_x = cursor.cursor_pixel_x;
-                cursor.sticky_x_dirty = false;
-            }
-        }
     }
 
     fn finish(self) -> ShapedVisibleLines {
@@ -1738,30 +1626,6 @@ impl SourceShapeTiming {
             );
         }
     }
-}
-
-/// Compute cursor pixel_x from cached cluster data.
-/// Iterates over clusters, accumulating advances for clusters that end
-/// at or before cursor_col. Stops when a cluster's byte_end exceeds cursor_col.
-fn compute_cursor_pixel_x_cached(
-    cluster_data: &[(usize, usize, f32)],
-    vl_start: usize,
-    vl_end: usize,
-    cursor_col: usize,
-    cluster_end: usize,
-    left_margin: f32,
-) -> Option<f32> {
-    if cursor_col > cluster_end {
-        return None;
-    }
-    let mut x = left_margin;
-    for cd in &cluster_data[vl_start..vl_end] {
-        if cd.1 > cursor_col {
-            break;
-        }
-        x += cd.2;
-    }
-    Some(x)
 }
 
 #[cfg(test)]

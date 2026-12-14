@@ -33,6 +33,7 @@ pub struct RestoredEditorTab<'a> {
 /// 打开文档时的 tab 生命周期策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenDisposition {
+    /// 允许后续预览替换此临时标签。编辑权限由文档和视图另行决定。
     Preview,
     Persistent,
 }

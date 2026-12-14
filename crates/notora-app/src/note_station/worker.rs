@@ -24,7 +24,7 @@ use notora_sync::synology::{
 };
 use notora_sync::write_device::{WriteDevice, WriteReview};
 use notora_sync::write_dispatch::{
-    self, VerifiedWriteCapabilities, WriteDispatchJob, WriteObserver,
+    self, VerifiedWriteCapabilities, WriteDispatchJob, WriteDispatchMode, WriteObserver,
 };
 use notora_sync::write_settings::WritebackPreference;
 use notora_sync::writeback_lifecycle::{
@@ -205,6 +205,15 @@ struct CapturedSaves {
     failed: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SaveEnqueueOutcome {
+    RetryLater,
+    Skipped,
+    Queued,
+    Failed,
+    PartiallyQueued,
+}
+
 #[derive(Default)]
 struct PendingCommands {
     saves: Vec<ObservedSaves>,
@@ -300,7 +309,7 @@ impl Worker {
             Some(WorkerCommand::Observe(observed)) => pending.saves.push(observed),
             None => {}
         }
-        pending.saves.retain(|observed| self.publish_saved_changes(observed, emit));
+        self.enqueue_pending_saves(&mut pending.saves, emit);
         if pending.disconnect.is_some() {
             pending.pull = None;
             self.interrupted_pull = None;
@@ -413,7 +422,7 @@ impl Worker {
     fn finish_local_saves(&mut self, mut saves: Vec<ObservedSaves>, emit: &impl Fn(WorkerUpdate)) {
         let deadline = Instant::now() + CLOSE_SAVE_RETRY_WINDOW;
         while !saves.is_empty() {
-            saves.retain(|observed| self.publish_saved_changes(observed, emit));
+            self.enqueue_pending_saves(&mut saves, emit);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || saves.is_empty() {
                 break;
@@ -810,28 +819,39 @@ impl Worker {
             .map(|(_, session)| session)
     }
 
-    /// Return true when a different process owns the workspace lease and the observation should retry.
-    fn publish_saved_changes(
+    /// 仅保留因工作区写锁繁忙而需要重试的观察记录。
+    fn enqueue_pending_saves(
+        &mut self,
+        saves: &mut Vec<ObservedSaves>,
+        emit: &impl Fn(WorkerUpdate),
+    ) {
+        saves.retain(|observed| {
+            self.try_enqueue_saved_changes(observed, emit) == SaveEnqueueOutcome::RetryLater
+        });
+    }
+
+    fn try_enqueue_saved_changes(
         &mut self,
         observed: &ObservedSaves,
         emit: &impl Fn(WorkerUpdate),
-    ) -> bool {
-        let (queued, message) = match self.capture_saved_changes(observed) {
+    ) -> SaveEnqueueOutcome {
+        use SaveEnqueueOutcome::*;
+        let (outcome, message) = match self.capture_saved_changes(observed) {
             Ok(result) if result.failed > 0 => (
-                result.queued > 0,
+                if result.queued > 0 { PartiallyQueued } else { Failed },
                 Some(format!("{} 篇笔记未能自动入队，可在本地变更预览中核对。", result.failed)),
             ),
-            Ok(result) if result.queued > 0 => (true, None),
-            Ok(_) => return false,
+            Ok(result) if result.queued > 0 => (Queued, None),
+            Ok(_) => return Skipped,
             Err(error)
                 if matches!(
                     error.downcast_ref::<writeback_review::Error>(),
                     Some(writeback_review::Error::Store(StoreError::WriterBusy))
                 ) =>
             {
-                return true;
+                return RetryLater;
             }
-            Err(error) => (false, Some(format!("无法保存待发送记录：{error}"))),
+            Err(error) => (Failed, Some(format!("无法保存待发送记录：{error}"))),
         };
         if let Some(message) = &message {
             self.view.message.clone_from(message);
@@ -839,10 +859,10 @@ impl Worker {
         emit(WorkerUpdate::Saved {
             source_id: observed.source_id,
             outbox: self.view.outbox.clone(),
-            queued,
+            queued: matches!(outcome, Queued | PartiallyQueued),
             message,
         });
-        false
+        outcome
     }
 
     fn capture_saved_changes(
@@ -1658,7 +1678,7 @@ impl Worker {
             self.authenticate_cached(emit)?;
             return self.resume_interrupted_pull(emit, request);
         }
-        let Err(error) = self.pull(emit, request) else { return Ok(()) };
+        let Err(error) = self.sync_with_retry_tracking(emit, request) else { return Ok(()) };
         if nas_error(&*error).is_some_and(|error| error.kind() == ErrorKind::AuthenticationRequired)
             && !self.control.is_paused()
             && self.credentials.is_some()
@@ -1744,11 +1764,15 @@ impl Worker {
             self.remember_interrupted_pull(request.clone(), InterruptedPullStage::Authenticated);
             return self.refresh();
         }
-        self.pull(emit, request)
+        self.sync_with_retry_tracking(emit, request)
     }
 
-    fn pull(&mut self, emit: &impl Fn(WorkerUpdate), request: &PullRequest) -> Result<(), Failure> {
-        let result = self.run_pull(emit, request);
+    fn sync_with_retry_tracking(
+        &mut self,
+        emit: &impl Fn(WorkerUpdate),
+        request: &PullRequest,
+    ) -> Result<(), Failure> {
+        let result = self.run_sync_cycle(emit, request);
         if !self.control.is_paused()
             && let Err(error) = &result
             && !workspace_writer_busy(&**error)
@@ -1771,7 +1795,8 @@ impl Worker {
         result
     }
 
-    fn run_pull(
+    /// 同一写锁下先处理待发送项，再拉取。局部重试只允许回读恢复。
+    fn run_sync_cycle(
         &mut self,
         emit: &impl Fn(WorkerUpdate),
         request: &PullRequest,
@@ -1798,7 +1823,7 @@ impl Worker {
         }
         let catalog = Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
         let write_review = self.write_device.prepare_review_locked(store, source, &lease);
-        let can_submit = scope.is_full() && matches!(write_review, Ok(WriteReview::Verified));
+        let mode = write_dispatch_mode(scope, &write_review, &self.write_device);
         let write_job = WriteDispatchJob {
             store,
             catalog: &catalog,
@@ -1807,26 +1832,7 @@ impl Worker {
             control: &self.control,
             observe: self.write_observer.clone(),
         };
-        let write_status = match dispatch_pending_write(
-            &write_job,
-            scope,
-            can_submit.then_some(&self.write_device),
-            &lease,
-        ) {
-            Ok(status) => status,
-            Err(error)
-                if nas_error(&error).is_some_and(|error| {
-                    error.retry_hint().is_some()
-                        || error.kind() == ErrorKind::AuthenticationRequired
-                }) =>
-            {
-                return Err(error.into());
-            }
-            Err(error) => Some(format!("暂未处理待发送项：{error}")),
-        };
-        let mut last_progress = None::<Instant>;
-        let mut showing_note = false;
-        let mut published_attachment_notes = HashSet::new();
+        let write_status = dispatch_pending_write(&write_job, scope, mode, &lease)?;
         let job = engine::PullJob {
             workspace: &self.workspace,
             catalog: &catalog,
@@ -1835,31 +1841,7 @@ impl Worker {
             reader: &SessionReader::new(session),
             control: &self.control,
         };
-        let on_progress = |progress: Progress<'_>| {
-            let now = Instant::now();
-            let phase_changed = match progress {
-                Progress::AttachmentPublished { note_id } => {
-                    published_attachment_notes.insert(note_id);
-                    return;
-                }
-                Progress::Note { stage: NoteStage::Attachment { received: 1.., .. }, .. } => false,
-                Progress::Note { .. } => true,
-                _ => showing_note,
-            };
-            if (phase_changed
-                || last_progress.is_none_or(|last| now.duration_since(last) >= PROGRESS_INTERVAL))
-                && let Some(phase) = SyncPhase::from_pull_progress(progress)
-            {
-                last_progress = Some(now);
-                showing_note = matches!(progress, Progress::Note { .. });
-                emit(WorkerUpdate::Progress(phase));
-            }
-        };
-        let report = job.run_reviewed_locked(scope, &lease, on_progress);
-        if !published_attachment_notes.is_empty() {
-            emit(WorkerUpdate::AttachmentsPublished(published_attachment_notes));
-        }
-        let mut report = match report {
+        let report = match pull_with_progress(&job, scope, &lease, emit) {
             Err(engine::Error::AuthenticationInterrupted { source, processed_items }) => {
                 if !self.control.is_paused() {
                     self.remember_retryable_scope(request, &processed_items);
@@ -1869,8 +1851,6 @@ impl Worker {
             }
             result => result?,
         };
-        let counts = PullItemCounts::from_items(&report.items);
-        let pending = counts.requiring_attention();
         let (write_review_required, review_message) = finish_write_review(
             &self.write_device,
             store,
@@ -1880,26 +1860,22 @@ impl Worker {
             &lease,
         );
         self.view.write_review_required = write_review_required;
+        self.view.message = sync_summary(&report, write_status, review_message);
+        self.finish_sync_cycle(request, report, emit)
+    }
+
+    fn finish_sync_cycle(
+        &mut self,
+        request: &PullRequest,
+        mut report: engine::Report,
+        emit: &impl Fn(WorkerUpdate),
+    ) -> Result<(), Failure> {
+        let scope = &request.scope;
         if scope.is_full() && !report.paused && report.retry.is_none() {
             self.view.full_pull_failure = None;
         }
         if let Some(notebooks) = report.notebooks.take() {
             self.view.update_notebooks(notebooks);
-        }
-        self.view.message = format!(
-            "本轮更新 {} 篇 · 待处理 {pending} 篇 · {}",
-            counts.applied,
-            counts.skipped.summary()
-        );
-        if report.unavailable_mappings > 0 {
-            self.view.message.push_str(&format!(
-                " · {} 个映射的笔记本当前不可访问",
-                report.unavailable_mappings
-            ));
-        }
-        for message in write_status.into_iter().chain(review_message) {
-            self.view.message.push_str(" · ");
-            self.view.message.push_str(&message);
         }
         if report.retry.is_some() && !report.paused {
             self.remember_retryable_scope(request, &report.items);
@@ -2237,15 +2213,97 @@ impl Worker {
     }
 }
 
+fn pull_with_progress(
+    job: &engine::PullJob<'_, impl Reader>,
+    scope: &PullScope,
+    lease: &WriterLease,
+    emit: &impl Fn(WorkerUpdate),
+) -> Result<engine::Report, engine::Error> {
+    let mut last_progress = None::<Instant>;
+    let mut showing_note = false;
+    let mut published_attachment_notes = HashSet::new();
+    let on_progress = |progress: Progress<'_>| {
+        let now = Instant::now();
+        let phase_changed = match progress {
+            Progress::AttachmentPublished { note_id } => {
+                published_attachment_notes.insert(note_id);
+                return;
+            }
+            Progress::Note { stage: NoteStage::Attachment { received: 1.., .. }, .. } => false,
+            Progress::Note { .. } => true,
+            _ => showing_note,
+        };
+        if (phase_changed
+            || last_progress.is_none_or(|last| now.duration_since(last) >= PROGRESS_INTERVAL))
+            && let Some(phase) = SyncPhase::from_pull_progress(progress)
+        {
+            last_progress = Some(now);
+            showing_note = matches!(progress, Progress::Note { .. });
+            emit(WorkerUpdate::Progress(phase));
+        }
+    };
+    let report = job.run_reviewed_locked(scope, lease, on_progress);
+    if !published_attachment_notes.is_empty() {
+        emit(WorkerUpdate::AttachmentsPublished(published_attachment_notes));
+    }
+    report
+}
+
+fn sync_summary(
+    report: &engine::Report,
+    write_status: Option<String>,
+    review_message: Option<String>,
+) -> String {
+    let counts = PullItemCounts::from_items(&report.items);
+    let pending = counts.requiring_attention();
+    let mut summary = format!(
+        "本轮更新 {} 篇 · 待处理 {pending} 篇 · {}",
+        counts.applied,
+        counts.skipped.summary()
+    );
+    if report.unavailable_mappings > 0 {
+        summary.push_str(&format!(" · {} 个映射的笔记本当前不可访问", report.unavailable_mappings));
+    }
+    for message in write_status.into_iter().chain(review_message) {
+        summary.push_str(" · ");
+        summary.push_str(&message);
+    }
+    summary
+}
+
+fn write_dispatch_mode<'a>(
+    scope: &PullScope,
+    review: &Result<WriteReview, StoreError>,
+    device: &'a WriteDevice,
+) -> WriteDispatchMode<'a> {
+    match (scope, review) {
+        (PullScope::Full, Ok(WriteReview::Verified)) => {
+            WriteDispatchMode::SubmitIfAuthorized(device)
+        }
+        _ => WriteDispatchMode::RecoverOnly,
+    }
+}
+
 fn dispatch_pending_write(
     job: &WriteDispatchJob<'_>,
     scope: &PullScope,
-    device: Option<&WriteDevice>,
+    mode: WriteDispatchMode<'_>,
     lease: &WriterLease,
-) -> Result<Option<String>, write_dispatch::Error> {
+) -> Result<Option<String>, Failure> {
     use write_dispatch::WriteDispatchOutcome;
 
-    let status = match job.run_locked(scope, device, lease)? {
+    let outcome = match job.run_locked(scope, mode, lease) {
+        Ok(status) => status,
+        Err(error)
+            if nas_error(&error).is_some_and(|error| {
+                error.retry_hint().is_some() || error.kind() == ErrorKind::AuthenticationRequired
+            }) =>
+        {
+            return Err(error.into());
+        }
+        Err(error) => return Ok(Some(format!("暂未处理待发送项：{error}"))),
+    };
+    let status = match outcome {
         WriteDispatchOutcome::Idle => return Ok(None),
         WriteDispatchOutcome::AwaitingReadBack(_) => "提交结果仍待回读核对",
         WriteDispatchOutcome::Advanced(_) => "已回读确认一项写入",
@@ -2702,6 +2760,32 @@ mod tests {
     const SAVED_NOTEBOOK: &str = "meetings";
     const RETRIED_NOTE: &str = "note-with-expired-session";
     const FIXTURE_OTP: &str = "135790";
+
+    #[test]
+    fn only_full_sync_with_verified_device_can_attempt_submission() {
+        let directory = tempfile::tempdir().expect("为设备创建临时目录");
+        let device = WriteDevice::new(directory.path().to_owned());
+        let verified = Ok(WriteReview::Verified);
+        let scoped = PullScope::Notes(HashSet::from([RETRIED_NOTE.to_owned()]));
+        assert!(matches!(
+            write_dispatch_mode(&scoped, &verified, &device),
+            WriteDispatchMode::RecoverOnly
+        ));
+        assert!(matches!(
+            write_dispatch_mode(&PullScope::Full, &Err(StoreError::WriterBusy), &device),
+            WriteDispatchMode::RecoverOnly
+        ));
+        assert!(matches!(write_dispatch_mode(&PullScope::Full, &verified, &device),
+            WriteDispatchMode::SubmitIfAuthorized(selected) if std::ptr::eq(selected, &device)));
+    }
+
+    #[test]
+    fn sync_summary_preserves_unavailable_mappings_write_status_and_review_message() {
+        let report = engine::Report { unavailable_mappings: 2, ..Default::default() };
+        let summary = sync_summary(&report, Some("等待回读".into()), Some("请核对".into()));
+        assert!(summary.starts_with("本轮更新 0 篇 · 待处理 0 篇"));
+        assert!(summary.ends_with(" · 2 个映射的笔记本当前不可访问 · 等待回读 · 请核对"));
+    }
 
     #[test]
     fn local_attachment_checks_keep_offline_state_and_report_changed_or_missing_files() {
@@ -3201,10 +3285,19 @@ mod tests {
         observed.mapping = mapping;
         let competing_store = Store::open(&workspace).expect("打开同一工作区的另一窗口");
         let lease = competing_store.acquire_writer().expect("另一窗口持有同步租约");
-        assert!(worker.publish_saved_changes(&observed, &|_| panic!("等待租约时保持当前界面")));
+        assert_eq!(
+            worker.try_enqueue_saved_changes(&observed, &|_| panic!("等待租约时保持当前界面")),
+            SaveEnqueueOutcome::RetryLater
+        );
         drop(lease);
-        assert_eq!(worker.capture_saved_changes(&observed).expect("离线保存入队").queued, 1);
-        assert_eq!(worker.capture_saved_changes(&observed).expect("重复观察无需入队").queued, 0);
+        assert_eq!(
+            worker.try_enqueue_saved_changes(&observed, &|_| {}),
+            SaveEnqueueOutcome::Queued
+        );
+        assert_eq!(
+            worker.try_enqueue_saved_changes(&observed, &|_| panic!("重复观察无需通知")),
+            SaveEnqueueOutcome::Skipped
+        );
         assert_eq!(worker.view.phase, SyncPhase::WaitingLogin);
 
         drop(worker);
@@ -3374,6 +3467,27 @@ mod tests {
         );
         assert!(!still_required);
         assert!(!store.writeback_enabled(&source, &mapping).expect("完整核对不恢复旧启用选择"));
+    }
+
+    #[test]
+    fn retry_after_writer_release_enqueues_once_and_clears_the_observation() {
+        let (_directory, mut worker, mut pending) = save_waiting_on_writer();
+        let (sender, updates) = mpsc::channel();
+        let emit = |update| sender.send(update).expect("接收保存进度");
+
+        worker.process_command(None, &mut pending, &emit);
+        assert!(pending.saves.is_empty());
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(WorkerUpdate::Saved { queued: true, message: None, .. })
+        ));
+
+        worker.process_command(None, &mut pending, &emit);
+        assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let store = worker.store.as_ref().expect("测试工作区有同步存储");
+        let source = &worker.configured.as_ref().expect("测试连接已启用").source;
+        let queue = Outbox::open(store).expect("打开待发送队列");
+        assert_eq!(queue.operations(source).expect("读取待发送项").len(), 1);
     }
 
     #[test]

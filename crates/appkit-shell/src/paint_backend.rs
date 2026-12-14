@@ -23,7 +23,7 @@ const IMAGE_FAILURE_BORDER: [f32; 4] = [1.0, 0.38, 0.38, 1.0];
 const IMAGE_FAILURE_TEXT_COLOR: [f32; 4] = [1.0, 0.92, 0.92, 1.0];
 
 /// 将 DrawList 中的命令转换为 GPU 顶点。
-/// 消耗整个 DrawList，返回 Vec<GlyphVertex>。
+/// 消耗整个 `DrawList`，返回 `Vec<GlyphVertex>`。
 /// 返回的顶点已映射到 NDC 空间。
 ///
 /// `text` 和 `gpu` 仅 Text 命令需要；传 None 时 Text 命令静默跳过。

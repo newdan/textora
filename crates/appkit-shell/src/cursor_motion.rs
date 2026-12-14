@@ -134,15 +134,6 @@ fn hit_test_cluster_end(
     previous_end
 }
 
-/// Find byte offset on a visual line closest to sticky_x.
-///
-/// `vl_start`/`vl_end`: cluster range indices.
-/// `clusters`: `(byte_start, byte_end, advance)` per cluster.
-/// `line_doc_offset`: byte offset of the doc line in the document.
-/// 在可视行边界列表中查找 offset 所属的可视行索引。
-///
-/// `bounds`: &[(byte_start, byte_end)]，每个可视行的字节范围（相对偏移）。
-/// `offset`: 光标在该文档行内的字节偏移。
 /// 在可视行边界列表中查找 offset 所属的可视行索引。
 ///
 /// `bounds`: &[(byte_start, byte_end)]，每个可视行的字节范围（相对偏移）。

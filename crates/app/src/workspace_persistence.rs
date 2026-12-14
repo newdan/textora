@@ -32,7 +32,9 @@ struct PersistedDirtyState {
 fn document_lines(document: &DocumentModel) -> Vec<String> {
     (0..document.line_count())
         .filter_map(|line| {
-            document.doc_line_bytes(line).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            document
+                .document_line_bytes(line)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         })
         .collect()
 }
@@ -857,7 +859,7 @@ unsaved_lines = ["draft"]
                 .expect("toggled route runtime should exist")
                 .plugin
                 .name(),
-            PLUGIN_NOVEL_VIEW
+            if cfg!(feature = "markdown") { PLUGIN_NOVEL_VIEW } else { PLUGIN_EDITOR }
         );
         restored.switch_active_plugin();
         assert_eq!(

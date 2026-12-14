@@ -58,13 +58,13 @@ cargo build -p textora-app
 cargo build -p notora-app
 ```
 
-构建精简版可执行文件（保留基础 Markdown 和思维导图，不编译 LaTeX、Mermaid 图表与 HTML 富文本粘贴支持）：
+Textora 的精简功能构建保留基础 Markdown、思维导图与 Syncthing 同步，仍使用标准版入口。旧命令 `cargo lite` 继续可用。
 
 ```bash
-cargo lite
+cargo compact
 ```
 
-产物位于 `target/lite/textora`。精简版将数学公式和 HTML 标签显示为原文，`mermaid` 代码块仍按普通代码块显示。
+产物位于 `target/lite/textora`。此构建不含 LaTeX、Mermaid 图表与 HTML 富文本粘贴支持，公式和 HTML 标签显示为原文，`mermaid` 代码块按普通代码块显示。
 
 构建纯文本版 `textora_lite`：
 
@@ -120,8 +120,10 @@ Markdown 文档可在编辑和预览视图间切换。思维导图使用后缀�
 | 目录 | Cargo 包名 | 职责 |
 | --- | --- | --- |
 | [`crates/app`](crates/app) | `textora-app` | Textora 产品层：窗口、命令路由、文件工作区与同步集成 |
+| [`crates/textora-lite`](crates/textora-lite) | `textora_lite` | 纯文本版入口，复用关闭默认功能的 `textora-app` |
 | [`crates/notora-app`](crates/notora-app) | `notora-app` | Notora 产品层：笔记库界面、笔记操作、自动保存与编辑器适配 |
 | [`crates/notora-core`](crates/notora-core) | `notora-core` | 笔记域：笔记库目录、SQLite 索引、笔记命令和文件监控 |
+| [`crates/notora-sync`](crates/notora-sync) | `notora-sync` | Notora 的 Synology Note Station 同步，负责笔记本映射、拉取、写回和中断恢复 |
 | [`crates/file-watch`](crates/file-watch) | `textora-file-watch` | 共享文件监听基础层，基于 `notify`，由 Textora 应用层和 Notora 笔记域使用 |
 | [`crates/appkit-core`](crates/appkit-core) | `textora-appkit-core` | 无界面的 `DocumentModel`、标签集合 `TabSet`、会话持久化与文件安全 |
 | [`crates/appkit-shell`](crates/appkit-shell) | `textora-appkit-shell` | 共享桌面宿主：`EditorRuntime`、标签运行态、输入和绘制管线、保存任务 |

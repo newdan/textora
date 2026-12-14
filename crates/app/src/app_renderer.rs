@@ -1089,7 +1089,7 @@ impl App {
 
         let cursor_byte = tab.document().cursor_offset().to_usize();
         tab.set_cursor_byte(cursor_byte);
-        let affinity = tab.document().tb().cursor_affinity();
+        let affinity = tab.document().text_buffer().cursor_affinity();
         tab.set_visual_caret(ui::plugin::VisualCaretPosition {
             byte_offset: cursor_byte,
             affinity,

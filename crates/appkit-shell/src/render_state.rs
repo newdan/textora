@@ -48,7 +48,7 @@ pub struct TextState {
 
 impl TextState {
     /// Create all text rendering resources: atlas, renderer, shaper, buffers.
-    /// `font_system` is the shared FontSystem (Arc<Mutex<FontSystem>>) created once at startup.
+    /// `font_system` is the shared `Arc<Mutex<FontSystem>>` created once at startup.
     pub fn init(
         gpu: &GpuState,
         font_size: f32,

@@ -29,7 +29,7 @@ impl MarkdownEditorView {
     pub fn new() -> Self {
         let mut engine = BlockViewEngine::new();
         let source = MarkdownSource::snapshot(String::new());
-        engine.edit_source = Some(source.clone());
+        engine.document_layout.edit_source = Some(source.clone());
         Self {
             engine,
             source,
@@ -65,13 +65,13 @@ impl MarkdownEditorView {
             });
             self.source =
                 reusable.map_or_else(|| MarkdownSource::snapshot(text), |pending| pending.snapshot);
-            self.engine.edit_source = Some(self.source.clone());
-            self.engine.mark_source_dirty();
+            self.engine.document_layout.edit_source = Some(self.source.clone());
+            self.engine.document_layout.mark_source_dirty();
         }
-        self.engine.set_source_generation(generation);
+        self.engine.document_layout.set_source_generation(generation);
         self.cached_generation = Some(generation);
         if source_changed {
-            self.engine.prepare_current_source_layout(&self.source);
+            self.engine.document_layout.prepare_current_source_layout(&self.source);
         }
     }
 
@@ -227,7 +227,12 @@ impl MarkdownEditorView {
         let plan = augmentation_edit_plan(request, enter.augmentation);
         if let ui::plugin::EditPlan::Apply(transaction) = &plan
             && let Some(snapshot) = enter.validated_source
-            && self.engine.edit_ctx.as_ref().is_none_or(|context| context.preedit_text.is_none())
+            && self
+                .engine
+                .document_layout
+                .edit_ctx
+                .as_ref()
+                .is_none_or(|context| context.preedit_text.is_none())
         {
             *self.pending_commit_source.borrow_mut() = Some(PendingCommitSource {
                 base_generation: transaction.source_generation,
@@ -665,7 +670,7 @@ impl ui::plugin::EditableView for MarkdownEditorView {
         offset_x: f32,
         offset_y: f32,
     ) -> Option<ui::plugin::VisualCaretPosition> {
-        self.engine.hit_test_anchor(x, y, offset_x, offset_y).map(|anchor| {
+        self.engine.hit_test_source_anchor(x, y, offset_x, offset_y).map(|anchor| {
             ui::plugin::VisualCaretPosition {
                 byte_offset: anchor.byte.get(),
                 affinity: anchor.affinity,
@@ -693,19 +698,18 @@ impl ui::plugin::EditableView for MarkdownEditorView {
         y: f32,
         offset_x: f32,
         offset_y: f32,
-    ) -> Option<Option<ui::plugin::EditHitTarget>> {
-        Some(self.engine.hit_test_byte(x, y, offset_x, offset_y).map(|byte_offset| {
-            ui::plugin::EditHitTarget::TextCaret { byte_offset, selection_scope: None }
-        }))
+    ) -> ui::plugin::EditHitResult {
+        let Some(byte_offset) = self.engine.hit_test_byte(x, y, offset_x, offset_y) else {
+            return ui::plugin::EditHitResult::Miss;
+        };
+        ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::TextCaret {
+            byte_offset,
+            selection_scope: None,
+        })
     }
 
     fn cursor_screen_rect(&self, cursor_byte: usize) -> Option<(f32, f32, f32, f32)> {
-        self.engine
-            .edit_ctx
-            .as_ref()
-            .filter(|ctx| ctx.cursor_byte == cursor_byte)
-            .and_then(|_| self.engine.visual_cursor_screen_pos())
-            .or_else(|| self.engine.cursor_screen_pos_for_byte(cursor_byte))
+        self.engine.cursor_rect_for_source_byte(cursor_byte)
     }
 
     fn set_cursor_byte(&mut self, cursor_byte: usize) {
@@ -714,22 +718,22 @@ impl ui::plugin::EditableView for MarkdownEditorView {
 
     fn set_visual_caret(&mut self, position: ui::plugin::VisualCaretPosition) {
         self.engine.handle_set_cursor_byte(position.byte_offset);
-        if self.engine.cursor_affinity != position.affinity {
-            self.engine.cursor_affinity = position.affinity;
-            self.engine.cached_dl = None;
-            self.engine.cached_vertices = None;
+        let layout = &mut self.engine.document_layout;
+        if layout.cursor_affinity != position.affinity {
+            layout.cursor_affinity = position.affinity;
+            layout.cached_dl = None;
         }
     }
 
     fn reveal_cursor(&mut self, cursor_byte: usize) -> bool {
-        self.engine.pending_cursor_reveal = Some(cursor_byte);
-        self.engine.cached_dl = None;
-        self.engine.cached_vertices = None;
+        let layout = &mut self.engine.document_layout;
+        layout.pending_cursor_reveal = Some(cursor_byte);
+        layout.cached_dl = None;
         true
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {
-        self.engine.cursor_visible = visible;
+        self.engine.document_layout.cursor_visible = visible;
     }
 
     fn set_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {

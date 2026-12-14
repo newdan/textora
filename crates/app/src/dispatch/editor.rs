@@ -1,10 +1,10 @@
 use crate::app::App;
 use crate::app_effect::AppEffect;
 use crate::menu_handler::EditorShortcut;
-use crate::ui_shell::KeyboardFocusTarget;
 use appkit_core::edit_command::EditCommand;
+use appkit_shell::DocumentClipboard;
 use appkit_shell::editor_runtime::{EditorNotification, EditorOutcome};
-use appkit_shell::{DocumentClipboard, SystemClipboard};
+use ui::plugin::{FlatLine, ReadingPosition};
 use winit::event_loop::ActiveEventLoop;
 
 /// Caret-moving commands that must split any ongoing undo coalescing run.
@@ -68,12 +68,44 @@ fn is_wysiwyg_navigation_command(cmd: &EditCommand) -> bool {
     )
 }
 
-fn search_panel_receives_edit_commands(
-    search_panel_visible: bool,
-    keyboard_focus: KeyboardFocusTarget,
-) -> bool {
-    search_panel_visible
-        && keyboard_focus == KeyboardFocusTarget::Widget(ui::core::widget::ids::SEARCH_BAR)
+/// 仅在跨行或查询行尾时获取视图行，避免每次按键都复制整份布局。
+fn reading_endpoint(
+    command: &EditCommand,
+    cursor: Option<ReadingPosition>,
+    flat_lines: impl FnOnce() -> Vec<FlatLine>,
+) -> Option<ReadingPosition> {
+    use EditCommand::*;
+    match command {
+        ExtendToDocStart => return Some(ReadingPosition::new(0, 0)),
+        ExtendToDocEnd => {
+            let lines = flat_lines();
+            let last = lines.last()?;
+            return Some(ReadingPosition::new(lines.len() - 1, last.grapheme_count));
+        }
+        _ => {}
+    }
+    let position = cursor?;
+    let ReadingPosition { line_index: line, grapheme_index: column } = position;
+    let end =
+        |lines: &[FlatLine], index: usize| lines.get(index).map_or(0, |row| row.grapheme_count);
+    Some(match command {
+        ExtendLeft if column > 0 => ReadingPosition::new(line, column - 1),
+        ExtendLeft if line > 0 => ReadingPosition::new(line - 1, end(&flat_lines(), line - 1)),
+        ExtendLeft => position,
+        ExtendRight => {
+            let lines = flat_lines();
+            if column < end(&lines, line) {
+                ReadingPosition::new(line, column + 1)
+            } else if line + 1 < lines.len() {
+                ReadingPosition::new(line + 1, 0)
+            } else {
+                position
+            }
+        }
+        ExtendToLineStart => ReadingPosition::new(line, 0),
+        ExtendToLineEnd => ReadingPosition::new(line, end(&flat_lines(), line)),
+        _ => return None,
+    })
 }
 
 impl App {
@@ -146,7 +178,7 @@ impl App {
     /// Splits the active document's undo coalescing run when `cmd` is a
     /// user-driven caret move, so typing after navigation starts a fresh undo
     /// entry even if the caret returns to the byte where the last edit ended.
-    pub(crate) fn break_edit_merge_for_navigation(&mut self, cmd: &EditCommand) {
+    fn break_edit_merge_for_navigation(&mut self, cmd: &EditCommand) {
         if !is_cursor_navigation_command(cmd) {
             return;
         }
@@ -162,267 +194,77 @@ impl App {
     pub(crate) fn dispatch_edit_command(
         &mut self,
         cmd: EditCommand,
-        event_loop: &ActiveEventLoop,
+        clipboard: &mut dyn DocumentClipboard,
     ) -> AppEffect {
-        let mut effect = AppEffect::NONE;
-
-        // ── Markdown preview mode: block editing commands ──
         if !self.active_allows_editing() {
-            match cmd {
-                EditCommand::PageUp
-                | EditCommand::PageDown
-                | EditCommand::MoveUp
-                | EditCommand::MoveDown
-                | EditCommand::MoveLeft
-                | EditCommand::MoveRight
-                | EditCommand::MoveToLineStart
-                | EditCommand::MoveToLineEnd
-                | EditCommand::MoveToDocStart
-                | EditCommand::MoveToDocEnd
-                | EditCommand::Save
-                | EditCommand::SaveAs
-                | EditCommand::Copy
-                | EditCommand::Cut
-                | EditCommand::SelectAll
-                | EditCommand::ExtendLeft
-                | EditCommand::ExtendRight
-                | EditCommand::ExtendUp
-                | EditCommand::ExtendDown
-                | EditCommand::ExtendToLineStart
-                | EditCommand::ExtendToLineEnd
-                | EditCommand::ExtendToDocStart
-                | EditCommand::ExtendToDocEnd => {}
-                _ => return effect,
+            return self.dispatch_read_only_command(&cmd);
+        }
+        self.sync_plugin_state();
+        if cmd == EditCommand::Copy
+            && self.active_plugin_name() == Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR)
+        {
+            return self.copy_plugin_selection();
+        }
+        if let Some(effect) = self.dispatch_pre_navigation_edit_command(&cmd, clipboard) {
+            return effect;
+        }
+        self.break_edit_merge_for_navigation(&cmd);
+        if self.active_handles_own_rendering() && is_wysiwyg_navigation_command(&cmd) {
+            return self.dispatch_wysiwyg_navigation(&cmd);
+        }
+        self.dispatch_source_command(&cmd)
+    }
+
+    fn copy_plugin_selection(&self) -> AppEffect {
+        if let Some(tab) = self.active_tab_session() {
+            let text = tab.selected_text();
+            if !text.is_empty() {
+                crate::clipboard::copy_to_clipboard(&text);
             }
         }
+        AppEffect::NONE
+    }
 
-        if !self.active_allows_editing() {
-            match cmd {
-                EditCommand::Copy | EditCommand::Cut => {
-                    if let Some(tab) = self.active_tab_session()
-                        && let text = tab.selected_text()
-                        && !text.is_empty()
-                    {
-                        crate::clipboard::copy_to_clipboard(&text);
-                    }
-                    return effect;
+    fn dispatch_read_only_command(&mut self, command: &EditCommand) -> AppEffect {
+        use EditCommand::*;
+        match command {
+            Copy | Cut => self.copy_plugin_selection(),
+            SelectAll | ExtendLeft | ExtendRight | ExtendToLineStart | ExtendToLineEnd
+            | ExtendToDocStart | ExtendToDocEnd => {
+                let Some(mut tab) = self.active_tab_session_mut() else {
+                    return AppEffect::NONE;
+                };
+                if matches!(command, SelectAll) {
+                    tab.select_all_in_plugin();
+                } else if let Some(position) =
+                    reading_endpoint(command, tab.reading_cursor(), || tab.flat_lines())
+                {
+                    tab.set_reading_cursor(Some(position));
                 }
-                EditCommand::SelectAll => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        tab.select_all_in_plugin();
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendLeft => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        let cursor = tab.selection_cursor();
-                        if let Some((li, cp)) = cursor {
-                            let flat_lines = tab.flat_lines();
-                            let mut new_li = li;
-                            let mut new_cp = cp;
-                            if cp > 0 {
-                                new_cp -= 1;
-                            } else if li > 0 {
-                                new_li -= 1;
-                                new_cp = flat_lines.get(new_li).map_or(0, |fl| fl.grapheme_count);
-                            }
-                            tab.set_plugin_selection_cursor(Some((new_li, new_cp)));
-                        }
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendRight => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        if let Some((li, cp)) = tab.selection_cursor() {
-                            let flat_lines = tab.flat_lines();
-                            let line_len = flat_lines.get(li).map_or(0, |fl| fl.grapheme_count);
-                            let total_lines = flat_lines.len();
-                            let mut new_li = li;
-                            let mut new_cp = cp;
-                            if cp < line_len {
-                                new_cp += 1;
-                            } else if li + 1 < total_lines {
-                                new_li += 1;
-                                new_cp = 0;
-                            }
-                            tab.set_plugin_selection_cursor(Some((new_li, new_cp)));
-                        }
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendToLineStart => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        if let Some((li, _cp)) = tab.selection_cursor() {
-                            tab.set_plugin_selection_cursor(Some((li, 0)));
-                        }
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendToLineEnd => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        if let Some((li, _cp)) = tab.selection_cursor() {
-                            let flat_lines = tab.flat_lines();
-                            let grapheme_count =
-                                flat_lines.get(li).map_or(0, |fl| fl.grapheme_count);
-                            tab.set_plugin_selection_cursor(Some((li, grapheme_count)));
-                        }
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendToDocStart => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        tab.set_plugin_selection_cursor(Some((0, 0)));
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                EditCommand::ExtendToDocEnd => {
-                    if let Some(mut tab) = self.active_tab_session_mut() {
-                        let flat_lines = tab.flat_lines();
-                        let total = flat_lines.len();
-                        if total > 0 {
-                            let last_g = flat_lines.last().map_or(0, |fl| fl.grapheme_count);
-                            tab.set_plugin_selection_cursor(Some((total - 1, last_g)));
-                        }
-                        effect = effect.merge(AppEffect::REDRAW);
-                    }
-                    return effect;
-                }
-                _ => {}
+                AppEffect::REDRAW
             }
+            PageUp | PageDown | MoveUp | MoveDown | MoveLeft | MoveRight | MoveToLineStart
+            | MoveToLineEnd | MoveToDocStart | MoveToDocEnd | ExtendUp | ExtendDown | Save
+            | SaveAs => self.dispatch_source_command(command),
+            _ => AppEffect::NONE,
         }
+    }
 
-        if self.active_allows_editing() {
-            self.sync_plugin_state();
-
-            if cmd == EditCommand::Copy
-                && self.active_plugin_name() == Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR)
-            {
-                if let Some(tab) = self.active_tab_session() {
-                    let text = tab.selected_text();
-                    if !text.is_empty() {
-                        crate::clipboard::copy_to_clipboard(&text);
-                    }
-                }
-                return effect;
-            }
-
-            let mut clipboard = SystemClipboard;
-            if let Some(effect) =
-                self.dispatch_pre_navigation_edit_command(&cmd, &mut clipboard, Some(event_loop))
-            {
-                return effect;
-            }
-
-            // User-driven caret movement splits the undo coalescing run before
-            // the move is routed to source mode, WYSIWYG mode, or paging.
-            self.break_edit_merge_for_navigation(&cmd);
-
-            if self.active_handles_own_rendering() && is_wysiwyg_navigation_command(&cmd) {
-                return self.dispatch_wysiwyg_navigation(&cmd);
-            }
-        }
-
-        match &cmd {
-            EditCommand::MoveUp => {
-                effect = effect.merge(self.move_cursor_visual(-1));
-                return effect;
-            }
-            EditCommand::MoveDown => {
-                effect = effect.merge(self.move_cursor_visual(1));
-                return effect;
-            }
-            EditCommand::ExtendUp => {
-                effect = effect.merge(self.extend_selection_visual(-1));
-                return effect;
-            }
-            EditCommand::ExtendDown => {
-                effect = effect.merge(self.extend_selection_visual(1));
-                return effect;
-            }
-            EditCommand::PageUp => {
-                effect = effect.merge(self.page_up());
-                return effect;
-            }
-            EditCommand::PageDown => {
-                effect = effect.merge(self.page_down());
-                return effect;
-            }
-            EditCommand::Save => {
-                effect = effect.merge(self.save_active_entry(false));
-                return effect;
-            }
-            EditCommand::SaveAs => {
-                effect = effect.merge(self.save_active_entry(true));
-                return effect;
-            }
+    fn dispatch_source_command(&mut self, command: &EditCommand) -> AppEffect {
+        match command {
+            EditCommand::MoveUp => return self.move_cursor_visual(-1),
+            EditCommand::MoveDown => return self.move_cursor_visual(1),
+            EditCommand::ExtendUp => return self.extend_selection_visual(-1),
+            EditCommand::ExtendDown => return self.extend_selection_visual(1),
+            EditCommand::PageUp => return self.page_up(),
+            EditCommand::PageDown => return self.page_down(),
+            EditCommand::Save => return self.save_active_entry(false),
+            EditCommand::SaveAs => return self.save_active_entry(true),
             _ => {}
         }
-
-        match &cmd {
-            EditCommand::InsertChar(ch) => {
-                let shell = &self.ui_shell;
-                let keyboard_focus = shell.keyboard_focus();
-                if let Some(mut tab) = self.active_tab_session_mut()
-                    && search_panel_receives_edit_commands(
-                        tab.search_state().panel_visible,
-                        keyboard_focus,
-                    )
-                {
-                    let search_state = tab.search_state_mut();
-                    search_state.query.push_str(ch);
-                    search_state.set_cursor_byte_pos(search_state.query.len());
-                    tab.cursor_render_state_mut().cursor_blink_instant = std::time::Instant::now();
-                    self.perform_search_for_active_doc();
-                    effect = effect.merge(AppEffect::REDRAW);
-                    return effect;
-                }
-            }
-            EditCommand::Backspace => {
-                let shell = &self.ui_shell;
-                let keyboard_focus = shell.keyboard_focus();
-                if let Some(mut tab) = self.active_tab_session_mut()
-                    && search_panel_receives_edit_commands(
-                        tab.search_state().panel_visible,
-                        keyboard_focus,
-                    )
-                {
-                    let search_state = tab.search_state_mut();
-                    search_state.query.pop();
-                    search_state.set_cursor_byte_pos(search_state.query.len());
-                    tab.cursor_render_state_mut().cursor_blink_instant = std::time::Instant::now();
-                    self.perform_search_for_active_doc();
-                    effect = effect.merge(AppEffect::REDRAW);
-                    return effect;
-                }
-            }
-            EditCommand::InsertNewline => {
-                let shell = &self.ui_shell;
-                let keyboard_focus = shell.keyboard_focus();
-                if let Some(mut tab) = self.active_tab_session_mut()
-                    && search_panel_receives_edit_commands(
-                        tab.search_state().panel_visible,
-                        keyboard_focus,
-                    )
-                {
-                    tab.search_state_mut().panel_visible = false;
-                    effect = effect.merge(AppEffect::REDRAW);
-                    return effect;
-                }
-            }
-            EditCommand::Tab => {}
-            _ => {}
-        }
-
-        let ws_effect = self.upgrade_active_editor_preview();
-        effect = effect.merge(self.handle_nav_effect(ws_effect));
-
-        let outcome = self.editor_runtime.execute_source_command(&cmd);
+        let activation = self.upgrade_active_editor_preview();
+        let effect = self.handle_nav_effect(activation);
+        let outcome = self.editor_runtime.execute_source_command(command);
         let dirty = self.active_tab_session().is_some_and(|tab| tab.document().dirty);
         apply_editor_dirty_notifications(self, &outcome.notifications, dirty);
         if self.active_allows_editing() {
@@ -590,7 +432,6 @@ impl App {
     pub(crate) fn dispatch_transactional_edit(
         &mut self,
         intent: ui::plugin::EditIntent,
-        _event_loop: Option<&ActiveEventLoop>,
     ) -> AppEffect {
         if self.active_tab_id().is_none() {
             return AppEffect::NONE;
@@ -625,20 +466,18 @@ impl App {
         &mut self,
         command: &EditCommand,
         clipboard: &mut dyn DocumentClipboard,
-        event_loop: Option<&ActiveEventLoop>,
     ) -> Option<AppEffect> {
         if matches!(command, EditCommand::Paste | EditCommand::PastePlainText) {
-            return Some(self.dispatch_document_paste(command, clipboard, event_loop));
+            return Some(self.dispatch_document_paste(command, clipboard));
         }
         let intent = appkit_shell::edit_transaction::edit_intent_for_command(command)?;
-        Some(self.dispatch_transactional_edit(intent, event_loop))
+        Some(self.dispatch_transactional_edit(intent))
     }
 
     fn dispatch_document_paste(
         &mut self,
         command: &EditCommand,
         clipboard: &mut dyn DocumentClipboard,
-        event_loop: Option<&ActiveEventLoop>,
     ) -> AppEffect {
         let request_kind = match command {
             EditCommand::Paste => crate::clipboard::PasteRequestKind::Smart,
@@ -663,8 +502,7 @@ impl App {
         if let Some(mut tab) = self.active_tab_session_mut() {
             tab.document_mut().break_edit_merge();
         }
-        let effect =
-            self.dispatch_transactional_edit(ui::plugin::EditIntent::InsertText(text), event_loop);
+        let effect = self.dispatch_transactional_edit(ui::plugin::EditIntent::InsertText(text));
         if let Some(mut tab) = self.active_tab_session_mut() {
             tab.document_mut().break_edit_merge();
         }
@@ -679,31 +517,13 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn dispatch_document_paste_with_clipboard_for_test(
-        &mut self,
-        command: &EditCommand,
-        clipboard: &mut dyn DocumentClipboard,
-    ) -> AppEffect {
-        self.dispatch_document_paste(command, clipboard, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dispatch_pre_navigation_edit_command_with_clipboard_for_test(
-        &mut self,
-        command: &EditCommand,
-        clipboard: &mut dyn DocumentClipboard,
-    ) -> Option<AppEffect> {
-        self.dispatch_pre_navigation_edit_command(command, clipboard, None)
-    }
-
-    #[cfg(test)]
     pub(crate) fn dispatch_transactional_edit_for_test(
         &mut self,
         command: appkit_core::edit_command::EditCommand,
     ) -> AppEffect {
         let intent = appkit_shell::edit_transaction::edit_intent_for_command(&command)
             .expect("Command should resolve to EditIntent");
-        self.dispatch_transactional_edit(intent, None)
+        self.dispatch_transactional_edit(intent)
     }
 }
 
@@ -841,6 +661,7 @@ mod edit_tests {
         app.active_tab_session_mut().expect("active tab should exist").document_mut().undo();
     }
 
+    #[cfg(feature = "markdown")]
     fn dispatch_redo(app: &mut App) {
         app.active_tab_session_mut().expect("active tab should exist").document_mut().redo();
     }
@@ -865,10 +686,12 @@ mod edit_tests {
         }
     }
 
+    #[cfg(feature = "markdown")]
     fn active_content_revision(app: &App) -> u64 {
         app.active_tab_session().expect("active tab should exist").document().content_revision()
     }
 
+    #[cfg(feature = "markdown")]
     fn select_all_active_text(app: &mut App) {
         app.active_tab_session_mut().expect("active tab should exist").document_mut().select_all();
     }
@@ -879,8 +702,7 @@ mod edit_tests {
 
         let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertText("a".into()));
         let mut clipboard = TestDocumentClipboard::with_plain("b");
-        let _ = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
         let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertText("c".into()));
 
         assert_eq!(active_text(&app), "abc");
@@ -897,8 +719,7 @@ mod edit_tests {
         let mut app = app_with_text("");
         let mut clipboard = TestDocumentClipboard::with_all_formats();
 
-        let _ = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
         assert_eq!(active_text(&app), "plain\ntext");
         assert_eq!(clipboard.plain_reads, 1);
@@ -955,8 +776,7 @@ mod edit_tests {
         let mut clipboard =
             TestDocumentClipboard::with_html("<p><strong>rich</strong></p>", "rich");
 
-        let _ = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
         let expected = if cfg!(feature = "markdown-rich") { "**rich**" } else { "rich" };
         assert_eq!(active_text(&app), expected);
@@ -966,17 +786,12 @@ mod edit_tests {
 
     #[cfg(feature = "markdown")]
     #[test]
-    fn production_pre_navigation_route_intercepts_smart_paste() {
+    fn edit_command_pastes_rich_text_once() {
         let mut app = app_with_markdown_editor("");
         let mut clipboard =
             TestDocumentClipboard::with_html("<p><strong>rich</strong></p>", "rich");
 
-        let effect = app
-            .dispatch_pre_navigation_edit_command_with_clipboard_for_test(
-                &EditCommand::Paste,
-                &mut clipboard,
-            )
-            .expect("smart paste must be intercepted before the legacy executor");
+        let effect = app.dispatch_edit_command(EditCommand::Paste, &mut clipboard);
 
         assert!(effect.redraw);
         let expected = if cfg!(feature = "markdown-rich") { "**rich**" } else { "rich" };
@@ -1004,8 +819,7 @@ mod edit_tests {
                 }
                 let mut clipboard = TestDocumentClipboard::with_plain(pasted);
 
-                let _ =
-                    app.dispatch_document_paste_with_clipboard_for_test(&command, &mut clipboard);
+                let _ = app.dispatch_document_paste(&command, &mut clipboard);
 
                 let expected = format!("{pasted}{suffix}");
                 assert_eq!(active_text(&app), expected, "{source:?}, {command:?}");
@@ -1020,28 +834,26 @@ mod edit_tests {
         }
     }
 
+    #[cfg(feature = "markdown")]
     #[test]
-    fn production_dispatch_routes_transactions_before_navigation_and_legacy_execution() {
-        let source = include_str!("editor.rs");
-        let dispatch_source = source
-            .split_once("pub(crate) fn dispatch_edit_command(")
-            .expect("production dispatch function must exist")
-            .1
-            .split_once("pub(crate) fn dispatch_transactional_edit(")
-            .expect("transaction dispatcher must follow production dispatch")
-            .0;
-        let route_position = dispatch_source
-            .find("self.dispatch_pre_navigation_edit_command(")
-            .expect("production dispatch must invoke the injectable pre-navigation route");
-        let navigation_position = dispatch_source
-            .find("self.break_edit_merge_for_navigation(&cmd);")
-            .expect("production dispatch must keep its navigation boundary");
-        let legacy_position = dispatch_source
-            .find("self.editor_runtime.execute_source_command(")
-            .expect("production dispatch must keep its legacy fallback");
+    fn edit_command_uses_markdown_rules_once_and_preview_rejects_the_same_input() {
+        let mut editor = app_with_markdown_editor("正文");
+        let mut preview = app_with_read_only_markdown("正文");
+        let before = active_document_snapshot(&preview);
+        let revision = active_content_revision(&editor);
+        let command = EditCommand::InsertChar(" ".into());
+        let mut clipboard = TestDocumentClipboard::empty();
 
-        assert!(route_position < navigation_position);
-        assert!(route_position < legacy_position);
+        let effect = editor.dispatch_edit_command(command.clone(), &mut clipboard);
+        assert!(effect.redraw);
+        assert_eq!(active_text(&editor), "\u{a0}正文");
+        assert_eq!(active_content_revision(&editor), revision + 1);
+        dispatch_undo(&mut editor);
+        assert_eq!(active_text(&editor), "正文");
+
+        let effect = preview.dispatch_edit_command(command, &mut clipboard);
+        assert_eq!(effect, AppEffect::NONE);
+        assert_eq!(active_document_snapshot(&preview), before);
     }
 
     #[cfg(feature = "markdown")]
@@ -1050,10 +862,7 @@ mod edit_tests {
         let mut app = app_with_markdown_editor("");
         let mut clipboard = TestDocumentClipboard::with_all_formats();
 
-        let _ = app.dispatch_document_paste_with_clipboard_for_test(
-            &EditCommand::PastePlainText,
-            &mut clipboard,
-        );
+        let _ = app.dispatch_document_paste(&EditCommand::PastePlainText, &mut clipboard);
 
         assert_eq!(active_text(&app), "plain\ntext");
         assert_eq!(clipboard.plain_reads, 1);
@@ -1062,16 +871,11 @@ mod edit_tests {
 
     #[cfg(feature = "markdown")]
     #[test]
-    fn production_pre_navigation_route_intercepts_forced_plain_paste() {
+    fn edit_command_forces_plain_text_paste() {
         let mut app = app_with_markdown_editor("");
         let mut clipboard = TestDocumentClipboard::with_all_formats();
 
-        let effect = app
-            .dispatch_pre_navigation_edit_command_with_clipboard_for_test(
-                &EditCommand::PastePlainText,
-                &mut clipboard,
-            )
-            .expect("forced plain paste must be intercepted before the legacy executor");
+        let effect = app.dispatch_edit_command(EditCommand::PastePlainText, &mut clipboard);
 
         assert!(effect.redraw);
         assert_eq!(active_text(&app), "plain\ntext");
@@ -1085,12 +889,7 @@ mod edit_tests {
             let mut app = app_with_text("before");
             let mut clipboard = TestDocumentClipboard::with_plain(" after");
 
-            let effect = app
-                .dispatch_pre_navigation_edit_command_with_clipboard_for_test(
-                    &command,
-                    &mut clipboard,
-                )
-                .expect("paste must use the production pre-navigation route");
+            let effect = app.dispatch_edit_command(command.clone(), &mut clipboard);
 
             assert_eq!(active_text(&app), " afterbefore", "{command:?}");
             assert!(effect.reshape, "{command:?}");
@@ -1104,12 +903,7 @@ mod edit_tests {
             let mut app = app_with_text("unchanged");
             let before = active_document_snapshot(&app);
 
-            let effect = app
-                .dispatch_pre_navigation_edit_command_with_clipboard_for_test(
-                    &EditCommand::Paste,
-                    &mut clipboard,
-                )
-                .expect("paste must use the production pre-navigation route");
+            let effect = app.dispatch_edit_command(EditCommand::Paste, &mut clipboard);
 
             assert_eq!(active_document_snapshot(&app), before);
             assert!(!effect.reshape);
@@ -1123,8 +917,7 @@ mod edit_tests {
         let before = active_document_snapshot(&app);
         let mut clipboard = TestDocumentClipboard::with_plain(" changed");
 
-        let effect = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let effect = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
         assert_eq!(active_document_snapshot(&app), before);
         assert!(!effect.reshape);
@@ -1137,10 +930,7 @@ mod edit_tests {
             set_active_selection(&mut app, anchor, cursor);
             let mut clipboard = TestDocumentClipboard::with_plain("X");
 
-            let _ = app.dispatch_document_paste_with_clipboard_for_test(
-                &EditCommand::Paste,
-                &mut clipboard,
-            );
+            let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
             assert_eq!(active_text(&app), "hXo");
             assert_eq!(active_selection(&app), None);
@@ -1155,8 +945,7 @@ mod edit_tests {
         let before = active_document_snapshot(&app);
         let mut clipboard = TestDocumentClipboard::empty();
 
-        let _ = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
         assert_eq!(active_document_snapshot(&app), before);
         assert_eq!(clipboard.plain_reads, 1);
@@ -1171,8 +960,7 @@ mod edit_tests {
         let mut clipboard =
             TestDocumentClipboard::with_html("<p><strong>different</strong></p>", "plain");
 
-        let _ = app
-            .dispatch_document_paste_with_clipboard_for_test(&EditCommand::Paste, &mut clipboard);
+        let _ = app.dispatch_document_paste(&EditCommand::Paste, &mut clipboard);
 
         assert_eq!(active_text(&app), "plain");
         let revision_after_paste = active_content_revision(&app);
@@ -1274,12 +1062,26 @@ mod edit_tests {
     }
 
     #[test]
-    fn visible_search_panel_only_receives_edit_commands_when_focused() {
-        assert!(!search_panel_receives_edit_commands(true, KeyboardFocusTarget::Editor));
-        assert!(search_panel_receives_edit_commands(
-            true,
-            KeyboardFocusTarget::Widget(ui::core::widget::ids::SEARCH_BAR)
-        ));
+    fn explicit_edit_commands_target_the_document_even_when_search_has_focus() {
+        let mut app = app_with_text("");
+        {
+            let mut tab = app.active_tab_session_mut().expect("正文标签");
+            tab.search_state_mut().panel_visible = true;
+            tab.search_state_mut().query = "查找".into();
+        }
+        app.ui_shell.focus_widget(ui::core::widget::ids::SEARCH_BAR);
+        let mut clipboard = TestDocumentClipboard::empty();
+        for (command, expected) in [
+            (EditCommand::InsertChar("中".into()), "中"),
+            (EditCommand::Backspace, ""),
+            (EditCommand::InsertNewline, "\n"),
+        ] {
+            let _ = app.dispatch_edit_command(command, &mut clipboard);
+            let tab = app.active_tab_session().expect("正文标签");
+            assert_eq!(tab.document().full_text(), expected);
+            assert_eq!(tab.search_state().query, "查找");
+            assert!(tab.search_state().panel_visible);
+        }
     }
 
     #[test]
@@ -1405,30 +1207,16 @@ mod edit_tests {
 
     #[test]
     fn cursor_navigation_between_typing_splits_undo_entries() {
-        use crate::plugins::editor::EditorPlugin;
-
-        let mut app = App::new(None);
-        let dv = DocumentFixture::new(vec![String::new()], 40, 40.0);
-        app.push_entry_for_test(dv, Box::new(EditorPlugin::new()));
-        app.switch_workspace_for_test(0);
-
-        let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertText("a".into()));
-        // The caret leaves and returns to the exact byte where typing ended.
-        app.break_edit_merge_for_navigation(&EditCommand::MoveLeft);
-        {
-            let Some(mut tab) = app.active_tab_session_mut() else {
-                panic!("source editor tab should be active");
-            };
-            tab.document_mut().cursor_move_left();
+        let mut app = app_with_text("");
+        let mut clipboard = TestDocumentClipboard::empty();
+        for command in [
+            EditCommand::InsertText("a".into()),
+            EditCommand::MoveLeft,
+            EditCommand::MoveRight,
+            EditCommand::InsertText("b".into()),
+        ] {
+            let _ = app.dispatch_edit_command(command, &mut clipboard);
         }
-        app.break_edit_merge_for_navigation(&EditCommand::MoveRight);
-        {
-            let Some(mut tab) = app.active_tab_session_mut() else {
-                panic!("source editor tab should be active");
-            };
-            tab.document_mut().cursor_move_right();
-        }
-        let _ = app.dispatch_transactional_edit_for_test(EditCommand::InsertText("b".into()));
 
         let Some(mut tab) = app.active_tab_session_mut() else {
             panic!("source editor tab should be active");

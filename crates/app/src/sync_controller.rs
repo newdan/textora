@@ -927,6 +927,16 @@ mod tests {
         }
     }
 
+    impl SyncController {
+        pub(crate) fn isolated_for_test(directory: &std::path::Path) -> Self {
+            Self::new(
+                SyncConnectionStore::new(directory.to_owned()),
+                Arc::new(FakeSecretStore::empty()),
+                || {},
+            )
+        }
+    }
+
     impl SyncSecretStore for FakeSecretStore {
         fn load_api_key(&self, _account: &str) -> Result<Option<ApiKey>, SyncSecretStoreError> {
             let value = self.value.lock().expect("fake secret lock should work").clone();

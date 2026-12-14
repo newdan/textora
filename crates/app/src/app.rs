@@ -291,45 +291,6 @@ impl App {
 }
 
 #[cfg(test)]
-mod product_ownership_boundary_tests {
-    #[test]
-    fn app_tab_contains_the_semantic_model_adapter() {
-        let source = include_str!("app_tab.rs");
-        for method_name in [
-            "install_editor_tab",
-            "activate_editor_tab",
-            "append_editor_tab",
-            "editor_close_decision",
-            "discard_editor_tab",
-        ] {
-            assert!(source.contains(&format!("fn {method_name}")));
-        }
-    }
-
-    #[test]
-    fn app_does_not_declare_sync_controller_field() {
-        let app_source = include_str!("app.rs");
-        let legacy_field = ["pub(crate) sync_", "controller:"].concat();
-
-        assert!(
-            !app_source.contains(&legacy_field),
-            "App must delegate sync-controller ownership to TextoraProduct"
-        );
-    }
-
-    #[test]
-    fn app_does_not_declare_native_menu_field() {
-        let app_source = include_str!("app.rs");
-        let legacy_field = ["pub(crate) native_", "menu:"].concat();
-
-        assert!(
-            !app_source.contains(&legacy_field),
-            "App must delegate native-menu ownership to TextoraProduct"
-        );
-    }
-}
-
-#[cfg(test)]
 mod open_document_sender_tests {
     use std::path::PathBuf;
 
@@ -471,15 +432,15 @@ mod file_monitor_root_tests {
 #[path = "app_tests.rs"]
 mod app_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "markdown"))]
 #[path = "table_creation_acceptance_tests.rs"]
 mod table_creation_acceptance_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "markdown"))]
 #[path = "table_navigation_input_tests.rs"]
 mod table_navigation_input_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "markdown"))]
 #[path = "table_picker_ui_path_tests.rs"]
 mod table_picker_ui_path_tests;
 

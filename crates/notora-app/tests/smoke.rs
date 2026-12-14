@@ -12,10 +12,10 @@ fn app() -> NotoraApp {
 
 #[test]
 fn binary_and_three_pane_editor_rect_are_product_specific() {
-    let manifest = include_str!("../Cargo.toml");
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_notora"));
     let layout = app().shell_layout();
 
-    assert!(manifest.contains("name = \"notora\""));
+    assert!(binary.is_file());
     assert!(layout.editor_rect.x > 0.0);
     assert!(layout.navigation_rect.right() <= layout.editor_rect.x);
     assert!(layout.card_list_rect.right() <= layout.editor_rect.x);
@@ -26,99 +26,23 @@ fn public_notora_composition_root_handles_platform_events_directly() {
     let mut shell = appkit_shell::DesktopAppShell::new(app());
     let _handler: &mut dyn winit::application::ApplicationHandler<appkit_shell::ShellEvent> =
         &mut shell;
-    let source = include_str!("../src/events.rs");
-    assert!(!source.contains("self.runtime_mut()"));
 }
 
 #[test]
-fn runtime_state_is_owned_by_named_components() {
-    let runtime_source = include_str!("../src/runtime.rs");
-    let document_runtime_source = include_str!("../src/runtime/document_runtime.rs");
-    let frame_runtime_source = include_str!("../src/runtime/frame_runtime.rs");
-    let action_runtime_source = include_str!("../src/runtime/action_runtime.rs");
-    let persistence_runtime_source = include_str!("../src/runtime/persistence_runtime.rs");
-    let effect_executor_source = include_str!("../src/effect_executor.rs");
-    let runtime_fields_start =
-        runtime_source.find("pub struct NotoraRuntime").expect("runtime struct should exist");
-    let runtime_fields_end = runtime_source[runtime_fields_start..]
-        .find("\n}\n\nimpl NotoraRuntime")
-        .map(|offset| runtime_fields_start + offset)
-        .expect("runtime fields should end before its implementation");
-    let runtime_fields = &runtime_source[runtime_fields_start..runtime_fields_end];
-
-    for component in [
-        "action_runtime: ActionRuntime",
-        "document_runtime: DocumentRuntime",
-        "persistence_runtime: PersistenceRuntime",
-        "frame_runtime: FrameRuntime",
-        "window_runtime: DesktopWindowState",
+fn runtime_keeps_gpu_and_product_effect_execution_in_their_own_modules() {
+    let runtime = include_str!("../src/runtime.rs");
+    for forbidden in [
+        "wgpu::RenderPassDescriptor",
+        "wgpu::BufferDescriptor",
+        "DocumentCommand::",
+        "NotoraEffect::",
+        "impl NotoraEffectService for NotoraRuntime",
+        "impl ShellEffectTarget for NotoraRuntime",
     ] {
-        assert!(runtime_fields.contains(component), "runtime should own {component}");
+        assert!(!runtime.contains(forbidden), "运行时入口应委托专用模块处理 {forbidden}");
     }
-    assert!(!runtime_fields.contains("pending_"));
-    assert!(!runtime_fields.contains("HashMap<"));
-    assert!(
-        document_runtime_source.contains("tab_workflows: HashMap<TabId, TabWorkflowAttachment>")
-    );
-    assert!(document_runtime_source.contains("operation: PendingTabOperation"));
-    assert!(document_runtime_source.contains("pending_metadata_mutations:"));
-    assert!(!runtime_source.contains("fn apply_product_event"));
-    assert!(!runtime_source.contains("DocumentCommand::"));
-    assert!(!runtime_source.contains("NotoraEffect::"));
-    assert!(!runtime_source.contains("impl NotoraEffectService for NotoraRuntime"));
-    assert!(!runtime_source.contains("impl ShellEffectTarget for NotoraRuntime"));
-    assert!(!runtime_source.contains("wgpu::RenderPassDescriptor"));
-    assert!(!runtime_source.contains("create_buffer(&wgpu::BufferDescriptor"));
-    assert!(!frame_runtime_source.contains("&mut NotoraState"));
-    assert!(!effect_executor_source.contains("dispatch_action"));
-    for private_state in [
-        "#[cfg(not(test))]\n    state: NotoraState",
-        "#[cfg(not(test))]\n    editor_runtime: EditorRuntime",
-        "#[cfg(not(test))]\n    shell: NotoraShell",
-        "#[cfg(not(test))]\n    product_settings: ProductSettings",
-    ] {
-        assert!(
-            action_runtime_source.contains(private_state)
-                || document_runtime_source.contains(private_state)
-                || frame_runtime_source.contains(private_state)
-                || persistence_runtime_source.contains(private_state),
-            "production component state should remain private: {private_state}"
-        );
-    }
-}
-
-#[test]
-fn product_events_use_the_shared_runtime_and_domain_completions() {
-    let product_source = include_str!("../src/product.rs");
-    let action_runtime_source = include_str!("../src/runtime/action_runtime.rs");
-    let runtime_source = include_str!("../src/runtime.rs");
-    let persistence_source = include_str!("../src/runtime/persistence_runtime.rs");
-
-    assert!(product_source.contains("ProductEventInbox<NotoraProductEvent>"));
-    assert!(product_source.contains("Workspace(WorkspaceCompletionEnvelope)"));
-    assert!(product_source.contains("Document(DocumentCompletion)"));
-    assert!(product_source.contains("Persistence(PersistenceCompletion)"));
-    assert!(!product_source.contains("std::sync::mpsc"));
-    assert!(action_runtime_source.contains("use appkit_shell::{DrainStart, EventPump}"));
-    assert!(runtime_source.contains("ProductHost::drain_product_events(&mut self.product)"));
-    assert!(runtime_source.contains("for event in self.product.take_events()"));
-    assert!(persistence_source.contains("fn apply_completion("));
-    assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/event_pump.rs").exists());
-}
-
-#[test]
-fn commands_and_completions_do_not_callback_into_the_whole_runtime() {
-    let runtime_source = include_str!("../src/runtime.rs");
-    for source in [
-        runtime_source,
-        include_str!("../src/runtime/document_commands.rs"),
-        include_str!("../src/runtime/document_completions.rs"),
-        include_str!("../src/runtime/workspace_completions.rs"),
-        include_str!("../src/runtime/product_effects.rs"),
-    ] {
-        assert!(!source.contains("Target for NotoraRuntime"));
-        assert!(!source.contains("Target>"));
-    }
+    assert!(!include_str!("../src/effect_executor.rs").contains("dispatch_action"));
+    assert!(!include_str!("../src/runtime/frame_runtime.rs").contains("&mut NotoraState"));
 }
 
 #[test]
@@ -146,101 +70,6 @@ fn non_editor_focus_and_modal_block_document_ime() {
 }
 
 #[test]
-fn modal_new_document_menu_and_tooltip_are_painted_after_the_editor() {
-    let source = include_str!("../src/render/painting.rs");
-    let editor_position = source
-        .find("frame.paint_editor_with")
-        .expect("shell should paint the editor through EditorFrame");
-    let overlay_source = &source[editor_position..];
-    let modal_position = overlay_source
-        .find("if model.show_settings_overlay")
-        .expect("shell should paint a modal overlay after the editor");
-    let new_document_menu_position = overlay_source
-        .find("if let Some(menu) = self.new_document_menu.as_ref()")
-        .expect("shell should paint the new document menu after the editor");
-    let tooltip_position = overlay_source
-        .find("self.active_tooltip.as_ref()")
-        .expect("shell should paint a tooltip layer after the editor");
-
-    assert!(modal_position < new_document_menu_position);
-    assert!(new_document_menu_position < tooltip_position);
-}
-
-#[test]
-fn session_restore_is_scheduled_only_after_the_first_presented_frame() {
-    let runtime_source = include_str!("../src/runtime.rs");
-    let shell = include_str!("../../appkit-shell/src/desktop_app.rs");
-    let resume_start = runtime_source.find("pub(crate) fn resume").expect("resume should exist");
-    let resume_end = runtime_source[resume_start..]
-        .find("pub(crate) fn resize_window")
-        .map(|offset| resume_start + offset)
-        .expect("resume should end before resize_window");
-
-    assert!(!runtime_source[resume_start..resume_end].contains("restore_pending_session"));
-    assert!(shell.contains("WindowEvent::RedrawRequested => delegate.request_frame("));
-    let (_, transaction) = shell.split_once("fn present_frame(").expect("shared presentation");
-    let (_, drawn) = transaction.split_once("let submitted = self.draw_frame();").expect("draw");
-    let (_, finished) = drawn.split_once("self.finish_frame();").expect("release frame");
-    assert!(
-        finished
-            .split_once("if submitted {")
-            .expect("successful submission")
-            .1
-            .trim_start()
-            .starts_with("self.after_present();")
-    );
-    let (_, hooks) = runtime_source
-        .split_once("impl appkit_shell::DesktopFrames for NotoraRuntime")
-        .expect("Notora frame hooks");
-    let (draw, presented) = hooks.split_once("fn after_present(").expect("presentation hook");
-    assert!(draw.contains("self.render()"));
-    assert!(!draw.contains("self.restore_session_after_first_frame()"));
-    let (_, visible) = presented.split_once("first_frame_presented()").expect("first frame guard");
-    assert!(visible.contains("self.restore_session_after_first_frame()"));
-}
-
-#[test]
-fn shutdown_flushes_state_before_stopping_background_workers() {
-    let runtime_source = include_str!("../src/runtime.rs");
-    let shutdown_start =
-        runtime_source.find("pub(crate) fn shutdown").expect("runtime shutdown should exist");
-    let shutdown_end = runtime_source[shutdown_start..]
-        .find("fn finish_saves_and_snapshot_dirty_documents")
-        .map(|offset| shutdown_start + offset)
-        .expect("shutdown should end before its save helper");
-    let shutdown_source = &runtime_source[shutdown_start..shutdown_end];
-
-    let finish_saves = shutdown_source
-        .find("self.finish_saves_and_snapshot_dirty_documents()")
-        .expect("shutdown should settle saves before stopping workers");
-    let flush_catalog = shutdown_source
-        .find("self.flush_pending_catalog_backup()")
-        .expect("shutdown should flush the catalog backup");
-    let save_session = shutdown_source
-        .find(".save_session(")
-        .expect("shutdown should enqueue the final session snapshot");
-    let save_settings = shutdown_source
-        .find(".save_settings(")
-        .expect("shutdown should enqueue the final settings snapshot");
-    let stop_persistence = shutdown_source
-        .find("self.persistence_runtime.shutdown()")
-        .expect("shutdown should stop the persistence worker");
-    let stop_product = shutdown_source
-        .find("ProductHost::shutdown(&mut self.product)")
-        .expect("shutdown should stop product services");
-    let stop_editor = shutdown_source
-        .find("self.document_runtime.editor_mut().shutdown()")
-        .expect("shutdown should stop the editor runtime");
-
-    assert!(finish_saves < flush_catalog);
-    assert!(flush_catalog < save_session);
-    assert!(save_session < save_settings);
-    assert!(save_settings < stop_persistence);
-    assert!(stop_persistence < stop_product);
-    assert!(stop_product < stop_editor);
-}
-
-#[test]
 fn gpu_preparation_starts_before_event_loop_construction() {
     let main_source = include_str!("../src/main.rs");
     let app_construction = main_source
@@ -250,6 +79,38 @@ fn gpu_preparation_starts_before_event_loop_construction() {
         main_source.find("let event_loop =").expect("main should construct the event loop");
 
     assert!(app_construction < event_loop_construction);
+}
+
+#[test]
+fn queued_system_open_and_close_keep_the_session_and_tab_in_sync() {
+    let directory = tempfile::tempdir().expect("创建外部文件目录");
+    let path = directory.path().join("note.md");
+    std::fs::write(&path, "# 外部笔记").expect("写入外部文件");
+    let mut app = app();
+    let sender = app.open_document_sender();
+    sender.send(vec![path.clone()]).expect("提交系统打开请求");
+    assert_eq!(app.editor_runtime_tab_count(), 0);
+    assert!(app.state().external_files.sessions().is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.editor_runtime_tab_count() == 0 {
+        app.drain_product_events();
+        assert!(Instant::now() < deadline, "外部文件应及时打开");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let [session] = app.state().external_files.sessions() else {
+        panic!("应当只有一个外部文件会话");
+    };
+    let identity = session.identity();
+    let external_file_id = session.external_file_id();
+    assert_eq!(app.state().library.selected_card, Some(identity));
+    assert!(app.document_tab_for(identity).is_some());
+
+    app.dispatch_action(NotoraAction::ExternalFileCloseRequested(external_file_id));
+    assert!(app.document_tab_for(identity).is_none());
+    assert_eq!(app.editor_runtime_tab_count(), 0);
+    assert!(app.state().external_files.sessions().is_empty());
+    assert_eq!(std::fs::read_to_string(path).expect("关闭后仍能读到文件"), "# 外部笔记");
 }
 
 #[test]

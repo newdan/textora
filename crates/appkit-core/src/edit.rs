@@ -34,7 +34,7 @@ pub fn apply_text_edit(
 ) -> Result<EditOutcome, EditError> {
     validate_source_generation(model, edit.source_generation)?;
 
-    let source = full_text(&model.tb);
+    let source = model.full_text();
     validate_text_edit(&source, &edit)?;
 
     let old_line_count = model.line_index.line_count();
@@ -47,20 +47,7 @@ pub fn apply_text_edit(
         Err(index) => index.saturating_sub(1),
     };
 
-    model.sync_selection_to_buffer();
-    model.tb.edit_begin_grouping();
-    model.tb.replace_range_with_history(
-        edit.range.clone(),
-        edit.replacement.as_bytes(),
-        edit.history,
-    );
-    model.tb.edit_end_grouping();
-
-    model.line_index = crate::line_index::LineIndex::rebuild_from(&model.tb);
-    model.content_revision = model.content_revision.saturating_add(1);
-    model.dirty = model.tb.is_dirty();
-    model.cursor.offset = model.tb.cursor_offset();
-    model.cursor.cached_line = None;
+    model.replace_range_with_history(edit.range, &edit.replacement, edit.history);
 
     let new_line_count = model.line_index.line_count();
     let lines_deleted = old_line_count.saturating_sub(new_line_count);
@@ -82,7 +69,7 @@ fn validate_source_generation(
     model: &DocumentModel,
     source_generation: u32,
 ) -> Result<(), EditError> {
-    let actual = model.tb.generation();
+    let actual = model.generation();
     if source_generation == actual {
         return Ok(());
     }
@@ -111,23 +98,6 @@ fn validate_replacement_range(source: &str, range: &Range<usize>) -> Result<(), 
     Ok(())
 }
 
-fn full_text(text_buffer: &textora_core::buffer::TextBuffer) -> String {
-    let total = text_buffer.text_length();
-    let mut bytes = Vec::with_capacity(total);
-    let mut offset = 0;
-    while offset < total {
-        let chunk = text_buffer.read_forward(offset);
-        if chunk.is_empty() {
-            break;
-        }
-        let remaining = total - offset;
-        let take = remaining.min(chunk.len());
-        bytes.extend_from_slice(&chunk[..take]);
-        offset += take;
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{EditError, TextEdit, apply_text_edit};
@@ -147,7 +117,7 @@ mod tests {
     #[test]
     fn apply_text_edit_replaces_range_and_updates_metadata() {
         let mut model = model_from_text("hello world");
-        let source_generation = model.tb.generation();
+        let source_generation = model.generation();
 
         let outcome = apply_text_edit(
             &mut model,
@@ -171,7 +141,7 @@ mod tests {
     #[test]
     fn apply_text_edit_rejects_stale_generation() {
         let mut model = model_from_text("abc");
-        let stale_generation = model.tb.generation().wrapping_sub(1);
+        let stale_generation = model.generation().wrapping_sub(1);
 
         let error = apply_text_edit(
             &mut model,
@@ -190,7 +160,7 @@ mod tests {
     #[test]
     fn apply_text_edit_rejects_range_inside_grapheme_cluster() {
         let mut model = model_from_text("e\u{301}x");
-        let source_generation = model.tb.generation();
+        let source_generation = model.generation();
 
         let error = apply_text_edit(
             &mut model,

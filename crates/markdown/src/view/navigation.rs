@@ -47,7 +47,8 @@ impl<S: BlockSource> BlockViewLayout<S> {
     pub(super) fn reveal_pending_cursor(&mut self, viewport_height: f32) -> bool {
         let Some(byte) = self.pending_cursor_reveal else { return false };
         let max_scroll = (self.content_height - viewport_height).max(0.0);
-        if let Some((_, cursor_y, _, cursor_height)) = self.cursor_screen_pos_for_byte(byte) {
+        if let Some((_, cursor_y, _, cursor_height)) = self.cursor_screen_pos_for_layout_byte(byte)
+        {
             let delta = if cursor_y < 0.0 {
                 cursor_y
             } else {

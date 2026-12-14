@@ -1,8 +1,7 @@
-//! notora 产品层。
+//! Notora 产品层。
 //!
-//! 本 crate 组合 headless 的 `notora-core`、通用 UI 与 editor runtime；它不依赖
-//! `textora-app` 或 `textora-sync`。产品状态、窗口生命周期和编辑器接入在后续 N2
-//! 子任务中逐步实现。
+//! [`NotoraApp`] 将 `notora-core` 的笔记库接入共享编辑器宿主与 UI。
+//! [`note_station`] 通过 `notora-sync` 调度 Synology Note Station 同步。
 
 pub mod autosave;
 pub mod dirty_snapshot;

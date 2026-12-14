@@ -1288,7 +1288,7 @@ world",
             10,
             10.0,
         );
-        let rebuilt = LineIndex::rebuild_from(&dv.tb);
+        let rebuilt = LineIndex::rebuild_from(dv.text_buffer());
         assert_eq!(rebuilt.line_count(), 5);
         assert_eq!(dv.document_lines(), &["a", "", "", "", "b"]);
     }

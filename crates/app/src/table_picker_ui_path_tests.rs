@@ -34,8 +34,9 @@ fn text_caret_hit_point(app: &mut App, target: std::ops::Range<usize>) -> (f32, 
             let px = bounds.x + x as f32;
             let py = bounds.y + y as f32;
             let tab = app.active_tab_session().expect("Markdown tab should be active");
-            if let Some(Some(EditHitTarget::TextCaret { byte_offset, .. })) =
-                tab.hit_test_edit_target(px, py, bounds.x, bounds.y)
+            if let ui::plugin::EditHitResult::Hit(EditHitTarget::TextCaret {
+                byte_offset, ..
+            }) = tab.hit_test_edit_target(px, py, bounds.x, bounds.y)
             {
                 observed_offsets.insert(byte_offset);
                 if target.contains(&byte_offset) {

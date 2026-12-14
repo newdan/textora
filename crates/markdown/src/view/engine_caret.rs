@@ -27,7 +27,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
     /// 调用方加 plugin_render_bounds().origin 即得窗口像素坐标。
     pub fn cursor_screen_pos(&self) -> Option<(f32, f32, f32, f32)> {
         let ctx = self.edit_ctx.as_ref()?;
-        self.cursor_screen_pos_for_byte(ctx.cursor_byte)
+        self.cursor_screen_pos_for_layout_byte(ctx.cursor_byte)
     }
 
     pub(in crate::view) fn grapheme_x_for_line(
@@ -71,7 +71,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
         }
     }
 
-    pub(in crate::view) fn cursor_screen_pos_for_byte(
+    pub(in crate::view) fn cursor_screen_pos_for_layout_byte(
         &self,
         cursor_byte: usize,
     ) -> Option<(f32, f32, f32, f32)> {
@@ -262,7 +262,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
             .as_ref()?
             .virtual_position_for_source(SourceByte::new(ctx.cursor_byte), preedit_cursor_grapheme);
         let Some(virtual_position) = virtual_position else {
-            let (x, y, width, height) = self.cursor_screen_pos_for_byte(ctx.cursor_byte)?;
+            let (x, y, width, height) = self.cursor_screen_pos_for_layout_byte(ctx.cursor_byte)?;
             return Some((
                 x + self.standalone_preedit_cursor_advance.unwrap_or_default(),
                 y,
@@ -304,7 +304,8 @@ impl<S: BlockSource> BlockViewLayout<S> {
         {
             return None;
         }
-        let (x, cursor_y, _, cursor_height) = self.cursor_screen_pos_for_byte(ctx.cursor_byte)?;
+        let (x, cursor_y, _, cursor_height) =
+            self.cursor_screen_pos_for_layout_byte(ctx.cursor_byte)?;
         Some(StandalonePreeditRenderData {
             text: preedit_text,
             cursor: ctx.preedit_cursor,
@@ -386,11 +387,24 @@ impl<S: BlockSource> BlockViewEngine<S> {
         self.displayed_layout().cursor_screen_pos()
     }
 
+    /// 当前插入点使用输入法候选位置，其他位置从正文映射到正在显示的布局。
+    pub(super) fn cursor_rect_for_source_byte(
+        &self,
+        source_byte: usize,
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.document_layout
+            .edit_ctx
+            .as_ref()
+            .filter(|ctx| ctx.cursor_byte == source_byte)
+            .and_then(|_| self.visual_cursor_screen_pos())
+            .or_else(|| self.cursor_screen_pos_for_byte(source_byte))
+    }
+
     pub(in crate::view) fn cursor_screen_pos_for_byte(
         &self,
         source_byte: usize,
     ) -> Option<(f32, f32, f32, f32)> {
-        self.displayed_layout().cursor_screen_pos_for_byte(self.preview_byte(source_byte))
+        self.displayed_layout().cursor_screen_pos_for_layout_byte(self.preedit_byte(source_byte))
     }
 
     pub(in crate::view) fn visual_cursor_screen_pos(&self) -> Option<(f32, f32, f32, f32)> {

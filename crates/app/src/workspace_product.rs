@@ -239,20 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn deleted_file_callers_use_the_product_adapter_directly() {
-        let lifecycle_source = include_str!("app_lifecycle.rs");
-        let app_tab_source = include_str!("app_tab.rs");
-        let external_change_test_source = include_str!("external_change_tests.rs");
-
-        assert!(lifecycle_source.contains("detach_deleted_editor_document"));
-        assert!(!lifecycle_source.contains(".detach_after_deletion("));
-        assert!(app_tab_source.contains("editor_runtime.detach_document"));
-
-        assert!(external_change_test_source.contains("workspace_product::detach_deleted_document"));
-        assert!(!external_change_test_source.contains(".detach_after_deletion("));
-    }
-
-    #[test]
     fn workspace_source_has_no_product_dependencies() {
         let workspace_source = include_str!("../../appkit-shell/src/editor_tab_set.rs");
         for forbidden in [

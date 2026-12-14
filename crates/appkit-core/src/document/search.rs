@@ -27,7 +27,7 @@ pub fn find_literal_matches(
     } else {
         simd_search::find_all_case_insensitive_ascii
     };
-    let buffer = document.tb();
+    let buffer = document.text_buffer();
     let before_gap = buffer.read_forward(0);
     let after_gap = buffer.read_forward(before_gap.len());
     let mut matches = scan(needle, before_gap);

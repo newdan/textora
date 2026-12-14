@@ -76,7 +76,7 @@ fn home_visual_line_bounds(
 fn visual_line_indent_offset(dv: &DocumentModel, vl_start: usize, vl_end: usize) -> usize {
     let mut off = vl_start;
     while off < vl_end {
-        let chunk = dv.tb.read_forward(off);
+        let chunk = dv.text_buffer().read_forward(off);
         if chunk.is_empty() {
             break;
         }
@@ -267,7 +267,7 @@ fn execute_edit_command_with_presentation(
                     if is_last_vl_of_doc {
                         // Last visual line of doc: use newline check (existing logic)
                         let last_byte =
-                            dv.tb.read_forward(vl_end - 1).first().copied().unwrap_or(0);
+                            dv.text_buffer().read_forward(vl_end - 1).first().copied().unwrap_or(0);
                         if last_byte == b'\n' || last_byte == b'\r' { vl_end - 1 } else { vl_end }
                     } else {
                         // Non-last VL: go to vl_end (after last char).
@@ -358,32 +358,22 @@ fn execute_edit_command_with_presentation(
             dv.select_all();
             true
         }
-        EditCommand::PageUp => {
-            let vpos = dv.tb.cursor_visual_pos();
-            let new_row = (vpos.row as isize - page_step_rows as isize).max(0) as usize;
-            dv.tb.cursor_move_to_visual(textora_core::types::VisualPoint {
-                column: vpos.column,
-                row: new_row,
-            });
-            dv.sync_cursor();
-            true
-        }
-        EditCommand::PageDown => {
-            let vpos = dv.tb.cursor_visual_pos();
-            let new_row = (vpos.row as isize + page_step_rows as isize).max(0) as usize;
-            dv.tb.cursor_move_to_visual(textora_core::types::VisualPoint {
-                column: vpos.column,
-                row: new_row,
-            });
-            dv.sync_cursor();
+        EditCommand::PageUp | EditCommand::PageDown => {
+            let position = dv.text_buffer().cursor_visual_pos();
+            let row = if matches!(cmd, EditCommand::PageUp) {
+                position.row.saturating_sub(page_step_rows)
+            } else {
+                position.row.saturating_add(page_step_rows)
+            };
+            dv.cursor_move_to_visual(textora_core::types::VisualPoint { row, ..position });
             true
         }
         EditCommand::Tab => {
             if dv.has_selection() {
                 dv.delete_selection();
             }
-            let tab_size = dv.tb.tab_size() as usize;
-            if dv.tb.indent_with_tabs() {
+            let tab_size = dv.text_buffer().tab_size() as usize;
+            if dv.text_buffer().indent_with_tabs() {
                 dv.insert_at_cursor(b"\t");
             } else {
                 // tab_size is clamped to 1..=8 by TextBuffer
@@ -462,7 +452,7 @@ fn execute_edit_command_with_presentation(
                 let target = if vl_end > 0 {
                     if is_last_vl_of_doc {
                         let last_byte =
-                            dv.tb.read_forward(vl_end - 1).first().copied().unwrap_or(0);
+                            dv.text_buffer().read_forward(vl_end - 1).first().copied().unwrap_or(0);
                         if last_byte == b'\n' || last_byte == b'\r' { vl_end - 1 } else { vl_end }
                     } else {
                         // Non-last VL: go to vl_end. Rendering uses

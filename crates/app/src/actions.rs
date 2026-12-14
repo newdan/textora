@@ -31,7 +31,8 @@ pub(crate) enum AppAction {
     // ------------------------------------------------------------------------
     /// Execute one or more application commands (like open, save, zoom, close tab).
     ExecuteAppCommands(Vec<AppCommand>),
-    /// Forward key to active plugin. If not handled, execute fallback command.
+    ApplyEditIntent(ui::plugin::EditIntent),
+    ExecuteSemanticEdit(ui::plugin::SemanticEditCommand),
     /// Open the context menu for a specific tab.
     OpenPopupMenu(PopupMenu),
     /// Execute an action selected from the context menu.

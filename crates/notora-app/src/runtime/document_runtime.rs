@@ -139,10 +139,23 @@ impl DocumentOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveAsPhase {
+    AwaitingDisk,
+    AwaitingCanonicalPath,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingExternalSaveAs {
-    pub(super) external_file_id: ExternalFileId,
-    pub(super) content_revision: u64,
+    external_file_id: ExternalFileId,
+    content_revision: u64,
+    phase: SaveAsPhase,
+}
+
+impl PendingExternalSaveAs {
+    pub(super) fn new(external_file_id: ExternalFileId, content_revision: u64) -> Self {
+        Self { external_file_id, content_revision, phase: SaveAsPhase::AwaitingDisk }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -910,8 +923,7 @@ impl DocumentRuntime {
             Ok(prepared) => prepared,
             Err(error) => return (false, DocumentOutcome::failure(error.to_string())),
         };
-        let pending =
-            PendingExternalSaveAs { external_file_id, content_revision: prepared.content_revision };
+        let pending = PendingExternalSaveAs::new(external_file_id, prepared.content_revision);
         if let Err(message) =
             self.start_pending_operation(tab_id, PendingTabOperation::ExternalSaveAs(pending))
         {
@@ -930,17 +942,22 @@ impl DocumentRuntime {
         saved_path: Option<std::path::PathBuf>,
     ) -> Option<DocumentCommand> {
         let PendingTabOperation::ExternalSaveAs(pending) =
-            self.pending_operation(request.tab_id)?
+            &mut self.tab_workflows.get_mut(&request.tab_id)?.operation
         else {
             return None;
         };
-        if pending.content_revision != request.content_revision {
+        if pending.phase != SaveAsPhase::AwaitingDisk
+            || pending.content_revision != request.content_revision
+        {
             return None;
         }
         let Some(saved_path) = saved_path else {
+            let id = pending.external_file_id;
             self.clear_pending_operation(request.tab_id);
+            self.cancel_external_file_close_after_save(id);
             return None;
         };
+        pending.phase = SaveAsPhase::AwaitingCanonicalPath;
         Some(DocumentCommand::CanonicalizeExternalSaveAs {
             tab_id: request.tab_id,
             external_file_id: pending.external_file_id,
@@ -960,12 +977,17 @@ impl DocumentRuntime {
         else {
             return DocumentOutcome::default();
         };
-        if pending.external_file_id != external_file_id
+        if pending.phase != SaveAsPhase::AwaitingCanonicalPath
+            || pending.external_file_id != external_file_id
             || pending.content_revision != content_revision
         {
             return DocumentOutcome::default();
         }
         self.clear_pending_operation(tab_id);
+        // 文件路径仍需更新，保存后产生的新编辑必须留在当前标签。
+        if result.is_err() || !self.is_saved_revision(tab_id, content_revision) {
+            self.cancel_external_file_close_after_save(external_file_id);
+        }
         match result {
             Ok(canonical_path) => DocumentOutcome {
                 commands: vec![DocumentCommand::ApplyExternalSaveAs {
@@ -1483,7 +1505,7 @@ impl DocumentRuntime {
             .collect()
     }
 
-    pub(super) fn is_current_save(&self, tab_id: TabId, content_revision: u64) -> bool {
+    pub(super) fn is_saved_revision(&self, tab_id: TabId, content_revision: u64) -> bool {
         self.editor_runtime
             .document_summary(tab_id)
             .is_some_and(|summary| !summary.dirty && summary.content_revision == content_revision)
@@ -1521,7 +1543,7 @@ impl DocumentRuntime {
     ) {
         match self.take_completed_save_operation(request) {
             PendingTabOperation::AfterSave { action, content_revision } => {
-                if self.is_current_save(request.tab_id, content_revision) {
+                if self.is_saved_revision(request.tab_id, content_revision) {
                     outcome.commands.push(action.command());
                 } else {
                     action.stale(outcome);
@@ -1793,6 +1815,152 @@ mod tests {
             })
             .expect("提交真实落盘任务");
         receiver.recv_timeout(Duration::from_secs(2)).expect("等待持久化完成");
+    }
+
+    #[test]
+    fn save_as_promotes_the_path_but_keeps_edits_made_before_completion() {
+        let mut app = app();
+        let directory = tempfile::tempdir().expect("创建另存为目录");
+        let path = directory.path().join("draft.md");
+        let (identity, tab_id) =
+            crate::runtime::tests::install_registered_untitled_external(&mut app);
+        let DocumentIdentity::ExternalFile(external_file_id) = identity else {
+            panic!("需要外部文件")
+        };
+        let documents = &mut app.document_runtime;
+        let prepared = documents.editor_mut().prepare_save_as(tab_id, &path).expect("准备另存为");
+        let revision = prepared.content_revision;
+        documents
+            .start_pending_operation(
+                tab_id,
+                PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs::new(
+                    external_file_id,
+                    revision,
+                )),
+            )
+            .expect("登记另存为");
+        documents.request_external_file_close_after_save(external_file_id);
+        finish_save(documents, prepared);
+        let _ = documents
+            .editor_mut()
+            .commit_text(crate::runtime::tests::active_editor_input_context(), "后续输入".into());
+        let outcomes = documents.drain_save_completions();
+        assert!(
+            outcomes[0].commands.iter().any(|command| matches!(command,
+            DocumentCommand::CanonicalizeExternalSaveAs { saved_path, .. } if saved_path == &path))
+        );
+        let canonical = CanonicalExternalPath::canonicalize(&path).expect("新路径存在");
+        let outcome = documents.complete_external_save_as_canonicalization(
+            tab_id,
+            external_file_id,
+            revision,
+            Ok(canonical),
+        );
+        assert!(matches!(
+            outcome.commands.as_slice(),
+            [DocumentCommand::ApplyExternalSaveAs { .. }]
+        ));
+        assert!(!documents.external_file_close_is_pending(external_file_id));
+        app.apply_document_outcome(outcome);
+        assert_eq!(app.document_tab_for(identity), Some(tab_id));
+        let editor = app.document_runtime.editor();
+        assert!(editor.document_summary(tab_id).expect("保留标签").dirty);
+        assert_eq!(editor.tab_session(tab_id).expect("标签").document().full_text(), "后续输入");
+        assert_eq!(fs::read_to_string(path).expect("读取保存的快照"), "");
+    }
+
+    #[test]
+    fn stale_save_rejects_trash_and_move_but_retries_title() {
+        use crate::action::NotoraAction;
+        let mut app = app();
+        let (identity, tab_id) = install_registered_note(&mut app, "note.md", "原文");
+        let DocumentIdentity::Note(note_id) = identity else { panic!("需要笔记") };
+        let documents = &mut app.document_runtime;
+        let content_revision =
+            documents.editor().document_summary(tab_id).expect("已打开").content_revision;
+        assert!(documents.is_saved_revision(tab_id, content_revision));
+        let _ = documents
+            .editor_mut()
+            .commit_text(crate::runtime::tests::active_editor_input_context(), "新".into());
+        let mut resume = |action| {
+            documents
+                .start_pending_operation(
+                    tab_id,
+                    PendingTabOperation::AfterSave { action, content_revision },
+                )
+                .expect("登记保存后操作");
+            let mut outcome = DocumentOutcome::default();
+            documents.resume_pending_after_save(
+                AutoSaveRequest { tab_id, content_revision },
+                &mut outcome,
+            );
+            assert!(documents.pending_operation(tab_id).is_none());
+            outcome
+        };
+        let trash = resume(AfterSave::MoveToTrash(note_id));
+        assert!(trash.commands.is_empty());
+        assert!(matches!(trash.actions.as_slice(), [NotoraAction::TrashOperationFailed(_)]));
+        let relocate = resume(AfterSave::Move(MoveNoteRequest {
+            note_id,
+            target_directory: "archive".into(),
+        }));
+        assert!(relocate.commands.is_empty());
+        assert!(matches!(relocate.actions.as_slice(), [NotoraAction::NoteCommandFailed(_)]));
+        let title = resume(AfterSave::UpdateTitle(UpdateNoteTitleRequest {
+            note_id,
+            expected_title_revision: 0,
+            title: "新标题".into(),
+        }));
+        assert!(matches!(title.commands.as_slice(), [DocumentCommand::RetryTitleUpdate(_)]));
+    }
+
+    #[test]
+    fn save_as_accepts_one_path_result_and_cancels_close_on_failure() {
+        let mut app = app();
+        let (identity, tab_id) =
+            crate::runtime::tests::install_registered_untitled_external(&mut app);
+        let DocumentIdentity::ExternalFile(external_file_id) = identity else {
+            panic!("需要外部文件")
+        };
+        let documents = &mut app.document_runtime;
+        let content_revision =
+            documents.editor().document_summary(tab_id).expect("已打开").content_revision;
+        let request = AutoSaveRequest { tab_id, content_revision };
+        documents
+            .start_pending_operation(
+                tab_id,
+                PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs::new(
+                    external_file_id,
+                    content_revision,
+                )),
+            )
+            .expect("登记另存为");
+        documents.request_external_file_close_after_save(external_file_id);
+        let saved = Some(PathBuf::from("saved.md"));
+        assert!(matches!(
+            documents.complete_pending_external_save_as(request, saved.clone()),
+            Some(DocumentCommand::CanonicalizeExternalSaveAs { .. })
+        ));
+        assert!(documents.complete_pending_external_save_as(request, saved).is_none());
+        let failure = documents.complete_external_save_as_canonicalization(
+            tab_id,
+            external_file_id,
+            content_revision,
+            Err("路径错误".into()),
+        );
+        assert!(matches!(
+            failure.actions.as_slice(),
+            [crate::action::NotoraAction::NoteCommandFailed(_)]
+        ));
+        assert!(!documents.external_file_close_is_pending(external_file_id));
+        let duplicate = documents.complete_external_save_as_canonicalization(
+            tab_id,
+            external_file_id,
+            content_revision,
+            Err("重复结果".into()),
+        );
+        assert!(duplicate.actions.is_empty());
+        assert!(duplicate.commands.is_empty());
     }
 
     #[test]

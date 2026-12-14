@@ -467,7 +467,7 @@ fn synchronize_plugin_document(
     }
     let byte_offset = tab.document.cursor_offset().to_usize();
     tab.set_cursor_byte(byte_offset);
-    let affinity = tab.document.tb().cursor_affinity();
+    let affinity = tab.document.text_buffer().cursor_affinity();
     tab.set_visual_caret(ui::plugin::VisualCaretPosition { byte_offset, affinity });
     tab.set_preedit(preedit.0, preedit.1);
 }
@@ -745,7 +745,7 @@ fn text_search_vertices(
     }
     if !search.panel_visible
         || search.matches.is_empty()
-        || search.is_stale(tab.document.tb.gap_buffer().generation())
+        || search.is_stale(tab.document.generation())
     {
         return Vec::new();
     }
@@ -831,10 +831,7 @@ mod tests {
         }];
         runtime.presentation.search_state.query = "中文".to_owned();
         runtime.presentation.search_state.panel_visible = true;
-        runtime
-            .presentation
-            .search_state
-            .update_matches(vec![0..6, 7..13], document.tb.gap_buffer().generation());
+        runtime.presentation.search_state.update_matches(vec![0..6, 7..13], document.generation());
         let mut ids = appkit_core::tab_set::types::TabIdAllocator::new();
         let tab_id = ids.allocate();
         let theme = ui::Theme::resolve_builtin(ui::ThemeMode::Dark, winit::window::Theme::Dark);

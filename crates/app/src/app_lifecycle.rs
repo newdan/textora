@@ -13,7 +13,6 @@ use appkit_shell::editor_runtime::PreeditUpdate;
 use appkit_shell::editor_runtime::input_latency::InputEventKind;
 use appkit_shell::frame_pacer::{FrameRequest, WindowFramePacer};
 use appkit_shell::window_input::scroll_delta_pixels;
-pub(crate) use appkit_shell::window_input::winit_key_to_keycode;
 use appkit_shell::{DesktopAppDelegate, DesktopFrames};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -193,7 +192,7 @@ fn inspector_panel_should_receive_keyboard(
         return false;
     }
 
-    // The global Cmd+Shift+P shortcut is handled explicitly by events::handle_keyboard.
+    // The global Cmd+Shift+P shortcut is handled explicitly by events::route_keyboard.
     if sup && shift && matches!(logical_key.to_text(), Some("p" | "P")) {
         return false;
     }
@@ -275,6 +274,46 @@ fn route_modal_wheel_delta(
 }
 
 impl App {
+    fn route_focused_key(
+        &mut self,
+        key: &Key,
+        code: Option<KeyCode>,
+        modifiers: Modifiers,
+    ) -> Option<FocusedWidgetInputRoute> {
+        let dpi = self.editor_runtime.scale_factor() as f32;
+        if inspector_panel_should_receive_keyboard(
+            &self.ui_shell,
+            key,
+            modifiers.cmd,
+            modifiers.shift,
+            modifiers.alt,
+            modifiers.ctrl,
+        ) {
+            return route_inspector_panel_keyboard_input(
+                &mut self.ui_shell,
+                code,
+                modifiers,
+                self.editor_runtime.theme(),
+                dpi,
+            );
+        }
+        if !self.ui_shell.search_bar_has_keyboard_focus()
+            || is_search_bar_whitelist(key, modifiers.cmd, modifiers.shift, modifiers.alt)
+        {
+            return None;
+        }
+        let action = code.and_then(|code| {
+            self.ui_shell.forward_key(code, modifiers, self.editor_runtime.theme(), dpi)
+        });
+        Some(match action {
+            Some(WidgetAction::SearchBar(action)) => {
+                FocusedWidgetInputRoute::Dispatch(AppAction::SearchBarAction(action))
+            }
+            Some(_) => FocusedWidgetInputRoute::Redraw,
+            None => FocusedWidgetInputRoute::Consumed,
+        })
+    }
+
     fn open_external_content_tab(
         &mut self,
         path: &Path,
@@ -1112,60 +1151,18 @@ impl DesktopAppDelegate for App {
             return;
         }
 
-        let input_modifiers = self.editor_runtime.input_modifiers();
-        let sup = input_modifiers.super_key();
-        let shift = input_modifiers.shift_key();
-        let alt = input_modifiers.alt_key();
-        let ctrl = input_modifiers.control_key();
-        if inspector_panel_should_receive_keyboard(
-            &self.ui_shell,
-            &event.logical_key,
-            sup,
-            shift,
-            alt,
-            ctrl,
-        ) {
-            let dpi = self.editor_runtime.scale_factor() as f32;
-            if let Some(route) = route_inspector_panel_keyboard_input(
-                &mut self.ui_shell,
-                key_code,
-                modifiers,
-                self.editor_runtime.theme(),
-                dpi,
-            ) {
-                match route {
-                    FocusedWidgetInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
-                    FocusedWidgetInputRoute::Redraw => self.platform.schedule_redraw(),
-                    FocusedWidgetInputRoute::Consumed => {}
-                }
-                return;
+        if let Some(route) = self.route_focused_key(&event.logical_key, key_code, modifiers) {
+            match route {
+                FocusedWidgetInputRoute::Dispatch(action) => self.dispatch(action, event_loop),
+                FocusedWidgetInputRoute::Redraw => self.platform.schedule_redraw(),
+                FocusedWidgetInputRoute::Consumed => {}
             }
-        }
-
-        // ── Search bar keyboard focus routing ──
-        // When search bar has keyboard focus, route keys directly to it.
-        // Whitelisted shortcuts still go through key_to_app_command → handle_command.
-        if self.ui_shell.search_bar_has_keyboard_focus()
-            && !is_search_bar_whitelist(&event.logical_key, sup, shift, alt)
-        {
-            if let Some(kc) = key_code {
-                let dpi = self.editor_runtime.scale_factor() as f32;
-                if let Some(action) =
-                    self.ui_shell.forward_key(kc, modifiers, self.editor_runtime.theme(), dpi)
-                {
-                    if let WidgetAction::SearchBar(ref sa) = action {
-                        let effect = self.dispatch_search_action(sa.clone());
-                        self.apply_effect(effect);
-                    } else {
-                        self.platform.schedule_redraw();
-                    }
-                }
-            }
-            return; // consumed by search bar
+            return;
         }
         let before = entered_at.and_then(|_| self.editor_revision_for_input());
-        let actions = crate::events::handle_keyboard(self, &event);
-        for action in actions {
+        if let Some(action) =
+            crate::events::route_keyboard(self, &event.logical_key, event.physical_key, key_code)
+        {
             self.dispatch(action, event_loop);
         }
         self.log_input(entered_at, self.changed_input(before, InputEventKind::Key));
@@ -1292,6 +1289,14 @@ impl DesktopAppDelegate for App {
 }
 
 #[cfg(test)]
+fn lifecycle_production_source() -> &'static str {
+    include_str!("app_lifecycle.rs")
+        .split_once("\n#[cfg(test)]\nmod ")
+        .expect("生命周期模块应包含独立的测试模块")
+        .0
+}
+
+#[cfg(test)]
 mod file_safety_race_tests {
     use crate::app_test_session::AppTestSession;
     use crate::document_fixture::DocumentFixture;
@@ -1302,12 +1307,134 @@ mod file_safety_race_tests {
     use std::time::Instant;
 
     #[test]
-    fn external_reload_uses_the_shared_document_model() {
-        let lifecycle = include_str!("app_lifecycle.rs");
-        let (production, _) = lifecycle
-            .split_once("#[cfg(test)]\nmod file_safety_race_tests")
-            .expect("the lifecycle source includes the file safety tests");
-        assert!(!production.contains("DocumentView"));
+    fn deleting_an_inactive_file_preserves_its_draft_without_changing_focus() {
+        let home = tempfile::tempdir().expect("创建隔离工作区");
+        let path = home.path().join("notes.md");
+        fs::write(&path, "original").expect("创建将被删除的文件");
+        let mut app = crate::App::new_with_test_home(home.path());
+        let _ = app.open_file(&path).expect("加载文件");
+        let id = app.active_tab_id().expect("打开的文件处于活动状态");
+        let revision = {
+            let mut tab = app.tab_session_mut(id).expect("打开的文档存在");
+            let document = tab.document_mut();
+            document.set_selection(None, 0);
+            document.insert_at_cursor(b"local ");
+            document.content_revision()
+        };
+        let _ = app.new_untitled_doc();
+        let active = app.active_tab_id().expect("新标签已激活");
+        assert_ne!(active, id);
+        fs::remove_file(&path).expect("模拟外部删除");
+
+        app.apply_file_safety_outcome(
+            id,
+            path.clone(),
+            true,
+            revision,
+            Ok(FileSafetyOutcome::Deleted),
+        );
+
+        assert_eq!(app.active_tab_id(), Some(active));
+        assert_eq!(app.editor_tab_id_for_path(&path), None);
+        let tab = app.tab_session(id).expect("原标签成为可恢复的草稿");
+        let document = tab.document();
+        assert_eq!(document.full_text(), "local original");
+        assert!(document.dirty);
+        assert!(document.file_path.is_none() && document.disk_revision.is_none());
+        assert!(document.dirty_snapshot_id.is_some());
+        assert_eq!(app.editor_save_context(id).expect("可另存草稿").title, "恢复：notes.md");
+        assert!(matches!(app.workspace_services.file_safety_notices(),
+            [appkit_core::file_safety::FileSafetyNotice::DocumentDetachedAfterDeletion { original }] if original == &path));
+    }
+
+    fn submit_close_snapshot(
+        app: &mut crate::App,
+        prepared: appkit_shell::editor_runtime::PreparedDocumentSave,
+    ) -> std::sync::mpsc::Receiver<appkit_shell::ShellEvent> {
+        let id = prepared.tab_id;
+        // 无窗口测试通过通道接收工作线程发出的唤醒，仍由产品事件入口处理完成结果。
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.editor_runtime
+            .submit_save(prepared, move || {
+                sender
+                    .send(appkit_shell::ShellEvent::SaveResultsReady)
+                    .expect("等待保存的接收端仍在");
+            })
+            .expect("后台保存任务应入队");
+        app.workspace_services.await_tab_close_after_save(id);
+        receiver
+    }
+
+    #[test]
+    fn save_completion_closes_only_the_unchanged_draft_and_is_consumed_once() {
+        for edit_after_snapshot in [false, true] {
+            let home = tempfile::tempdir().expect("创建保存测试目录");
+            let path = home.path().join("save.txt");
+            fs::write(&path, "original").expect("创建待保存文件");
+            let mut app = crate::App::new_with_test_home(home.path());
+            let _ = app.open_file(&path).expect("打开待保存文件");
+            let id = app.active_tab_id().expect("打开的标签已激活");
+            app.tab_session_mut(id)
+                .expect("访问文档")
+                .document_mut()
+                .replace_range(0.."original".len(), "saved");
+            let prepared = app.editor_runtime.prepare_save(id).expect("准备待关闭文档的保存快照");
+            let expected_contents = prepared.serialized_contents.clone();
+            let receiver = submit_close_snapshot(&mut app, prepared);
+            if edit_after_snapshot {
+                app.tab_session_mut(id)
+                    .expect("等待保存时标签仍打开")
+                    .document_mut()
+                    .replace_range(0.."saved".len(), "new edits");
+            }
+            let event = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("保存工作线程唤醒应用");
+            assert_eq!(fs::read(&path).expect("读取落盘快照"), expected_contents);
+            assert!(app.tab_session(id).expect("处理结果前不能关闭").document().dirty);
+            assert!(!app.handle_user_event(event));
+            assert!(!app.workspace_services.has_pending_tab_closes());
+            if edit_after_snapshot {
+                let tab = app.tab_session(id).expect("不能关闭有新编辑的文档");
+                assert_eq!(tab.document().full_text(), "new edits");
+                assert!(tab.document().dirty);
+            } else {
+                assert!(app.tab_session(id).is_none());
+                assert!(app.tab_runtime(id).is_none());
+                assert!(app.product.native_menu().is_some(), "关闭后重建最近文件菜单");
+            }
+            app.platform.clear_redraw();
+            assert!(!app.handle_user_event(appkit_shell::ShellEvent::SaveResultsReady));
+            assert!(!app.platform.redraw_pending());
+        }
+    }
+
+    #[test]
+    fn save_conflict_cancels_pending_close_and_quit_without_losing_either_version() {
+        let home = tempfile::tempdir().expect("创建隔离工作区");
+        let path = home.path().join("conflict.txt");
+        fs::write(&path, "base").expect("建立保存基线");
+        let mut app = crate::App::new_with_test_home(home.path());
+        let _ = app.open_file(&path).expect("打开文件");
+        let id = app.active_tab_id().expect("活动文档存在");
+        app.tab_session_mut(id)
+            .expect("取得当前文档")
+            .document_mut()
+            .replace_range(0.."base".len(), "local");
+        let prepared = app.editor_runtime.prepare_save(id).expect("按原磁盘版本准备快照");
+        fs::write(&path, "external").expect("模拟外部程序写入");
+        app.workspace_services.set_quit_after_save(true);
+        let receiver = submit_close_snapshot(&mut app, prepared);
+        let event =
+            receiver.recv_timeout(std::time::Duration::from_secs(5)).expect("保存失败也应唤醒应用");
+
+        assert!(!app.handle_user_event(event));
+        assert!(!app.workspace_services.has_pending_tab_closes());
+        assert!(!app.workspace_services.quit_after_save());
+        let tab = app.tab_session(id).expect("冲突不能关闭标签");
+        assert!(tab.document().dirty);
+        assert_eq!(tab.document().full_text(), "local");
+        assert_eq!(fs::read_to_string(&path).expect("读取外部版本"), "external");
     }
 
     #[test]
@@ -1449,7 +1576,7 @@ mod file_safety_race_tests {
         assert!(effect.persist_workspace);
         assert_eq!(active.document().file_path.as_ref(), Some(&path));
         assert_eq!(active.document().full_text(), "# Shared");
-        assert_eq!(active.plugin_name(), ui::plugin::PLUGIN_MARKDOWN_EDITOR);
+        assert_eq!(active.plugin_name(), crate::app_test_session::EXPECTED_MARKDOWN_PLUGIN);
         assert_eq!(
             app.editor_tab_ids_in_order().into_iter().collect::<std::collections::HashSet<_>>(),
             app.editor_runtime_tab_ids()
@@ -1535,79 +1662,7 @@ mod file_safety_race_tests {
 mod tests {
     use super::*;
     use crate::app_test_session::AppTestSession;
-
-    fn has_direct_sync_controller_field_access(compact_source: &str) -> bool {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        compact_source.match_indices(&sync_controller_field).any(|(index, _)| {
-            let suffix = &compact_source[index + sync_controller_field.len()..];
-            !suffix.starts_with("()") && !suffix.starts_with("_mut()")
-        })
-    }
-
-    #[test]
-    fn lifecycle_routes_sync_controller_access_through_app_accessors() {
-        let production_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
-        let compact_production_source = production_source.split_whitespace().collect::<String>();
-
-        assert!(
-            !has_direct_sync_controller_field_access(&compact_production_source),
-            "application lifecycle must use App sync-controller accessors"
-        );
-    }
-
-    #[test]
-    fn sync_controller_boundary_rejects_fields_without_rejecting_accessors() {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        assert!(has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}.as_ref()"
-        )));
-        assert!(has_direct_sync_controller_field_access(&format!("{sync_controller_field}=None;")));
-        assert!(!has_direct_sync_controller_field_access(&format!("{sync_controller_field}()")));
-        assert!(!has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}_mut()"
-        )));
-    }
-
-    fn has_direct_native_menu_field_access(compact_source: &str) -> bool {
-        let native_menu_field = ["self.native_", "menu"].concat();
-
-        compact_source.match_indices(&native_menu_field).any(|(index, _)| {
-            let suffix = &compact_source[index + native_menu_field.len()..];
-            !suffix.starts_with("()")
-        })
-    }
-
-    #[test]
-    fn lifecycle_routes_native_menu_access_through_app_accessors() {
-        let production_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
-        let compact_production_source = production_source.split_whitespace().collect::<String>();
-
-        assert!(
-            !has_direct_native_menu_field_access(&compact_production_source),
-            "application lifecycle must use App native-menu accessors"
-        );
-    }
-
-    #[test]
-    fn native_menu_boundary_rejects_fields_without_rejecting_accessors() {
-        let native_menu_field = ["self.native_", "menu"].concat();
-
-        assert!(has_direct_native_menu_field_access(&format!("{native_menu_field}.as_ref()")));
-        assert!(has_direct_native_menu_field_access(&format!("{native_menu_field}=None;")));
-        assert!(has_direct_native_menu_field_access(&native_menu_field));
-        assert!(!has_direct_native_menu_field_access(&format!("{native_menu_field}()")));
-        assert!(!has_direct_native_menu_field_access(
-            "self.set_native_menu(NativeMenu::build_loading())"
-        ));
-    }
+    use appkit_shell::window_input::winit_key_to_keycode;
 
     #[test]
     fn empty_ime_preedit_defers_to_commit() {
@@ -1632,20 +1687,14 @@ mod tests {
 
     #[test]
     fn user_event_routes_background_service_startup() {
-        let production_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
+        let production_source = lifecycle_production_source();
         assert!(production_source.contains("AppEvent::StartBackgroundServices => {"));
         assert!(production_source.contains("self.start_background_services();"));
     }
 
     #[test]
     fn platform_accessibility_wraps_native_input_and_publishes_after_render() {
-        let production_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
+        let production_source = lifecycle_production_source();
         let shell = include_str!("../../appkit-shell/src/desktop_app.rs");
         let (_, route) = shell.split_once("fn route(").expect("shared event dispatcher");
         let (before_dispatch, _) =
@@ -1667,30 +1716,6 @@ mod tests {
         assert!(
             method("fn finish_presented_frame(").contains("self.publish_accessibility_tree();")
         );
-    }
-
-    #[test]
-    fn product_save_paths_use_async_runtime_protocol() {
-        let lifecycle_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
-        let command_source = include_str!("dispatch/commands.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("command production source should precede tests");
-        let tabs_source = include_str!("dispatch/tabs.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("tab command production source should precede tests");
-        let synchronous_save_call = [".", "save_as("].concat();
-
-        assert!(command_source.contains("submit_editor_save("));
-        assert!(tabs_source.contains("submit_editor_save_before_close("));
-        assert!(lifecycle_source.contains("drain_save_results("));
-        assert!(!command_source.contains(&synchronous_save_call));
-        assert!(!tabs_source.contains(&synchronous_save_call));
-        assert!(!lifecycle_source.contains(&synchronous_save_call));
     }
 
     #[test]
@@ -2546,12 +2571,77 @@ mod tests {
     }
 
     #[test]
+    fn focused_search_handles_text_backspace_and_enter_without_editing_the_document() {
+        let mut app = AppTestSession::with_plugin(
+            AppTestSession::document(vec!["原文".into()]),
+            crate::plugins::editor::EditorPlugin::new(),
+        );
+        app.active_tab_session_mut().expect("正文").search_state_mut().panel_visible = true;
+        app.ui_shell.set_search_input(ui::search_bar::SearchBarSnapshot {
+            visible: true,
+            ..Default::default()
+        });
+        let inputs = app.build_shell_inputs();
+        app.ui_shell.update_frame(
+            ui::core::Screen::new(800.0, 600.0),
+            app.editor_runtime.theme(),
+            &mut ui::core::measure::NoopMeasure,
+            &inputs,
+        );
+        app.ui_shell.focus_widget(ui::core::widget::ids::SEARCH_BAR);
+        for (key, expected) in [
+            (Key::Character("x".into()), "x"),
+            (Key::Named(NamedKey::Enter), "x"),
+            (Key::Named(NamedKey::Backspace), ""),
+        ] {
+            let code = winit_key_to_keycode(&key, key.to_text());
+            let Some(FocusedWidgetInputRoute::Dispatch(action)) =
+                app.route_focused_key(&key, code, Modifiers::NONE)
+            else {
+                panic!("搜索框应接收 {key:?}")
+            };
+            let _ = app.reduce_action(action, None);
+            let tab = app.active_tab_session().expect("正文");
+            assert_eq!(tab.search_state().query, expected);
+            assert!(tab.search_state().panel_visible);
+            assert_eq!(tab.document().full_text(), "原文");
+        }
+    }
+
+    #[test]
     fn search_focus_routes_delete_to_widget() {
         let mut app = AppTestSession::headless();
         app.ui_shell.focus_widget(ui::core::widget::ids::SEARCH_BAR);
 
         // This is a unit test that verifies `is_search_bar_whitelist` for Delete returns false
         assert!(!is_search_bar_whitelist(&Key::Named(NamedKey::Delete), false, false, false));
+    }
+
+    #[test]
+    fn shell_product_wake_opens_files_once_using_the_edition_routes() {
+        use ui::plugin::{PLUGIN_EDITOR, PLUGIN_MINDMAP};
+        for edition in [crate::Edition::Standard, crate::Edition::Lite] {
+            let home = tempfile::tempdir().expect("创建独立配置目录");
+            let path = home.path().join("map.mmap.md");
+            std::fs::write(&path, "# Root").expect("写入思维导图");
+            let mut app = crate::App::new_for_edition_with_test_home(home.path(), edition);
+            app.open_document_sender().send(vec![path.clone()]).expect("发送系统打开事件");
+            assert!(app.editor_is_empty());
+            assert!(!app.handle_user_event(appkit_shell::ShellEvent::ProductWake));
+            let id = app.active_tab_id().expect("共享事件应打开文件");
+            let expected = if cfg!(feature = "markdown") && edition == crate::Edition::Standard {
+                PLUGIN_MINDMAP
+            } else {
+                PLUGIN_EDITOR
+            };
+            assert_eq!(app.active_plugin_name(), Some(expected));
+            assert_eq!(app.editor_tab_id_for_path(&path), Some(id));
+            assert_eq!(app.tab_session(id).expect("文件已加载").document().full_text(), "# Root");
+            app.platform.clear_redraw();
+            assert!(!app.handle_user_event(appkit_shell::ShellEvent::ProductWake));
+            assert_eq!(app.editor_tab_ids_in_order(), [id]);
+            assert!(!app.platform.redraw_pending());
+        }
     }
 
     #[test]

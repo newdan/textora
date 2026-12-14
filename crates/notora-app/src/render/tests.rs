@@ -137,6 +137,95 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
 }
 
 #[test]
+fn product_overlays_cover_the_editor_and_suppress_hover_tooltips_until_dismissed() {
+    let directory = tempfile::tempdir().expect("创建隔离的渲染测试目录");
+    let paths = crate::NotoraPaths::from_config_directory(directory.path()).expect("创建配置路径");
+    let mut app = crate::NotoraApp::with_paths(paths).expect("创建无窗口的 Notora 应用");
+    let mut shell = NotoraShell::new();
+    let mut model = NotoraRenderModel::from_state(&NotoraState::default());
+    let layout = ShellLayout::compute(crate::shell::layout::ShellLayoutInput {
+        window_width_px: 1200.0,
+        window_height_px: 800.0,
+        dpi: 1.0,
+        navigation_width_logical: 220.0,
+        card_list_width_logical: 340.0,
+        navigation_pane_visibility: crate::NavigationPaneVisibility::Expanded,
+        compact_content: crate::CompactContent::CardList,
+        compact_navigation: crate::CompactNavigation::Hidden,
+        editor_property_row_visible: false,
+        editor_header_visible: false,
+    });
+    let hint = ui::tooltip::TooltipHint {
+        label: "创建文档".into(),
+        target_rect: Rect::new(372.0, 56.0, 24.0, 24.0),
+    };
+    shell.active_tooltip = Some(hint.clone());
+    for (settings, menu) in
+        [(false, false), (true, false), (false, true), (true, true), (false, false)]
+    {
+        model.show_settings_overlay = settings;
+        model.show_new_document_menu = menu;
+        let mut frame = app.editor_runtime_mut().begin_frame().expect("创建产品帧");
+        let (_, tooltip_rect) = frame.with_layout_context(|context| {
+            ui::tooltip::TooltipWidget::with_measure(
+                &hint,
+                layout.dpi,
+                layout.overlay_rect.w,
+                layout.overlay_rect.h,
+                context.measure,
+            )
+        });
+        shell.render(&mut frame, layout, &model).expect("绘制编辑器和覆盖层");
+        assert_product_overlays(
+            &mut frame,
+            layout,
+            shell.new_document_menu_rect,
+            tooltip_rect,
+            &model,
+        );
+    }
+}
+
+fn assert_product_overlays(
+    frame: &mut EditorFrame,
+    layout: ShellLayout,
+    menu_rect: Rect,
+    tooltip_rect: Rect,
+    model: &NotoraRenderModel,
+) {
+    let settings = model.show_settings_overlay;
+    let menu = model.show_new_document_menu;
+    frame.with_paint_context(|context| {
+        let commands = &context.list.cmds;
+        let surface = commands
+            .iter()
+            .position(|command| {
+                matches!(command,
+                    ui::DrawCmd::StrokeRect { rect, .. } if *rect == layout.content_surface_rect()
+                )
+            })
+            .expect("编辑区边框已绘制");
+        let fill = |bounds, expected_color| {
+            commands.iter().position(|command| matches!(command,
+            ui::DrawCmd::FillRect { rect, color, .. } if *rect == bounds && *color == expected_color
+        ))
+        };
+        let scrim = fill(layout.overlay_rect, context.theme.application_theme().modal_scrim);
+        let popup = fill(menu_rect, context.theme.palette.bg_elevated);
+        let tooltip = fill(tooltip_rect, context.theme.palette.bg_elevated);
+        assert_eq!(scrim.is_some(), settings);
+        assert_eq!(popup.is_some(), menu);
+        assert_eq!(tooltip.is_some(), !settings && !menu);
+        for index in [scrim, popup, tooltip].into_iter().flatten() {
+            assert!(index > surface, "覆盖层应位于编辑区边框上方");
+        }
+        if let (Some(scrim), Some(popup)) = (scrim, popup) {
+            assert!(popup > scrim, "新建菜单应在遮罩上方");
+        }
+    });
+}
+
+#[test]
 fn three_panes_share_rounded_surfaces_with_native_or_immersive_title_bar() {
     let config_directory = tempfile::tempdir().expect("surface test config should be created");
     let paths = crate::NotoraPaths::from_config_directory(config_directory.path())

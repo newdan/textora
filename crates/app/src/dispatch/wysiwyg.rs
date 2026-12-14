@@ -33,13 +33,6 @@ pub(crate) mod semantic_test_support {
     use std::rc::Rc;
     use ui::plugin::{EditHitTarget, ViewPlugin};
 
-    #[derive(Clone, Debug, Default)]
-    pub(crate) enum SemanticQueryResponse {
-        #[default]
-        Unsupported,
-        Target(Option<EditHitTarget>),
-    }
-
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) enum RecordedSyncMessage {
         Cursor(usize),
@@ -49,8 +42,8 @@ pub(crate) mod semantic_test_support {
 
     #[derive(Default)]
     pub(crate) struct SemanticPluginState {
-        pub(crate) move_target_response: SemanticQueryResponse,
-        pub(crate) hit_target_response: SemanticQueryResponse,
+        pub(crate) move_target_response: Option<EditHitTarget>,
+        pub(crate) hit_target_response: ui::plugin::EditHitResult,
         pub(crate) visual_move_result: Option<usize>,
         pub(crate) hit_test_byte_result: Option<usize>,
         pub(crate) cursor_screen_positions: Vec<(usize, f32)>,
@@ -111,13 +104,10 @@ pub(crate) mod semantic_test_support {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
+        ) -> ui::plugin::EditHitResult {
             let mut state = self.state.borrow_mut();
             state.queried_operations.push("hit_target");
-            match &state.hit_target_response {
-                SemanticQueryResponse::Unsupported => None,
-                SemanticQueryResponse::Target(target) => Some(target.clone()),
-            }
+            state.hit_target_response.clone()
         }
 
         fn move_edit_target(
@@ -128,10 +118,7 @@ pub(crate) mod semantic_test_support {
         ) -> Option<ui::plugin::EditHitTarget> {
             let mut state = self.state.borrow_mut();
             state.queried_operations.push("move_target");
-            match &state.move_target_response {
-                SemanticQueryResponse::Unsupported => None,
-                SemanticQueryResponse::Target(target) => target.clone(),
-            }
+            state.move_target_response.clone()
         }
 
         fn hit_test_caret(
@@ -222,6 +209,7 @@ pub(crate) mod semantic_test_support {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "markdown")]
     use crate::app::App;
     use crate::dispatch::editor::command_tests::execute_edit_command_v2;
     use crate::document_fixture::DocumentFixture;
@@ -391,16 +379,13 @@ mod semantic_target_tests {
     #[test]
     fn navigation_prefers_semantic_target_and_synchronizes_plugin_selection() {
         use crate::dispatch::wysiwyg::semantic_test_support::{
-            RecordedSyncMessage, SemanticPluginState, SemanticQueryResponse,
-            app_with_semantic_plugin,
+            RecordedSyncMessage, SemanticPluginState, app_with_semantic_plugin,
         };
         use std::cell::RefCell;
         use std::rc::Rc;
 
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            move_target_response: SemanticQueryResponse::Target(Some(
-                EditHitTarget::SourceObject { source_range: 1..5 },
-            )),
+            move_target_response: Some(EditHitTarget::SourceObject { source_range: 1..5 }),
             visual_move_result: Some(4),
             ..SemanticPluginState::default()
         }));
@@ -423,14 +408,13 @@ mod semantic_target_tests {
     #[test]
     fn navigation_falls_back_to_visual_move_when_semantic_target_is_absent() {
         use crate::dispatch::wysiwyg::semantic_test_support::{
-            RecordedSyncMessage, SemanticPluginState, SemanticQueryResponse,
-            app_with_semantic_plugin,
+            RecordedSyncMessage, SemanticPluginState, app_with_semantic_plugin,
         };
         use std::cell::RefCell;
         use std::rc::Rc;
 
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            move_target_response: SemanticQueryResponse::Target(None),
+            move_target_response: None,
             visual_move_result: Some(4),
             ..SemanticPluginState::default()
         }));
@@ -453,7 +437,7 @@ mod semantic_target_tests {
     #[test]
     fn first_vertical_move_seeds_preferred_x_from_resolved_target_geometry() {
         use crate::dispatch::wysiwyg::semantic_test_support::{
-            SemanticPluginState, SemanticQueryResponse, app_with_semantic_plugin,
+            SemanticPluginState, app_with_semantic_plugin,
         };
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -462,7 +446,7 @@ mod semantic_target_tests {
         const TARGET_X: f32 = 72.0;
 
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            move_target_response: SemanticQueryResponse::Target(None),
+            move_target_response: None,
             visual_move_result: Some(TARGET_BYTE),
             cursor_screen_positions: vec![(TARGET_BYTE, TARGET_X)],
             ..SemanticPluginState::default()

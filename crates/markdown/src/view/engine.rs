@@ -5,19 +5,6 @@ pub(in crate::view) enum LayoutMaterializationMode {
     ViewportOnly,
     ViewportWithCursorAnchor,
     FullFlatLines,
-    FullPrecise,
-}
-
-impl LayoutMaterializationMode {
-    fn from_flags(full_flat_lines: bool, full_layout: bool) -> Self {
-        if full_layout {
-            Self::FullPrecise
-        } else if full_flat_lines {
-            Self::FullFlatLines
-        } else {
-            Self::ViewportOnly
-        }
-    }
 }
 
 impl Default for BlockViewEngine {
@@ -63,7 +50,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             cached_dl: None,
             cached_dl_scroll_y: -1.0,
             cached_dl_viewport: (0.0, 0.0),
-            cached_vertices: None,
             cached_offset_x: 0.0,
             cached_offset_y: 0.0,
             base_font_family: ui::settings::platform_default_font_family().to_string(),
@@ -96,7 +82,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             self.dirty = EngineDirty::StyleChanged;
         }
         self.cached_dl = None;
-        self.cached_vertices = None;
     }
 
     /// Mark the engine cache as dirty (source changed). Full rebuild.
@@ -105,7 +90,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         self.dirty = EngineDirty::SourceChanged;
         self.sel.clear();
         self.cached_dl = None;
-        self.cached_vertices = None;
         self.standalone_preedit_cursor_advance = None;
     }
 
@@ -126,7 +110,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             self.dirty = EngineDirty::CursorMoved { old_byte, new_byte };
         }
         self.cached_dl = None;
-        self.cached_vertices = None;
         self.standalone_preedit_cursor_advance = None;
     }
 
@@ -154,7 +137,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
                 EngineDirty::CursorMoved { old_byte: Some(cursor_byte), new_byte: cursor_byte };
         }
         self.cached_dl = None;
-        self.cached_vertices = None;
         self.standalone_preedit_cursor_advance = None;
     }
 
@@ -280,11 +262,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             lazy.reuse_unchanged_blocks_from(previous_layout, self.scroll_y, viewport_h);
         }
         match mode {
-            LayoutMaterializationMode::FullPrecise => {
-                // Editing mode: materialize all blocks with full shaping.
-                lazy.ensure_all_blocks(style, viewport_w, shaper, Some(highlighter), doc_view);
-                lazy.build_flat_lines(doc_view);
-            }
             LayoutMaterializationMode::FullFlatLines => {
                 // Whole-document flat line mappings for selection/navigation,
                 // while keeping precise shaping scoped to the viewport.
@@ -334,7 +311,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         self.dirty = EngineDirty::Clean;
         self.collect_headings();
         self.cached_dl = None;
-        self.cached_vertices = None;
     }
 
     // ── Precision pass ──
@@ -418,37 +394,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
 
     // ── Core render ──
 
-    /// Core render method. `build_doc` produces a `S: BlockSource` from the given style.
-    /// Returns (DrawList, needs_drain).
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &mut self,
-        theme: &Theme,
-        viewport_w: f32,
-        viewport_h: f32,
-        offset_x: f32,
-        offset_y: f32,
-        style: &MarkdownStyle,
-        build_doc: impl FnOnce(&MarkdownStyle) -> S,
-        shaper: Option<&mut shaping::Shaper>,
-        doc_view: &dyn textora_core::document::DocView,
-        full_flat_lines: bool,
-        full_layout: bool,
-    ) -> (DrawList, bool) {
-        self.render_with_mode(
-            theme,
-            viewport_w,
-            viewport_h,
-            offset_x,
-            offset_y,
-            style,
-            build_doc,
-            shaper,
-            doc_view,
-            LayoutMaterializationMode::from_flags(full_flat_lines, full_layout),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(in crate::view) fn render_with_mode(
         &mut self,
@@ -473,7 +418,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
                     layout.invalidate_pending_local_images();
                 }
                 self.cached_dl = None;
-                self.cached_vertices = None;
             }
         }
         let perf_total_started_at = Instant::now();
@@ -509,7 +453,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         if matches!(&self.dirty, EngineDirty::CursorMoved { .. }) && shaper.is_none() {
             self.dirty = EngineDirty::SourceChanged;
             self.cached_dl = None;
-            self.cached_vertices = None;
         }
 
         if self.needs_rebuild(style_hash, viewport_w) {
@@ -599,8 +542,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
                                 doc_view,
                             );
                         }
-                        LayoutMaterializationMode::FullPrecise
-                        | LayoutMaterializationMode::FullFlatLines => {
+                        LayoutMaterializationMode::FullFlatLines => {
                             lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
                             lazy.refresh_precise_range_without_flat_lines(
                                 self.scroll_y,
@@ -649,8 +591,7 @@ impl<S: BlockSource> BlockViewLayout<S> {
                             doc_view,
                         );
                     }
-                    LayoutMaterializationMode::FullPrecise
-                    | LayoutMaterializationMode::FullFlatLines => {
+                    LayoutMaterializationMode::FullFlatLines => {
                         lazy.ensure_all_blocks(style, viewport_w, None, None, doc_view);
                         if let Some(active_shaper) = shaper.as_deref_mut() {
                             lazy.refresh_precise_range_without_flat_lines(
@@ -693,20 +634,15 @@ impl<S: BlockSource> BlockViewLayout<S> {
             let elapsed_us = perf_total_started_at.elapsed().as_micros();
             if should_log_perf(elapsed_us) {
                 eprintln!(
-                    "[perf:md_engine] path=cache total={}us cmds={} vertices_cached={} viewport=({:.0}x{:.0}) scroll_y={:.1}",
+                    "[perf:md_engine] path=cache total={}us cmds={} viewport=({:.0}x{:.0}) scroll_y={:.1}",
                     elapsed_us,
                     cached.cmds.len(),
-                    self.cached_vertices.is_some(),
                     viewport_w,
                     viewport_h,
                     self.scroll_y,
                 );
             }
-            return if self.cached_vertices.is_some() {
-                (DrawList::new(), false)
-            } else {
-                (cached.clone(), true)
-            };
+            return (cached.clone(), true);
         }
 
         let precision_started_at = Instant::now();
@@ -741,7 +677,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         self.cached_dl = Some(dl.clone());
         self.cached_dl_scroll_y = self.scroll_y;
         self.cached_dl_viewport = vp_key;
-        self.cached_vertices = None;
         self.cached_offset_x = offset_x;
         self.cached_offset_y = offset_y;
         let elapsed_us = perf_total_started_at.elapsed().as_micros();

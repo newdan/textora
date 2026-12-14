@@ -4,8 +4,8 @@ use appkit_core::tab_set::types::TabId;
 use ui::canvas::CanvasPoint;
 use ui::core::widget::{PointerClickKind, PointerClickTiming, PointerClickTracker};
 use ui::plugin::{
-    CanvasDragPhase, CanvasDragRequest, CanvasDragResponse, CursorAffinity, EditHitTarget,
-    EditPlan, PluginMode, VisualCaretPosition,
+    CanvasDragPhase, CanvasDragRequest, CanvasDragResponse, CursorAffinity, EditHitResult,
+    EditHitTarget, EditPlan, PluginMode, VisualCaretPosition,
 };
 
 use super::editor_navigation::validated_source_object_range;
@@ -53,7 +53,7 @@ impl SelectionMotion {
 
 struct PluginPointerHit {
     bounds: ui::Rect,
-    target: Option<Option<EditHitTarget>>,
+    target: EditHitResult,
 }
 
 impl EditorRuntime {
@@ -366,12 +366,12 @@ impl EditorRuntime {
         };
         if self.plugin_pointer_policy == PluginPointerPolicy::VisualCaret
             && !tab.is_canvas()
-            && hit.target.is_none()
+            && hit.target == EditHitResult::DelegateToHost
             && hit.bounds.contains(position.0, position.1)
         {
             return Some(winit::window::CursorIcon::Text);
         }
-        Some(plugin_hit_cursor_icon(hit.target.as_ref().and_then(Option::as_ref)))
+        Some(plugin_hit_cursor_icon(&hit.target))
     }
 
     fn update_active_canvas_pointer(
@@ -423,7 +423,7 @@ impl EditorRuntime {
             return redraw_outcome();
         };
         self.model_session
-            .apply_active_edit_transaction(transaction, self.editor_line_height())
+            .apply_view_transaction(transaction, self.editor_line_height())
             .merge(redraw_outcome())
     }
 
@@ -446,7 +446,7 @@ impl EditorRuntime {
         {
             return false;
         }
-        let Some(Some(EditHitTarget::SourceObject { source_range })) = &hit.target else {
+        let EditHitResult::Hit(EditHitTarget::SourceObject { source_range }) = &hit.target else {
             return false;
         };
         let Some(source_range) = validated_source_object_range(tab.document, source_range.clone())
@@ -559,7 +559,7 @@ impl EditorRuntime {
                 if self.active_tab_id() == Some(tab_id) =>
             {
                 self.model_session
-                    .apply_active_edit_transaction(transaction, self.editor_line_height())
+                    .apply_view_transaction(transaction, self.editor_line_height())
                     .merge(redraw_outcome())
             }
             (CanvasDragPhase::Drop | CanvasDragPhase::Cancel, _)
@@ -658,7 +658,7 @@ impl EditorRuntime {
             &hit.target
         };
         match edit_target {
-            Some(Some(EditHitTarget::TextCaret { byte_offset, selection_scope }))
+            EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset, selection_scope })
                 if visual_caret =>
             {
                 self.place_visual_plugin_caret(
@@ -671,7 +671,7 @@ impl EditorRuntime {
                     click_kind,
                 )
             }
-            Some(Some(EditHitTarget::TextCaret { byte_offset, .. })) => {
+            EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset, .. }) => {
                 let Some(mut tab) = self.tab_session_mut(tab_id) else {
                     return false;
                 };
@@ -686,7 +686,7 @@ impl EditorRuntime {
                 tab.set_cursor_byte(cursor_byte);
                 true
             }
-            Some(Some(EditHitTarget::SourceObject { source_range })) if !extend => {
+            EditHitResult::Hit(EditHitTarget::SourceObject { source_range }) if !extend => {
                 let Some(tab) = self.tab_session_mut(tab_id) else {
                     return false;
                 };
@@ -694,7 +694,7 @@ impl EditorRuntime {
                 tab.document.set_cursor_offset_synced(source_range.end);
                 true
             }
-            Some(Some(EditHitTarget::ClearFocus))
+            EditHitResult::Hit(EditHitTarget::ClearFocus)
                 if matches!(motion, SelectionMotion::Press { .. }) =>
             {
                 let Some(mut tab) = self.tab_session_mut(tab_id) else {
@@ -704,9 +704,11 @@ impl EditorRuntime {
                 self.input_session.set_preferred_x(None);
                 true
             }
-            Some(None) => false,
-            Some(Some(EditHitTarget::SourceObject { .. } | EditHitTarget::ClearFocus)) => false,
-            None => self.place_plugin_byte_selection(
+            EditHitResult::Miss => false,
+            EditHitResult::Hit(EditHitTarget::SourceObject { .. } | EditHitTarget::ClearFocus) => {
+                false
+            }
+            EditHitResult::DelegateToHost => self.place_plugin_byte_selection(
                 tab_id,
                 bounds,
                 position,
@@ -1020,11 +1022,13 @@ fn expanded_plugin_hit_position(
     (bounds.x + cursor_x, bounds.y + cursor_y + cursor_height * 0.5)
 }
 
-fn plugin_hit_cursor_icon(target: Option<&EditHitTarget>) -> winit::window::CursorIcon {
+fn plugin_hit_cursor_icon(target: &EditHitResult) -> winit::window::CursorIcon {
     match target {
-        Some(EditHitTarget::TextCaret { .. }) => winit::window::CursorIcon::Text,
-        Some(EditHitTarget::SourceObject { .. }) => winit::window::CursorIcon::Grab,
-        Some(EditHitTarget::ClearFocus) | None => winit::window::CursorIcon::Default,
+        EditHitResult::Hit(EditHitTarget::TextCaret { .. }) => winit::window::CursorIcon::Text,
+        EditHitResult::Hit(EditHitTarget::SourceObject { .. }) => winit::window::CursorIcon::Grab,
+        EditHitResult::Hit(EditHitTarget::ClearFocus)
+        | EditHitResult::Miss
+        | EditHitResult::DelegateToHost => winit::window::CursorIcon::Default,
     }
 }
 

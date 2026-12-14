@@ -467,6 +467,13 @@ pub fn recover_next_write_in_scope_with_progress(
     )
 }
 
+/// A submission request still needs a full scope and valid grants under the writer lease.
+#[derive(Clone, Copy)]
+pub enum WriteDispatchMode<'a> {
+    RecoverOnly,
+    SubmitIfAuthorized(&'a WriteDevice),
+}
+
 /// Shares the caller's workspace lease with the pull that follows writeback.
 pub struct WriteDispatchJob<'a> {
     pub store: &'a Store,
@@ -481,7 +488,7 @@ impl WriteDispatchJob<'_> {
     pub fn run_locked(
         &self,
         scope: &PullScope,
-        device: Option<&WriteDevice>,
+        mode: WriteDispatchMode<'_>,
         lease: &WriterLease,
     ) -> Result<WriteDispatchOutcome, Error> {
         if self.control.is_paused() || !self.session.matches_write_source(self.source) {
@@ -489,8 +496,8 @@ impl WriteDispatchJob<'_> {
         }
         self.store.require_writer_lease(lease)?;
         self.store.require_active(self.source)?;
-        let (grants, authority) = match device {
-            Some(device) if scope.is_full() => (
+        let (grants, authority) = match mode {
+            WriteDispatchMode::SubmitIfAuthorized(device) if scope.is_full() => (
                 grants_for_deployments(self.source, self.session, release_deployments(), || {
                     self.session.write_release_evidence(true)
                 }),

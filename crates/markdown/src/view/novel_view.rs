@@ -23,7 +23,7 @@ impl NovelView {
         engine: &BlockViewEngine<S>,
         direction: ui::plugin::ChapterDirection,
     ) -> Option<usize> {
-        let current = engine.current_heading_index(engine.scroll_y)?;
+        let current = engine.current_heading_index(engine.document_layout.scroll_y)?;
         match direction {
             ui::plugin::ChapterDirection::Next => {
                 let next = current + 1;
@@ -51,13 +51,14 @@ impl ViewPlugin for NovelView {
         shaper: &mut shaping::Shaper,
         dpi_scale: f32,
     ) -> DrawList {
-        let font_size = self.engine.base_font_size * dpi_scale;
-        let line_height = self.engine.base_line_height * dpi_scale;
+        let layout = &mut self.engine.document_layout;
+        let font_size = layout.base_font_size * dpi_scale;
+        let line_height = layout.base_line_height * dpi_scale;
         let mut style = MarkdownStyle::novel_at_dpi(theme, font_size, line_height, dpi_scale);
-        style.text_spacing_mode = self.engine.text_spacing_mode;
-        self.engine.toc_max_depth = 3;
+        style.text_spacing_mode = layout.text_spacing_mode;
+        layout.toc_max_depth = 3;
 
-        let (dl, _) = self.engine.render_with_mode(
+        let (dl, _) = layout.render_with_mode(
             theme,
             bounds.w,
             bounds.h,
@@ -81,7 +82,7 @@ impl ViewPlugin for NovelView {
         if reason == ui::plugin::SyncReason::Normal {
             return ui::plugin::SyncOutcome::Unchanged;
         }
-        self.engine.mark_source_dirty();
+        self.engine.document_layout.mark_source_dirty();
         ui::plugin::SyncOutcome::Updated
     }
 }
@@ -111,8 +112,8 @@ impl ui::plugin::ViewPluginCapabilities for NovelView {
     }
 
     fn set_view_render_settings(&mut self, settings: ui::plugin::ViewRenderSettings) {
-        self.engine.base_font_size = settings.font_size;
-        self.engine.base_line_height = settings.line_height;
+        self.engine.document_layout.base_font_size = settings.font_size;
+        self.engine.document_layout.base_line_height = settings.line_height;
     }
 
     fn set_view_text_spacing_mode(&mut self, mode: ui::typography::TextSpacingMode) {
@@ -141,8 +142,8 @@ impl ui::plugin::OutlineProvider for NovelView {
         if let Some(index) = Self::find_chapter_heading(&self.engine, direction) {
             self.engine.scroll_to_heading(index);
         } else if direction == ChapterDirection::Previous {
-            self.engine.scroll_y = 0.0;
-            self.engine.pending_heading_jump = None;
+            self.engine.document_layout.scroll_y = 0.0;
+            self.engine.document_layout.pending_heading_jump = None;
         }
     }
 }
@@ -195,12 +196,15 @@ mod tests {
         let mut view = NovelView::new();
         view.render(&document, bounds, &theme, &mut shaper, 1.0);
         assert!(view.engine.scroll(bounds.h, bounds.h));
-        assert_eq!(view.engine.current_heading_index(view.engine.scroll_y), Some(0));
+        assert_eq!(
+            view.engine.current_heading_index(view.engine.document_layout.scroll_y),
+            Some(0)
+        );
 
         view.outline_mut()
             .expect("novel view provides a mutable outline")
             .scroll_to_chapter(ui::plugin::ChapterDirection::Previous);
 
-        assert_eq!(view.engine.scroll_y, 0.0);
+        assert_eq!(view.engine.document_layout.scroll_y, 0.0);
     }
 }

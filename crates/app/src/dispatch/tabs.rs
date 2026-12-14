@@ -691,7 +691,7 @@ mod tests {
         assert_eq!(app.editor_tab_count(), 1);
         assert_eq!(
             app.active_tab_session().expect("opened file runtime should exist").plugin_name(),
-            ui::plugin::PLUGIN_MARKDOWN_EDITOR
+            crate::app_test_session::EXPECTED_MARKDOWN_PLUGIN
         );
         assert_eq!(
             app.editor_tab_ids_in_order().into_iter().collect::<std::collections::HashSet<_>>(),
@@ -767,6 +767,27 @@ mod tests {
         let forward_effect = app.navigate_editor_forward();
         let _ = app.handle_nav_effect(forward_effect);
         assert_eq!(app.active_tab_id(), forward_target);
+    }
+
+    #[test]
+    fn unavailable_save_queue_never_writes_inline_or_leaves_a_close_pending() {
+        let home = tempfile::tempdir().expect("创建隔离工作区");
+        let path = home.path().join("draft.txt");
+        std::fs::write(&path, "disk").expect("写入磁盘基线");
+        let mut app = App::new_with_test_home(home.path());
+        let _ = app.open_file(&path).expect("打开文件");
+        let id = app.active_tab_id().expect("激活新打开的标签");
+        app.tab_session_mut(id).expect("取得文件").document_mut().replace_range(0..4, "local");
+        assert!(app.platform.event_loop_proxy().is_none());
+
+        assert_eq!(app.save_active_entry(false), AppEffect::REDRAW);
+        assert_eq!(app.save_dirty_tab_before_close(id), AppEffect::NONE);
+
+        assert!(!app.workspace_services.has_pending_tab_closes());
+        assert_eq!(std::fs::read_to_string(&path).expect("读取原文件"), "disk");
+        let tab = app.tab_session(id).expect("提交失败时保留标签");
+        assert_eq!(tab.document().full_text(), "local");
+        assert!(tab.document().dirty);
     }
 
     #[test]
@@ -870,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn new_typed_untitled_doc_activates_markdown_with_suggested_title() {
+    fn new_markdown_document_uses_available_editor_and_suggested_title() {
         let mut app = App::new(None);
 
         let effect = app.new_typed_untitled_doc(ui::sidebar::NewDocumentKind::Markdown);
@@ -883,7 +904,7 @@ mod tests {
         assert!(entry.document().file_path.is_none());
         assert_eq!(
             app.active_tab_session().expect("active runtime").plugin_name(),
-            ui::plugin::PLUGIN_MARKDOWN_EDITOR
+            crate::app_test_session::EXPECTED_MARKDOWN_PLUGIN
         );
     }
 

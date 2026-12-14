@@ -609,17 +609,14 @@ fn resized_layout_hit_testing_and_ime_cancellation_restore_exact_caret_geometry(
                             .engine()
                             .cursor_screen_pos()
                             .expect("empty slot has a visible caret");
-                        let hit = session
-                            .view
-                            .hit_test_edit_target(
-                                original.0,
-                                original.1 + original.3 * 0.5,
-                                0.0,
-                                0.0,
-                            )
-                            .flatten();
+                        let hit = session.view.hit_test_edit_target(
+                            original.0,
+                            original.1 + original.3 * 0.5,
+                            0.0,
+                            0.0,
+                        );
                         assert!(
-                            matches!(hit, Some(ui::plugin::EditHitTarget::TextCaret { byte_offset, .. }) if byte_offset == cursor),
+                            matches!(hit, ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::TextCaret { byte_offset, .. }) if byte_offset == cursor),
                             "mouse hit must resolve the empty slot: {hit:?}"
                         );
                         for preedit in ["拼音", "👩🏽‍💻", "e\u{301}"] {
@@ -977,12 +974,14 @@ fn long_code_caret_remains_visible_and_hit_testable_after_navigation_and_resize(
                             "caret outside {width}px: {opening:?} {newline:?} @{cursor}: {caret:?}"
                         ));
                     }
-                    let hit = session
-                        .view
-                        .hit_test_edit_target(caret.0, caret.1 + caret.3 * 0.5, 0.0, 0.0)
-                        .flatten();
+                    let hit = session.view.hit_test_edit_target(
+                        caret.0,
+                        caret.1 + caret.3 * 0.5,
+                        0.0,
+                        0.0,
+                    );
                     assert!(
-                        matches!(hit, Some(EditHitTarget::TextCaret { byte_offset, .. }) if byte_offset == cursor),
+                        matches!(hit, ui::plugin::EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset, .. }) if byte_offset == cursor),
                         "shifted code geometry must hit the same source position: {hit:?}, expected {cursor}"
                     );
                     assert_eq!(
@@ -1025,7 +1024,7 @@ fn deferred_caret_reveal_waits_for_layout_and_preserves_later_manual_scrolling()
         if cancel_pending {
             session.view.reveal_cursor(source.len());
         }
-        let delta = -session.view.engine().content_height;
+        let delta = -session.view.scrollable().expect("editor scroll capability").content_height();
         session
             .view
             .scrollable_mut()
@@ -1039,7 +1038,7 @@ fn deferred_caret_reveal_waits_for_layout_and_preserves_later_manual_scrolling()
             1.0,
         );
         assert_eq!(
-            session.view.engine().scroll_y,
+            session.view.scrollable().expect("editor scroll capability").scroll_y(&document),
             0.0,
             "manual scroll must supersede an old reveal request"
         );
@@ -1164,11 +1163,9 @@ fn long_code_left_navigation_preserves_the_visible_horizontal_viewport() {
             && inserted.0 < positions[0] - GEOMETRY_TOLERANCE,
         "source rebuild must retain the horizontal viewport: {positions:?} -> {inserted:?}"
     );
-    let hit = session
-        .view
-        .hit_test_edit_target(positions[2], inserted.1 + inserted.3 * 0.5, 0.0, 0.0)
-        .flatten();
-    let Some(EditHitTarget::TextCaret { byte_offset, .. }) = hit else {
+    let hit =
+        session.view.hit_test_edit_target(positions[2], inserted.1 + inserted.3 * 0.5, 0.0, 0.0);
+    let ui::plugin::EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset, .. }) = hit else {
         panic!("visible code must be hit-testable: {hit:?}");
     };
     assert_eq!(byte_offset, end - 2);

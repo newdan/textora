@@ -195,17 +195,17 @@ mod dpi_style_tests {
                     let mut view = MarkdownView::new();
                     view.set_source(RULE.into(), 1);
                     render(&mut view, "");
-                    view.engine.cached_query_style.take()
+                    view.engine.document_layout.cached_query_style.take()
                 }
                 Editor => {
                     let mut view = editor_fixture(RULE);
                     render(&mut view, RULE);
-                    view.engine.cached_query_style.take()
+                    view.engine.document_layout.cached_query_style.take()
                 }
                 Novel => {
                     let mut view = NovelView::new();
                     render(&mut view, "chapter text");
-                    view.engine.cached_query_style.take()
+                    view.engine.document_layout.cached_query_style.take()
                 }
             }
             .expect("cached render style");
@@ -231,10 +231,10 @@ mod dpi_style_tests {
     cases! {
         spacing_mode_message_updates_engine_state_once: {
             let mut engine = BlockViewEngine::<MarkdownDoc>::new();
-            assert_eq!(engine.text_spacing_mode, Natural);
+            assert_eq!(engine.document_layout.text_spacing_mode, Natural);
             for _ in 0..2 {
                 engine.set_view_text_spacing_mode(Verbatim);
-                assert_eq!(engine.text_spacing_mode, Verbatim);
+                assert_eq!(engine.document_layout.text_spacing_mode, Verbatim);
             }
         },
         changing_rule_spacing_rebuilds_cached_preview_geometry: {
@@ -246,10 +246,10 @@ mod dpi_style_tests {
                 markdown_first_line_indent: false, text_spacing_mode: Natural,
             };
             view.render(&theme, 800.0, 600.0, 0.0, 0.0, settings, None);
-            let initial = view.engine.content_height;
+            let initial = view.engine.document_layout.content_height;
             theme.markdown.spacing.rule_spacing += 24.0;
             view.render(&theme, 800.0, 600.0, 0.0, 0.0, settings, None);
-            assert!(view.engine.content_height > initial);
+            assert!(view.engine.document_layout.content_height > initial);
         },
         every_block_geometry_dimension_participates_in_style_hash: {
             let style = crate::test_utils::default_style();
@@ -282,7 +282,7 @@ mod heading_tests {
 
     fn headings(entries: &[(u8, f32)]) -> BlockViewEngine {
         let mut engine = BlockViewEngine::new();
-        engine.headings = entries
+        engine.document_layout.headings = entries
             .iter()
             .map(|&(level, y_offset)| HeadingEntry { text: format!("H{level}"), level, y_offset })
             .collect();
@@ -297,10 +297,10 @@ mod heading_tests {
 
     fn scroll(entries: &[(u8, f32)], height: f32, initial: f32, index: usize, expected: f32) {
         let mut engine = headings(entries);
-        engine.content_height = height;
-        engine.scroll_y = initial;
+        engine.document_layout.content_height = height;
+        engine.document_layout.scroll_y = initial;
         engine.scroll_to_heading(index);
-        assert_eq!(engine.scroll_y, expected);
+        assert_eq!(engine.document_layout.scroll_y, expected);
     }
 
     fn accessors(entries: &[(u8, f32)], scroll: f32) {
@@ -308,7 +308,7 @@ mod heading_tests {
         if !entries.is_empty() {
             view.engine = headings(entries);
         }
-        view.engine.scroll_y = scroll;
+        view.engine.document_layout.scroll_y = scroll;
         assert_eq!(view.scroll_y(), scroll);
         assert_eq!(view.headings().len(), entries.len());
         for (entry, &(level, _)) in view.headings().iter().zip(entries) {
@@ -429,7 +429,7 @@ mod wysiwyg_tests {
     fn render_preview(source: &str, shaper: Option<&mut shaping::Shaper>) -> MarkdownView {
         let mut view = MarkdownView::new();
         view.set_source(source.into(), 1);
-        view.engine_mut().set_edit_source(Some(source.into()));
+        view.engine_mut().document_layout.set_edit_source(Some(source.into()));
         view.render(&dark_theme(), 800.0, 600.0, 0.0, 0.0, default_settings(), shaper);
         view
     }
@@ -443,7 +443,7 @@ mod wysiwyg_tests {
         if let Some(count) = line_count {
             assert_eq!(view.engine.flat_lines().len(), count);
         }
-        let index = view.engine.projection_index();
+        let index = view.engine.document_layout.projection_index();
         let anchor = SourceByte::new(byte);
         let position = index
             .visual_position_for_source(anchor, CursorAffinity::Downstream)
@@ -459,7 +459,7 @@ mod wysiwyg_tests {
                 for needle in ["页面标题", "正文内容", "正文章节"] {
                     containing_line(&view.engine, needle);
                 }
-                let index = view.engine.projection_index();
+                let index = view.engine.document_layout.projection_index();
                 let body = SourceByte::new(locate(doc, "正文内容"));
                 assert!(index.visual_position_for_source(body, CursorAffinity::Downstream).is_some());
             }),
@@ -550,15 +550,15 @@ mod wysiwyg_tests {
         }),
         promotion_line_three_cursor_position_matches_its_visible_text_line: quote(|engine, byte| {
             let row = engine.flat_lines().iter().position(|l| l.text.contains("Applicable")).expect("quote");
-            let pos = engine.cursor_visual_position_for_byte(byte, CursorAffinity::Downstream).expect("quote caret");
-            let lazy = engine.lazy.as_ref().expect("layout");
+            let pos = engine.document_layout.cursor_visual_position_for_byte(byte, CursorAffinity::Downstream).expect("quote caret");
+            let lazy = engine.document_layout.lazy.as_ref().expect("layout");
             assert_eq!(lazy.flat_line_for_projection(pos.projection_line_idx), Some(crate::selection::FlatLineIdx::new(row)));
             assert_eq!(pos.grapheme_pos.get(), 0);
         }),
         wysiwyg_can_scroll_to_trailing_empty_source_lines: editor("paragraph\n\n\n", |view, doc| {
             render_editor_at(view, doc, ui::Rect::new(0.0, 0.0, DEFAULT_EDITOR_WIDTH, 48.0), 1.0);
             assert!(scroller(view).scroll(100.0, 48.0));
-            assert!(view.engine.scroll_y > 0.0);
+            assert!(view.engine.document_layout.scroll_y > 0.0);
         }),
         set_selection_byte_clears_visual_endpoint_when_byte_cannot_map: editor("hello", |view, doc| {
             let position = Some(ui::plugin::ReadingPosition::new(0, 1));
@@ -571,7 +571,7 @@ mod wysiwyg_tests {
             view.set_cursor_byte(1);
             view.engine.set_preedit_text("中文".into(), Some((3, 3)));
             draw_editor(view, doc);
-            let _ = view.engine.projection_index();
+            let _ = view.engine.document_layout.projection_index();
             assert_eq!(caret_hit(&view.engine), 1);
         }),
         cursor_screen_pos_query_uses_requested_byte: editor("abc\n\ndef", |view, doc| {
@@ -592,7 +592,7 @@ mod wysiwyg_tests {
 
     fn styled_line(engine: &BlockViewEngine, byte: usize) -> &LaidOutLine {
         use crate::layout::LaidOutBlockKind::{ListItem, Text};
-        let blocks = &engine.lazy.as_ref().expect("layout").laid_out;
+        let blocks = &engine.document_layout.lazy.as_ref().expect("layout").laid_out;
         let lines = blocks.iter().flatten().flat_map(|block| match &block.kind {
             Text { lines } | ListItem { lines, .. } => lines.as_slice(),
             _ => &[],
@@ -826,7 +826,7 @@ mod wysiwyg_tests {
             engine.handle_set_cursor_byte(byte);
         }
         let check = |engine: &BlockViewEngine| {
-            assert_eq!(engine.edit_ctx.as_ref().map(|c| c.cursor_byte), anchor)
+            assert_eq!(engine.document_layout.edit_ctx.as_ref().map(|c| c.cursor_byte), anchor)
         };
         check(engine);
         engine.set_preedit_text(text.into(), Some((offset, offset)));
@@ -892,11 +892,11 @@ mod wysiwyg_tests {
             assert_ne!(byte, 0);
         }),
         hidden_separator_has_no_independent_caret_geometry: preview("para1\n\npara2", |engine, _| {
-            let lazy = engine.lazy.as_ref().expect("layout");
-            let lines = engine.edit_source.as_ref().expect("source").physical_lines();
+            let lazy = engine.document_layout.lazy.as_ref().expect("layout");
+            let lines = engine.document_layout.edit_source.as_ref().expect("source").physical_lines();
             let row = lines.line_at_byte("para1\n".len()).expect("separator");
-            assert_eq!(engine.empty_source_line_role(row, lazy), EmptySourceLineRole::HiddenBlockSeparator);
-            assert!(engine.empty_source_line_metrics(row, lazy).is_none());
+            assert_eq!(engine.document_layout.empty_source_line_role(row, lazy), EmptySourceLineRole::HiddenBlockSeparator);
+            assert!(engine.document_layout.empty_source_line_metrics(row, lazy).is_none());
         }),
         visual_move_down_from_first_line: preview("line one\nline two", |engine, _| {
             assert!(engine.visual_move(0, Down, None).is_some());
@@ -964,7 +964,7 @@ mod wysiwyg_tests {
 
     fn caret_top(view: &EditorView) -> f32 {
         let (_, y, _, height) = caret_rect(&view.engine);
-        y + view.engine.scroll_y - height * (1.0 - WYSIWYG_CURSOR_ASCENT_RATIO)
+        y + view.engine.document_layout.scroll_y - height * (1.0 - WYSIWYG_CURSOR_ASCENT_RATIO)
     }
 
     fn near(actual: f32, expected: f32) {
@@ -982,7 +982,8 @@ mod wysiwyg_tests {
     fn extra_lines(before: &str, after: &str, start: usize, end: usize, caret: usize, count: f32) {
         let baseline = editor_at(before, start);
         let expanded = editor_at(after, caret);
-        let minimum = line_y(&baseline, start) + baseline.engine.base_line_height * count;
+        let minimum =
+            line_y(&baseline, start) + baseline.engine.document_layout.base_line_height * count;
         assert!(line_y(&expanded, end) >= minimum - 1.0);
     }
 
@@ -994,22 +995,22 @@ mod wysiwyg_tests {
 
     fn empty_metrics(view: &EditorView, byte: usize) -> (f32, f32, f32, f32) {
         let row = view.source.physical_lines().line_at_byte(byte).expect("blank row");
-        let layout = view.engine.lazy.as_ref().expect("layout");
-        view.engine.empty_source_line_metrics(row, layout).expect("editable row")
+        let layout = view.engine.document_layout.lazy.as_ref().expect("layout");
+        view.engine.document_layout.empty_source_line_metrics(row, layout).expect("editable row")
     }
 
     fn trailing_spacing(source: &str) {
         let view = editor_at(source, source.len());
         let first = view.engine.flat_lines()[0].rect;
         assert_eq!(caret_rect(&view.engine).0, first.x);
-        near(caret_top(&view), first.y + first.h + view.engine.paragraph_spacing);
+        near(caret_top(&view), first.y + first.h + view.engine.document_layout.paragraph_spacing);
     }
 
     fn trailing_cursor(source: &str, dpi: f32, check: fn(&EditorView, f32, f32)) {
         let mut view = editor_fixture(source);
         if dpi > 1.0 {
-            view.engine.base_font_size = 15.0;
-            view.engine.base_line_height = 24.0;
+            view.engine.document_layout.base_font_size = 15.0;
+            view.engine.document_layout.base_line_height = 24.0;
         }
         draw_at_dpi(&mut view, source, dpi);
         view.set_cursor_byte(source.len());
@@ -1025,7 +1026,7 @@ mod wysiwyg_tests {
         editable_empty_paragraph_between_paragraphs_keeps_both_boundaries: geometry(BLANK, 8, |view, byte| {
             let first = view.engine.flat_lines()[0].rect;
             let gap = line_y(view, byte) - (first.y + first.h);
-            near(gap, view.engine.paragraph_spacing * 2.0 + view.engine.base_line_height);
+            near(gap, view.engine.document_layout.paragraph_spacing * 2.0 + view.engine.document_layout.base_line_height);
         }),
         typing_into_editable_empty_paragraph_keeps_vertical_geometry_stable: geometry(BLANK, 7, |empty, byte| {
             let filled = editor_at("first\n\nx\n\nsecond", byte);
@@ -1035,26 +1036,26 @@ mod wysiwyg_tests {
         editable_empty_paragraph_before_list_keeps_trailing_spacing: geometry("first\n\n- item", 7, |before, byte| {
             let after = editor_at("first\n\n\n- item", byte + 1);
             let gap = line_y(&after, byte + 1) - line_y(before, byte);
-            near(gap, before.engine.base_line_height + before.engine.paragraph_spacing);
+            near(gap, before.engine.document_layout.base_line_height + before.engine.document_layout.paragraph_spacing);
         }),
         editable_empty_source_line_between_paragraphs_uses_full_line_height:
             geometry("hello\n\n\nnext", 7, |view, byte| {
                 let (_, top, _, height) = empty_metrics(view, byte);
-                near(height, view.engine.base_line_height);
+                near(height, view.engine.document_layout.base_line_height);
                 assert!(line_y(view, byte + 1) >= top + height - 1.0);
             }),
         trailing_empty_paragraph_after_heading_uses_body_metrics:
             geometry("# Heading\n", "# Heading\n".len(), |view, byte| {
                 let (_, _, size, height) = empty_metrics(view, byte);
-                assert_eq!(size, view.engine.rendered_body_font_size);
-                assert_eq!(height, view.engine.rendered_line_height);
+                assert_eq!(size, view.engine.document_layout.rendered_body_font_size);
+                assert_eq!(height, view.engine.document_layout.rendered_line_height);
             }),
         editable_empty_paragraphs_keep_spacing_on_both_sides: sources(&[BLANK, "first\n\n\n\nsecond"], |view, doc| {
             draw_editor(view, doc);
             let first = line_rect(view, "first");
             let mut bottom = first.y + first.h;
-            let spacing = view.engine.paragraph_spacing;
-            let height = view.engine.base_line_height;
+            let spacing = view.engine.document_layout.paragraph_spacing;
+            let height = view.engine.document_layout.base_line_height;
             for byte in 7..locate(doc, "second") {
                 view.set_cursor_byte(byte);
                 draw_editor(view, doc);
@@ -1069,18 +1070,18 @@ mod wysiwyg_tests {
             view.set_source(BLANK.into(), 2);
             view.set_cursor_byte(7);
             draw_editor(view, BLANK);
-            assert!(line_y(view, 8) >= before + view.engine.base_line_height - 1.0);
+            assert!(line_y(view, 8) >= before + view.engine.document_layout.base_line_height - 1.0);
         }),
         cursor_leaving_offscreen_heading_clears_active_marker_when_scrolled_back:
             editor(&format!("# Title\n\n{}last paragraph", paragraphs(0..40, |i| format!("filler paragraph {i}\n\n"))), |view, doc| {
                 view.set_cursor_byte(2);
                 draw_editor(view, doc);
                 assert_eq!(containing_line(&view.engine, "Title").text, "# Title");
-                view.engine.scroll_y = (view.engine.content_height - DEFAULT_EDITOR_HEIGHT).max(0.0);
-                assert!(view.engine.scroll_y > 0.0);
+                view.engine.document_layout.scroll_y = (view.engine.document_layout.content_height - DEFAULT_EDITOR_HEIGHT).max(0.0);
+                assert!(view.engine.document_layout.scroll_y > 0.0);
                 view.set_cursor_byte(locate(doc, "last paragraph"));
                 draw_editor(view, doc);
-                view.engine.scroll_y = 0.0;
+                view.engine.document_layout.scroll_y = 0.0;
                 draw_editor(view, doc);
                 assert_eq!(containing_line(&view.engine, "Title").text, "Title");
             }),
@@ -1090,7 +1091,7 @@ mod wysiwyg_tests {
             trailing_cursor("hello\n", 1.0, |_, y, _| assert!(y > 24.0)),
         cursor_after_paragraph_end_enter_y_position: trailing_cursor("hello\n\n", 1.0, |view, y, height| {
             let baseline = y + height * WYSIWYG_CURSOR_ASCENT_RATIO;
-            let top = view.engine.base_line_height + view.engine.paragraph_spacing;
+            let top = view.engine.document_layout.base_line_height + view.engine.document_layout.paragraph_spacing;
             assert!((top..=top + height).contains(&baseline));
         }),
         cursor_after_trailing_newline_uses_physical_line_metrics: trailing_cursor("hello\n", 2.0, |_, y, height| {
@@ -1204,7 +1205,7 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
             select(view, end - 1, end);
             assert!(selection(view).has_selection());
             assert_eq!(selection(view).selection_source_range(), Some(end - 1..end));
-            let limit = view.engine.base_line_height * 0.5;
+            let limit = view.engine.document_layout.base_line_height * 0.5;
             assert!(!highlights(view).cmds.iter().any(|cmd| matches!(cmd, DrawCmd::FillRect { rect, .. } if rect.y > limit)));
         }),
         editor_selection_range_query_returns_source_bytes: rendered("hello world", |view, _| {
@@ -1246,7 +1247,7 @@ C608-01 武昌职业第01组：计划 68，历史低线较低，是表里最像�
             editor("many words that wrap over multiple visual rows before the needle", |view, doc| {
                 let position = |view: &mut EditorView, doc: &str, width| {
                     render_width(view, doc, width);
-                    let draw = view.engine.search_highlights("needle", true, false, 0, [1.0; 4], [0.0; 4]);
+                    let draw = view.engine.document_layout.search_highlights("needle", true, false, 0, [1.0; 4], [0.0; 4]);
                     draw.cmds.into_iter().find_map(|cmd| match cmd {
                         DrawCmd::FillRect { rect, .. } => Some((rect.x, rect.y)),
                         _ => None,
@@ -1352,10 +1353,11 @@ viebcoding 用过吗?
         let engine = view.engine_mut();
         let row =
             engine.flat_lines().iter().position(|line| line.text == "Wi").expect("sample row");
-        engine.lazy.as_mut().expect("projected layout").flat_lines[row].shaped = None;
+        engine.document_layout.lazy.as_mut().expect("projected layout").flat_lines[row].shaped =
+            None;
         let line = &engine.flat_lines()[row];
-        let wide = engine.grapheme_x_for_line(line, 1);
-        let narrow = engine.grapheme_x_for_line(line, 2) - wide;
+        let wide = engine.document_layout.grapheme_x_for_line(line, 1);
+        let narrow = engine.document_layout.grapheme_x_for_line(line, 2) - wide;
         if code {
             assert!((wide - narrow).abs() < wide * 0.15);
         } else {
@@ -1390,22 +1392,22 @@ viebcoding 用过吗?
                 draw_editor(view, doc);
                 let updated = rule_rect(view).y;
                 draw_editor(&mut fresh, doc);
-                let extent = view.engine.base_line_height + view.engine.paragraph_spacing;
+                let extent = view.engine.document_layout.base_line_height + view.engine.document_layout.paragraph_spacing;
                 assert!((updated - rule_rect(&fresh).y).abs() < 0.01);
                 assert!((roomy.y - updated - extent).abs() < 0.01);
             }),
         unshaped_line_end_uses_core_grapheme_boundaries: clusters(|source, boundaries| {
             let mut view = render_preview(source, Some(&mut shaper()));
             let engine = view.engine_mut();
-            engine.lazy.as_mut().expect("projected layout").flat_lines[0].shaped = None;
+            engine.document_layout.lazy.as_mut().expect("projected layout").flat_lines[0].shaped = None;
             let line = &engine.flat_lines()[0];
-            let metrics = engine.navigation_font_metrics_for_line(line);
+            let metrics = engine.document_layout.navigation_font_metrics_for_line(line);
             let x = boundaries.windows(2).map(|pair| {
                 metrics.grapheme_advance(&source[pair[0]..pair[1]], line.font_size)
             }).sum::<f32>();
             let count = boundaries.len() - 1;
-            assert_eq!(engine.grapheme_x_for_line(line, count), x, "{source:?}");
-            assert_eq!(engine.grapheme_at_x_for_line(line, x), count, "{source:?}");
+            assert_eq!(engine.document_layout.grapheme_x_for_line(line, count), x, "{source:?}");
+            assert_eq!(engine.document_layout.grapheme_at_x_for_line(line, x), count, "{source:?}");
             assert_eq!(hit(engine, line.rect.x + x, line.rect.y + line.rect.h * 0.5), source.len());
         }),
         projected_navigation_and_deletion_follow_core_grapheme_boundaries: clusters(|source, boundaries| {
@@ -1422,11 +1424,11 @@ viebcoding 用过吗?
             }
         }),
         projected_empty_paragraph_outside_quote_uses_body_indent: preview("> quoted\n\n", |engine, source| {
-            let index = engine.projection_index();
+            let index = engine.document_layout.projection_index();
             let byte = SourceByte::new(source.len());
             let pos = index.visual_position_for_source(byte, CursorAffinity::Downstream).expect("trailing row");
             assert!(engine.flat_lines()[0].rect.x > 0.0);
-            assert_eq!(engine.projection_screen_x(engine.lazy.as_ref().expect("layout"), pos), Some(0.0));
+            assert_eq!(engine.document_layout.projection_screen_x(engine.document_layout.lazy.as_ref().expect("layout"), pos), Some(0.0));
         }),
         unshaped_navigation_preserves_proportional_font_advances: advances("Wi", false),
         unshaped_code_navigation_preserves_monospace_advances: advances("```\nWi\n```", true),
@@ -1476,7 +1478,12 @@ viebcoding 用过吗?
                         heading_placeholder(&draw, |s| s.ends_with("级标题")).expect("placeholder");
                     let line = &view.engine.flat_lines()[0];
                     assert_eq!(line.text, prefix);
-                    let style = view.engine.cached_query_style.as_ref().expect("heading style");
+                    let style = view
+                        .engine
+                        .document_layout
+                        .cached_query_style
+                        .as_ref()
+                        .expect("heading style");
                     assert_eq!(size, style.heading_font_sizes[level - 1]);
                     assert_eq!(line.font_size, size);
                     let count = crate::grapheme_map::grapheme_count(&line.text);
@@ -1558,7 +1565,7 @@ viebcoding 用过吗?
                 let draw = draw_editor(view, &edited);
                 assert!(heading_placeholder(&draw, |text| text == "三级标题").is_none());
                 let line = view.engine.flat_lines().last().expect("paragraph");
-                let style = view.engine.cached_query_style.as_ref().expect("body style");
+                let style = view.engine.document_layout.cached_query_style.as_ref().expect("body style");
                 assert_eq!(line.font_size, style.body_font_size);
                 view.set_source(source.into(), 1);
             }
@@ -1640,7 +1647,7 @@ viebcoding 用过吗?
             assert!(painted.0 > before.0);
             assert_eq!(painted.1, before.1);
             let line = view.engine.flat_lines().last().expect("indented line");
-            let metrics = view.engine.navigation_font_metrics_for_line(line);
+            let metrics = view.engine.document_layout.navigation_font_metrics_for_line(line);
             let advance = metrics.grapheme_x(SOFT_TAB, SOFT_TAB.len(), line.font_size);
             assert!((painted.0 - before.0 - advance).abs() < f32::EPSILON);
         }),
@@ -1676,7 +1683,7 @@ viebcoding 用过吗?
         markdown_editor_full_flat_lines_only_precisely_shapes_visible_blocks:
             editor(&paragraphs(0..80, |i| format!("paragraph {i} with enough text for layout\n\n")), |view, doc| {
                 viewport(view, doc, 800.0, 80.0);
-                let lazy = view.engine.lazy.as_ref().expect("layout");
+                let lazy = view.engine.document_layout.lazy.as_ref().expect("layout");
                 let count = lazy.estimated_heights.len();
                 assert!((1..count).contains(&lazy.laid_out.iter().flatten().count()));
                 assert!(!lazy.flat_lines.is_empty());
@@ -1686,7 +1693,7 @@ viebcoding 用过吗?
         markdown_editor_initial_render_highlights_only_visible_code_blocks:
             editor(&paragraphs(0..300, |i| format!("```rust\nfn function_{i}() {{}}\n```\n\n")), |view, doc| {
                 viewport(view, doc, 800.0, 240.0);
-                let lazy = view.engine.lazy.as_ref().expect("layout");
+                let lazy = view.engine.document_layout.lazy.as_ref().expect("layout");
                 let limit = lazy.source.blocks().len() / 2;
                 let code = lazy.laid_out.iter().flatten().filter_map(|block| match &block.kind {
                     crate::layout::LaidOutBlockKind::CodeBlock { lines, .. } => Some(lines),
@@ -1700,24 +1707,24 @@ viebcoding 用过吗?
             editor(&paragraphs(0..100, |i| format!("paragraph {i} for scrollbar drag verification\n\n")), |view, doc| {
                 let mut fresh = editor_fixture(doc);
                 assert!(scroller(&mut fresh).restore_y(180.0));
-                assert!((fresh.engine.scroll_y - 180.0).abs() < 0.01);
+                assert!((fresh.engine.document_layout.scroll_y - 180.0).abs() < 0.01);
                 viewport(view, doc, 800.0, 160.0);
                 assert!(view.scrollable().expect("scrollable").content_height() > 1000.0);
-                assert_eq!(view.engine.scroll_y, 0.0);
+                assert_eq!(view.engine.document_layout.scroll_y, 0.0);
                 assert!(!scroller(view).restore_y(f32::NAN));
                 assert!(!scroller(view).restore_ratio(f32::NAN));
-                assert_eq!(view.engine.scroll_y, 0.0);
+                assert_eq!(view.engine.document_layout.scroll_y, 0.0);
                 assert!(scroller(view).restore_y(600.0));
-                assert!((view.engine.scroll_y - 600.0).abs() < 0.5);
+                assert!((view.engine.document_layout.scroll_y - 600.0).abs() < 0.5);
                 viewport(view, doc, 800.0, 160.0);
-                assert!((view.engine.scroll_y - 600.0).abs() < 40.0);
-                let lazy = view.engine.lazy.as_ref().expect("layout");
-                assert!(lazy.laid_out[lazy.block_at_y(view.engine.scroll_y)].is_some());
+                assert!((view.engine.document_layout.scroll_y - 600.0).abs() < 40.0);
+                let lazy = view.engine.document_layout.lazy.as_ref().expect("layout");
+                assert!(lazy.laid_out[lazy.block_at_y(view.engine.document_layout.scroll_y)].is_some());
                 assert!(scroller(view).restore_ratio(1.0));
                 let height = view.scrollable().expect("scrollable").content_height();
-                near(view.engine.scroll_y, (height - 160.0).max(0.0));
+                near(view.engine.document_layout.scroll_y, (height - 160.0).max(0.0));
                 assert!(scroller(view).restore_y(0.0));
-                assert_eq!(view.engine.scroll_y, 0.0);
+                assert_eq!(view.engine.document_layout.scroll_y, 0.0);
             }),
     }
 
@@ -1776,7 +1783,7 @@ viebcoding 用过吗?
     }
 
     fn layout_snapshot(engine: &BlockViewEngine) -> (Vec<(String, i32)>, i32) {
-        (visible_line_snapshots(engine), engine.content_height.round() as i32)
+        (visible_line_snapshots(engine), engine.document_layout.content_height.round() as i32)
     }
 
     fn byte_offset_for_line(source: &str, line_number: usize) -> usize {
@@ -1830,7 +1837,7 @@ viebcoding 用过吗?
         }
         view.set_cursor_byte(source.len());
         view.set_preedit("拼音".into(), Some((6, 6)));
-        let expected = view.engine.base_font_size * dpi;
+        let expected = view.engine.document_layout.base_font_size * dpi;
         let draw = draw_at_dpi(&mut view, source, dpi);
         let (left, layout) = drawn_text(&draw).find(|(_, l)| l.text == "拼音").expect("IME text");
         let end = left + layout.shaped.width;
@@ -1888,7 +1895,7 @@ viebcoding 用过吗?
         editor_cursor_rect_uses_text_height_not_line_box: composition(HELLO, |view, doc, byte| {
             draw_editor(view, doc);
             let height = view.cursor_screen_rect(byte).expect("caret after render").3;
-            assert!((height - view.engine.base_font_size).abs() < 0.01);
+            assert!((height - view.engine.document_layout.base_font_size).abs() < 0.01);
         }),
         editor_preedit_cursor_follows_materialized_preedit_layout: composition(HELLO, |view, doc, _| {
             let base = painted_cursor(view, doc, 1.0);
@@ -1951,7 +1958,7 @@ viebcoding 用过吗?
     }
 
     fn assert_no_grid(engine: &BlockViewEngine) {
-        let lazy = engine.lazy.as_ref().expect("published layout");
+        let lazy = engine.document_layout.lazy.as_ref().expect("published layout");
         let block = lazy.laid_out[0].as_ref().expect("visible code block");
         let crate::layout::LaidOutBlockKind::CodeBlock { lines, .. } = &block.kind else {
             panic!("expected a fenced code block");
@@ -2057,13 +2064,13 @@ viebcoding 用过吗?
                 let theme = dark_theme();
                 let style = crate::test_utils::default_style();
                 let mut engine = BlockViewEngine::new();
-                engine.set_edit_source(Some(source.into()));
+                engine.document_layout.set_edit_source(Some(source.into()));
                 let mut builds = 0;
                 let mut render = |engine: &mut BlockViewEngine| {
-                    engine.render(&theme, 800.0, 600.0, 0.0, 0.0, &style, |style| {
+                    engine.document_layout.render_with_mode(&theme, 800.0, 600.0, 0.0, 0.0, &style, |style| {
                         builds += 1;
                         MarkdownDoc::build(&crate::parser::parse_markdown(source), style)
-                    }, Some(shaper), doc, true, false);
+                    }, Some(shaper), doc, LayoutMaterializationMode::FullFlatLines);
                 };
                 render(&mut engine);
                 engine.set_sel_anchor_byte(Some(locate(source, "中文")));
@@ -2326,7 +2333,7 @@ viebcoding 用过吗?
 
     fn canonical_hit(view: &EditorView, byte: usize) -> Option<bool> {
         let engine = &view.engine;
-        let index = engine.projection_index();
+        let index = engine.document_layout.projection_index();
         let pos =
             index.visual_position_for_source(SourceByte::new(byte), CursorAffinity::Downstream)?;
         let expected = index.source_anchor_at(1, pos).expect("source anchor").byte.get();
@@ -2348,8 +2355,8 @@ viebcoding 用过吗?
         active_code_block_cursor_uses_shaped_code_font_geometry:
             caret(CODE, &[locate(CODE, "abcdefghij") + 8], |view, byte| {
                 let engine = &view.engine;
-                let pos = engine.cursor_visual_position_for_byte(byte, CursorAffinity::Downstream).expect("visual caret");
-                let lazy = engine.lazy.as_ref().expect("layout");
+                let pos = engine.document_layout.cursor_visual_position_for_byte(byte, CursorAffinity::Downstream).expect("visual caret");
+                let lazy = engine.document_layout.lazy.as_ref().expect("layout");
                 let row = lazy.flat_line_for_projection(pos.projection_line_idx).expect("code row");
                 let line = &engine.flat_lines()[row.get()];
                 assert!((caret_rect(engine).0 - (line.rect.x + prefix_advance(line, 8))).abs() < 0.01);
@@ -2364,8 +2371,8 @@ viebcoding 用过吗?
         markdown_editor_hit_test_edit_target_exposes_table_cell_caret:
             caret(TABLE, &[locate(TABLE, "right")], |view, byte| {
                 let (x, y, _, h) = caret_rect(&view.engine);
-                let target = view.hit_test_edit_target(x, y + h * 0.5, 0.0, 0.0).flatten();
-                let Some(ui::plugin::EditHitTarget::TextCaret { byte_offset, selection_scope }) = target else {
+                let target = view.hit_test_edit_target(x, y + h * 0.5, 0.0, 0.0);
+                let ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::TextCaret { byte_offset, selection_scope }) = target else {
                     panic!("expected table caret");
                 };
                 assert_eq!(byte_offset, byte);
@@ -2545,8 +2552,8 @@ viebcoding 用过吗?
                 let line = &engine.flat_lines()[row];
                 assert!(line.rect.x > 0.0);
                 let x = caret_rect(engine).0;
-                let index = engine.grapheme_at_x_for_line(line, x - line.rect.x);
-                let expected = engine.byte_from_flat_line_and_visual_grapheme(
+                let index = engine.document_layout.grapheme_at_x_for_line(line, x - line.rect.x);
+                let expected = engine.document_layout.byte_from_flat_line_and_visual_grapheme(
                     crate::selection::FlatLineIdx::new(row), GraphemeIdx::new(index),
                 ).expect("target byte");
                 assert_eq!(engine.visual_move(byte, Down, Some(x)), Some(expected));
@@ -2578,7 +2585,7 @@ viebcoding 用过吗?
         assert!(bytes.len() >= 3);
         let byte = bytes[bytes.len() / 2];
         view.set_cursor_byte(byte);
-        view.engine.scroll_y = scroll;
+        view.engine.document_layout.scroll_y = scroll;
         render_width(&mut view, source, 160.0);
         let (x, y, width, height) = caret_rect(&view.engine);
         let (hit_x, boundaries) = if scroll == 0.0 {
@@ -2662,14 +2669,14 @@ viebcoding 用过吗?
             let byte = 3;
             let (mut view, initial_y) = scrolled_viewport(&doc, byte, 120.0, 3000.0);
             assert!((0.0..120.0).contains(&initial_y));
-            let lazy = view.engine.lazy.as_ref().expect("viewport layout");
+            let lazy = view.engine.document_layout.lazy.as_ref().expect("viewport layout");
             let mid = lazy.estimated_heights.len() / 2;
             assert!(lazy.laid_out[mid].is_none());
             assert_eq!(lazy.retained_projection_count(mid), 0);
             assert!(editable_y(&view, byte) < -1000.0);
             assert!(view.editable_mut().expect("editable").reveal_cursor(byte));
             viewport(&mut view, &doc, 800.0, 120.0);
-            assert!(view.engine.scroll_y < 50.0);
+            assert!(view.engine.document_layout.scroll_y < 50.0);
         },
         offscreen_cursor_directional_navigation_crosses_paragraphs_rules_and_tables: {
             let doc = &offscreen_table();
@@ -2720,14 +2727,14 @@ viebcoding 用过吗?
             }),
         large_mixed_markdown_initial_render_and_scroll_stay_fast_and_bounded: editor(&MIXED.repeat(300), |view, doc| {
             viewport(view, doc, 800.0, 400.0);
-            assert!(view.engine.lazy.as_ref().expect("layout").estimated_heights.len() >= 1800);
+            assert!(view.engine.document_layout.lazy.as_ref().expect("layout").estimated_heights.len() >= 1800);
             for _ in 0..20 {
                 scroller(view).scroll(350.0, 400.0);
                 viewport(view, doc, 800.0, 400.0);
-                let lazy = view.engine.lazy.as_ref().expect("layout");
+                let lazy = view.engine.document_layout.lazy.as_ref().expect("layout");
                 assert!(lazy.laid_out.iter().flatten().count() < 80);
             }
-            assert!(view.engine.content_height > 20_000.0);
+            assert!(view.engine.document_layout.content_height > 20_000.0);
         }),
     }
 }
@@ -2814,13 +2821,13 @@ mod tests {
         blockquote_marker_byte_selection_highlight_reuses_prepared_source_line_index:
             document("> quoted text\n\nparagraph", |text, doc| {
                 let mut engine = BlockViewEngine::<MarkdownDoc>::new();
-                engine.set_edit_source(Some(text.into()));
+                engine.document_layout.set_edit_source(Some(text.into()));
                 let style = crate::test_utils::default_style();
                 let parsed = crate::parser::parse_markdown(text);
                 let theme = ui::theme::test_theme();
-                engine.rebuild_layout(
+                engine.document_layout.rebuild_layout(
                     MarkdownDoc::build(&parsed, &style), &style, 800.0, 600.0, None,
-                    &AppCodeHighlighter { theme: &theme }, doc, LayoutMaterializationMode::FullPrecise,
+                    &AppCodeHighlighter { theme: &theme }, doc, LayoutMaterializationMode::FullFlatLines,
                 );
                 SOURCE_LINE_MAP_BUILD_COUNT.with(|count| count.set(0));
                 engine.set_sel_anchor_byte(Some(2));

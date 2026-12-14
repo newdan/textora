@@ -115,14 +115,16 @@ fn rule_activation_roundtrip_restores_geometry_and_total_height() {
         let mut view = rule_fixture(source, 0, dpi_scale);
         let before_rects: Vec<_> =
             view.engine().flat_lines().iter().map(|line| line.rect).collect();
-        let before_height = view.engine.lazy.as_ref().expect("fixture has layout").total_height;
+        let before_height =
+            view.engine.document_layout.lazy.as_ref().expect("fixture has layout").total_height;
         view.engine.handle_set_cursor_byte(marker_start);
         render_rule_fixture(&mut view, source, dpi_scale);
         assert!(view.engine().flat_lines().iter().any(|line| line.text == "---"));
         view.engine.handle_set_cursor_byte(0);
         render_rule_fixture(&mut view, source, dpi_scale);
         let after_rects: Vec<_> = view.engine().flat_lines().iter().map(|line| line.rect).collect();
-        let after_height = view.engine.lazy.as_ref().expect("fixture has layout").total_height;
+        let after_height =
+            view.engine.document_layout.lazy.as_ref().expect("fixture has layout").total_height;
         assert_eq!(before_rects, after_rects);
         assert_eq!(before_height, after_height);
     }

@@ -4,6 +4,12 @@ use ui::plugin::ViewPluginCapabilities;
 use crate::app::App;
 use crate::document_fixture::DocumentFixture;
 
+pub(crate) const EXPECTED_MARKDOWN_PLUGIN: &str = if cfg!(feature = "markdown") {
+    ui::plugin::PLUGIN_MARKDOWN_EDITOR
+} else {
+    ui::plugin::PLUGIN_EDITOR
+};
+
 pub(crate) struct AppTestSession;
 
 impl AppTestSession {

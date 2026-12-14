@@ -2,10 +2,11 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use textora_core::buffer::EditHistoryKind;
 use textora_core::buffer::text_buffer::{CursorMovement, TextBuffer};
 use textora_core::document::ReadableDocument;
 use textora_core::highlight::{FILE_ASSOCIATIONS, Language};
-use textora_core::types::{ByteIndex, GraphemeOffset, LogicalPoint};
+use textora_core::types::{ByteIndex, CursorAffinity, GraphemeOffset, LogicalPoint, VisualPoint};
 
 use crate::document::CursorState;
 use crate::file_safety::DiskRevision;
@@ -14,7 +15,7 @@ use crate::line_index::LineIndex;
 /// Headless document model that owns persistent editing state without any
 /// viewport or rendering data.
 pub struct DocumentModel {
-    pub tb: TextBuffer,
+    text_buffer: TextBuffer,
     pub line_index: LineIndex,
     pub file_path: Option<PathBuf>,
     pub disk_revision: Option<DiskRevision>,
@@ -50,10 +51,10 @@ impl fmt::Display for DocumentSaveError {
 impl std::error::Error for DocumentSaveError {}
 
 impl DocumentModel {
-    pub fn new(tb: TextBuffer) -> Self {
-        let line_index = LineIndex::rebuild_from(&tb);
+    pub fn new(text_buffer: TextBuffer) -> Self {
+        let line_index = LineIndex::rebuild_from(&text_buffer);
         Self {
-            tb,
+            text_buffer,
             line_index,
             file_path: None,
             disk_revision: None,
@@ -88,7 +89,7 @@ impl DocumentModel {
         document.file_path = Some(path.to_owned());
         document.disk_revision = crate::file_safety::capture_revision(path).ok();
         document.crlf = crlf;
-        document.tb.set_crlf(crlf);
+        document.text_buffer.set_crlf(crlf);
         document.set_language_from_path(path);
         document
     }
@@ -129,12 +130,12 @@ impl DocumentModel {
                 content_bytes.extend_from_slice(&chunk[..take]);
                 offset += take;
             }
-            let mut tb = TextBuffer::new(false).expect("TextBuffer creation failed");
+            let mut text_buffer = TextBuffer::new(false).expect("TextBuffer creation failed");
             if !content_bytes.is_empty() {
                 let sanitized = replace_null_bytes(&content_bytes);
-                tb.write_raw(&sanitized);
+                text_buffer.write_raw(&sanitized);
             }
-            tb
+            text_buffer
         } else {
             TextBuffer::from_gap_buffer(buffer).expect("TextBuffer creation failed")
         };
@@ -178,15 +179,11 @@ impl DocumentModel {
     }
 
     pub fn text_buffer(&self) -> &TextBuffer {
-        &self.tb
-    }
-
-    pub fn tb(&self) -> &TextBuffer {
-        &self.tb
+        &self.text_buffer
     }
 
     pub fn cursor_offset(&self) -> ByteIndex {
-        self.tb.cursor_offset()
+        self.text_buffer.cursor_offset()
     }
 
     pub fn line_byte_offset(&self, document_line: usize) -> Option<usize> {
@@ -202,12 +199,12 @@ impl DocumentModel {
         if requested_length == 0 {
             return Cow::Borrowed(&[]);
         }
-        let total_length = self.tb.text_length();
+        let total_length = self.text_buffer.text_length();
         if range.start >= total_length {
             return Cow::Borrowed(&[]);
         }
         let available_length = requested_length.min(total_length - range.start);
-        let first_chunk = self.tb.read_forward(range.start);
+        let first_chunk = self.text_buffer.read_forward(range.start);
         if first_chunk.len() >= available_length {
             return Cow::Borrowed(&first_chunk[..available_length]);
         }
@@ -215,7 +212,7 @@ impl DocumentModel {
         let mut bytes = Vec::with_capacity(available_length);
         let mut offset = range.start;
         while bytes.len() < available_length && offset < total_length {
-            let chunk = self.tb.read_forward(offset);
+            let chunk = self.text_buffer.read_forward(offset);
             if chunk.is_empty() {
                 break;
             }
@@ -232,32 +229,24 @@ impl DocumentModel {
         Some(self.document_bytes_in_range(offset..offset + length))
     }
 
-    pub fn doc_bytes_in_range(&self, range: std::ops::Range<usize>) -> Cow<'_, [u8]> {
-        self.document_bytes_in_range(range)
-    }
-
-    pub fn doc_line_bytes(&self, document_line: usize) -> Option<Cow<'_, [u8]>> {
-        self.document_line_bytes(document_line)
-    }
-
     pub fn line_count(&self) -> usize {
         self.line_index.line_count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tb.text_length() == 0
+        self.text_buffer.text_length() == 0
     }
 
     pub fn buffer_len(&self) -> usize {
-        self.tb.text_length()
+        self.text_buffer.text_length()
     }
 
     pub fn full_text(&self) -> String {
-        let total_length = self.tb.text_length();
+        let total_length = self.text_buffer.text_length();
         let mut bytes = Vec::with_capacity(total_length);
         let mut offset = 0;
         while offset < total_length {
-            let chunk = self.tb.read_forward(offset);
+            let chunk = self.text_buffer.read_forward(offset);
             if chunk.is_empty() {
                 break;
             }
@@ -269,7 +258,7 @@ impl DocumentModel {
     }
 
     pub fn generation(&self) -> u32 {
-        self.tb.generation()
+        self.text_buffer.generation()
     }
 
     pub fn mark_content_changed(&mut self) {
@@ -311,7 +300,7 @@ impl DocumentModel {
         self.file_path = Some(path.to_path_buf());
         self.disk_revision = Some(revision);
         self.dirty = false;
-        self.tb.mark_as_clean();
+        self.text_buffer.mark_as_clean();
         Ok(())
     }
 
@@ -342,19 +331,20 @@ impl DocumentModel {
             return false;
         }
         self.dirty = false;
-        self.tb.mark_as_clean();
+        self.text_buffer.mark_as_clean();
         true
     }
 
+    /// 移动光标并保留模型中的选区锚点，供扩展选区时使用。
     pub fn set_cursor_offset_synced(&mut self, offset: usize) {
-        self.tb.cursor_move_to_byte(ByteIndex(offset));
-        self.cursor.offset = self.tb.cursor_offset();
+        self.text_buffer.cursor_move_to_byte(ByteIndex(offset));
+        self.cursor.offset = self.text_buffer.cursor_offset();
         self.cursor.cached_line = None;
     }
 
-    pub fn sync_cursor_from_buffer(&mut self) {
-        self.cursor.offset = self.tb.cursor_offset();
-        self.cursor.selection_anchor = self.tb.selection_range().map(|(start, end)| {
+    fn sync_cursor_from_buffer(&mut self) {
+        self.cursor.offset = self.text_buffer.cursor_offset();
+        self.cursor.selection_anchor = self.text_buffer.selection_range().map(|(start, end)| {
             if self.cursor.offset == start.offset {
                 end.offset.to_usize()
             } else {
@@ -365,29 +355,40 @@ impl DocumentModel {
     }
 
     /// Capture the model selection in the buffer before recording an edit group.
-    pub fn sync_selection_to_buffer(&mut self) {
+    fn sync_selection_to_buffer(&mut self) {
         let cursor = self.cursor.offset;
-        let affinity = self.tb.cursor_affinity();
+        let affinity = self.text_buffer.cursor_affinity();
         if let Some(anchor) = self.cursor.selection_anchor {
-            self.tb.cursor_move_to_byte(ByteIndex(anchor));
-            self.tb.selection_update_offset(cursor.to_usize());
+            self.text_buffer.cursor_move_to_byte(ByteIndex(anchor));
+            self.text_buffer.selection_update_offset(cursor.to_usize());
         } else {
-            self.tb.clear_selection();
+            self.text_buffer.clear_selection();
         }
-        self.tb.set_cursor_affinity(affinity);
+        self.text_buffer.set_cursor_affinity(affinity);
     }
 
-    pub fn sync_cursor(&mut self) {
+    /// 保留锚点方向和零宽选区。记录编辑历史前再将选区写入缓冲区。
+    pub fn set_selection(&mut self, anchor: Option<usize>, cursor: usize) {
+        self.set_cursor_offset_synced(cursor);
+        self.cursor.selection_anchor = anchor;
+    }
+
+    pub fn set_cursor_affinity(&mut self, affinity: CursorAffinity) {
+        self.text_buffer.set_cursor_affinity(affinity);
+    }
+
+    pub fn cursor_move_to_visual(&mut self, position: VisualPoint) {
+        self.text_buffer.cursor_move_to_visual(position);
         self.sync_cursor_from_buffer();
     }
 
     pub fn cursor_move_to_offset(&mut self, offset: usize) {
-        self.tb.cursor_move_to_byte(ByteIndex(offset));
+        self.text_buffer.cursor_move_to_byte(ByteIndex(offset));
         self.sync_cursor_from_buffer();
     }
 
     pub fn cursor_move_to_grapheme_offset(&mut self, offset: GraphemeOffset) {
-        self.tb.cursor_move_to_grapheme_offset(offset, &self.line_index);
+        self.text_buffer.cursor_move_to_grapheme_offset(offset, &self.line_index);
         self.sync_cursor_from_buffer();
     }
 
@@ -398,7 +399,7 @@ impl DocumentModel {
     ) {
         let line_start = self.line_index.grapheme_offset_of_line(document_line);
         let local_offset = offset.to_usize().saturating_sub(line_start.to_usize());
-        self.tb.cursor_move_to_logical(LogicalPoint {
+        self.text_buffer.cursor_move_to_logical(LogicalPoint {
             line: document_line,
             grapheme_column: local_offset,
         });
@@ -418,9 +419,18 @@ impl DocumentModel {
     pub fn grapheme_offset_to_byte(&self, offset: GraphemeOffset) -> usize {
         let (line, line_local_grapheme) = self.line_index.line_at_grapheme_offset(offset);
         let line_start = self.line_index.offsets[line];
-        let line_end =
-            self.line_index.offsets.get(line + 1).copied().unwrap_or_else(|| self.tb.text_length());
-        crate::line_index::grapheme_to_byte(&self.tb, line_start, line_end, line_local_grapheme)
+        let line_end = self
+            .line_index
+            .offsets
+            .get(line + 1)
+            .copied()
+            .unwrap_or_else(|| self.text_buffer.text_length());
+        crate::line_index::grapheme_to_byte(
+            &self.text_buffer,
+            line_start,
+            line_end,
+            line_local_grapheme,
+        )
     }
 
     pub fn byte_to_grapheme_offset(&self, byte_offset: usize) -> GraphemeOffset {
@@ -429,30 +439,38 @@ impl DocumentModel {
             Err(line) => line.saturating_sub(1),
         };
         let line_start = self.line_index.offsets[line];
-        let line_end =
-            self.line_index.offsets.get(line + 1).copied().unwrap_or_else(|| self.tb.text_length());
-        let grapheme_count =
-            crate::line_index::count_graphemes_before(&self.tb, line_start, line_end, byte_offset);
+        let line_end = self
+            .line_index
+            .offsets
+            .get(line + 1)
+            .copied()
+            .unwrap_or_else(|| self.text_buffer.text_length());
+        let grapheme_count = crate::line_index::count_graphemes_before(
+            &self.text_buffer,
+            line_start,
+            line_end,
+            byte_offset,
+        );
         self.line_index.grapheme_offset_of_line(line) + grapheme_count
     }
 
     pub fn cursor_move_left(&mut self) {
-        self.tb.cursor_move_delta(CursorMovement::Grapheme, -1);
+        self.text_buffer.cursor_move_delta(CursorMovement::Grapheme, -1);
         self.sync_cursor_from_buffer();
     }
 
     pub fn cursor_move_right(&mut self) {
-        self.tb.cursor_move_delta(CursorMovement::Grapheme, 1);
+        self.text_buffer.cursor_move_delta(CursorMovement::Grapheme, 1);
         self.sync_cursor_from_buffer();
     }
 
     pub fn cursor_move_word_left(&mut self) {
-        self.tb.cursor_move_delta(CursorMovement::Word, -1);
+        self.text_buffer.cursor_move_delta(CursorMovement::Word, -1);
         self.sync_cursor_from_buffer();
     }
 
     pub fn cursor_move_word_right(&mut self) {
-        self.tb.cursor_move_delta(CursorMovement::Word, 1);
+        self.text_buffer.cursor_move_delta(CursorMovement::Word, 1);
         self.sync_cursor_from_buffer();
     }
 
@@ -469,11 +487,11 @@ impl DocumentModel {
     }
 
     pub fn cursor_move_up(&mut self) {
-        let position = self.tb.cursor_logical_pos();
+        let position = self.text_buffer.cursor_logical_pos();
         if position.line == 0 {
             return;
         }
-        self.tb.cursor_move_to_logical(LogicalPoint {
+        self.text_buffer.cursor_move_to_logical(LogicalPoint {
             grapheme_column: position.grapheme_column,
             line: position.line - 1,
         });
@@ -481,8 +499,8 @@ impl DocumentModel {
     }
 
     pub fn cursor_move_down(&mut self) {
-        let position = self.tb.cursor_logical_pos();
-        self.tb.cursor_move_to_logical(LogicalPoint {
+        let position = self.text_buffer.cursor_logical_pos();
+        self.text_buffer.cursor_move_to_logical(LogicalPoint {
             grapheme_column: position.grapheme_column,
             line: position.line + 1,
         });
@@ -534,15 +552,14 @@ impl DocumentModel {
     }
 
     pub fn select_all(&mut self) {
-        self.cursor.selection_anchor = Some(0);
-        self.set_cursor_offset_synced(self.buffer_len());
+        self.set_selection(Some(0), self.buffer_len());
     }
 
     pub fn word_select_at(&self, offset: usize) -> (usize, usize) {
-        if self.tb.text_length() == 0 || offset >= self.tb.text_length() {
+        if self.text_buffer.text_length() == 0 || offset >= self.text_buffer.text_length() {
             return (offset, offset);
         }
-        let range = textora_core::buffer::word_select(&self.tb, offset);
+        let range = textora_core::buffer::word_select(&self.text_buffer, offset);
         (range.start, range.end)
     }
 
@@ -563,49 +580,49 @@ impl DocumentModel {
 
     pub fn extend_selection_left(&mut self) {
         self.ensure_selection_active();
-        self.tb.cursor_move_delta(CursorMovement::Grapheme, -1);
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.text_buffer.cursor_move_delta(CursorMovement::Grapheme, -1);
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_right(&mut self) {
         self.ensure_selection_active();
-        self.tb.cursor_move_delta(CursorMovement::Grapheme, 1);
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.text_buffer.cursor_move_delta(CursorMovement::Grapheme, 1);
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_up(&mut self) {
         self.ensure_selection_active();
-        let position = self.tb.cursor_logical_pos();
+        let position = self.text_buffer.cursor_logical_pos();
         if position.line == 0 {
             return;
         }
-        self.tb.cursor_move_to_logical(LogicalPoint {
+        self.text_buffer.cursor_move_to_logical(LogicalPoint {
             grapheme_column: position.grapheme_column,
             line: position.line - 1,
         });
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_down(&mut self) {
         self.ensure_selection_active();
-        let position = self.tb.cursor_logical_pos();
-        self.tb.cursor_move_to_logical(LogicalPoint {
+        let position = self.text_buffer.cursor_logical_pos();
+        self.text_buffer.cursor_move_to_logical(LogicalPoint {
             grapheme_column: position.grapheme_column,
             line: position.line + 1,
         });
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_word_left(&mut self) {
         self.ensure_selection_active();
-        self.tb.cursor_move_delta(CursorMovement::Word, -1);
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.text_buffer.cursor_move_delta(CursorMovement::Word, -1);
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_word_right(&mut self) {
         self.ensure_selection_active();
-        self.tb.cursor_move_delta(CursorMovement::Word, 1);
-        self.set_cursor_offset_synced(self.tb.cursor_offset().to_usize());
+        self.text_buffer.cursor_move_delta(CursorMovement::Word, 1);
+        self.set_cursor_offset_synced(self.text_buffer.cursor_offset().to_usize());
     }
 
     pub fn extend_selection_to_line_start(&mut self) {
@@ -657,9 +674,9 @@ impl DocumentModel {
             return false;
         }
 
-        self.tb.cursor_move_to_byte(ByteIndex(start));
-        self.tb.selection_update_offset(end);
-        self.tb.extract_user_selection(true);
+        self.text_buffer.cursor_move_to_byte(ByteIndex(start));
+        self.text_buffer.selection_update_offset(end);
+        self.text_buffer.extract_user_selection(true);
         self.clear_selection();
         self.sync_after_edit();
         true
@@ -670,14 +687,24 @@ impl DocumentModel {
             return;
         }
         let sanitized = replace_null_bytes(bytes);
-        self.tb.write_raw(&sanitized);
+        self.text_buffer.write_raw(&sanitized);
         self.sync_after_edit();
     }
 
     pub fn replace_range(&mut self, range: std::ops::Range<usize>, text: &str) {
-        self.tb.edit_begin_grouping();
-        self.tb.replace_range(range, text.as_bytes());
-        self.tb.edit_end_grouping();
+        self.replace_range_with_history(range, text, EditHistoryKind::Standalone);
+    }
+
+    pub(crate) fn replace_range_with_history(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        history: EditHistoryKind,
+    ) {
+        self.sync_selection_to_buffer();
+        self.text_buffer.edit_begin_grouping();
+        self.text_buffer.replace_range_with_history(range, text.as_bytes(), history);
+        self.text_buffer.edit_end_grouping();
         self.sync_after_edit();
     }
 
@@ -685,25 +712,25 @@ impl DocumentModel {
         if count == 0 || self.cursor.offset == ByteIndex::ZERO {
             return;
         }
-        self.tb.delete(CursorMovement::Grapheme, -(count as isize));
+        self.text_buffer.delete(CursorMovement::Grapheme, -(count as isize));
         self.sync_after_edit();
     }
 
     pub fn delete_forward(&mut self, count: usize) {
-        if count == 0 || self.cursor.offset.to_usize() >= self.tb.text_length() {
+        if count == 0 || self.cursor.offset.to_usize() >= self.text_buffer.text_length() {
             return;
         }
-        self.tb.delete(CursorMovement::Grapheme, count as isize);
+        self.text_buffer.delete(CursorMovement::Grapheme, count as isize);
         self.sync_after_edit();
     }
 
     pub fn undo(&mut self) {
-        self.tb.undo();
+        self.text_buffer.undo();
         self.sync_after_edit();
     }
 
     pub fn redo(&mut self) {
-        self.tb.redo();
+        self.text_buffer.redo();
         self.sync_after_edit();
     }
 
@@ -712,7 +739,7 @@ impl DocumentModel {
     /// typing after the move starts a fresh undo entry; never called from
     /// post-transaction caret syncs, which are part of the edit itself.
     pub fn break_edit_merge(&mut self) {
-        self.tb.break_edit_merge();
+        self.text_buffer.break_edit_merge();
     }
 
     pub fn indent_column_offset(&self) -> usize {
@@ -730,8 +757,8 @@ impl DocumentModel {
     fn sync_after_edit(&mut self) {
         self.sync_cursor_from_buffer();
         self.mark_content_changed();
-        self.dirty = self.tb.is_dirty();
-        self.line_index = LineIndex::rebuild_from(&self.tb);
+        self.dirty = self.text_buffer.is_dirty();
+        self.line_index = LineIndex::rebuild_from(&self.text_buffer);
     }
 }
 

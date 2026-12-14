@@ -167,7 +167,7 @@ mod tests {
     use std::path::Path;
 
     use appkit_shell::prepared_tab::PreparedTab;
-    use ui::plugin::{PLUGIN_EDITOR, PLUGIN_MARKDOWN_EDITOR, PLUGIN_MINDMAP, PLUGIN_NOVEL_VIEW};
+    use ui::plugin::{PLUGIN_EDITOR, PLUGIN_MINDMAP, PLUGIN_NOVEL_VIEW};
     use ui::sidebar::NewDocumentKind;
 
     use super::{
@@ -175,8 +175,12 @@ mod tests {
         prepare_typed_untitled, prepare_untitled,
     };
     use crate::app_init::build_product_workspace;
+    use crate::app_test_session::EXPECTED_MARKDOWN_PLUGIN;
     use crate::workspace_persistence::{restore_workspace_for_test, snapshot_workspace};
     use appkit_shell::tab_runtime::TabRuntimeStore;
+
+    const EXPECTED_MINDMAP_PLUGIN: &str =
+        if cfg!(feature = "markdown") { PLUGIN_MINDMAP } else { PLUGIN_EDITOR };
 
     fn test_dimensions() -> ViewportDimensions {
         ViewportDimensions { visible_rows: 22, viewport_height: 440.0 }
@@ -202,8 +206,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("factory test directory should be created");
         let cases = [
             ("notes.txt", "plain text", PLUGIN_EDITOR),
-            ("notes.md", "# Markdown", PLUGIN_MARKDOWN_EDITOR),
-            ("notes.mmap.md", "# Mindmap", PLUGIN_MINDMAP),
+            ("notes.md", "# Markdown", EXPECTED_MARKDOWN_PLUGIN),
+            ("notes.mmap.md", "# Mindmap", EXPECTED_MINDMAP_PLUGIN),
         ];
         let workspace = build_product_workspace();
 
@@ -227,7 +231,7 @@ mod tests {
             .expect("textora text route should exist");
 
         assert_eq!(route.default_plugin, PLUGIN_EDITOR);
-        assert_eq!(route.toggle_target, Some(PLUGIN_NOVEL_VIEW));
+        assert_eq!(route.toggle_target, cfg!(feature = "markdown").then_some(PLUGIN_NOVEL_VIEW));
     }
 
     #[test]
@@ -237,7 +241,7 @@ mod tests {
 
         let prepared = prepare_external_content(&workspace, path, "# Shared", test_dimensions());
 
-        assert_prepared_file(prepared, path, "# Shared", PLUGIN_MARKDOWN_EDITOR);
+        assert_prepared_file(prepared, path, "# Shared", EXPECTED_MARKDOWN_PLUGIN);
     }
 
     #[test]
@@ -282,8 +286,8 @@ mod tests {
     fn prepare_typed_untitled_preserves_product_specification() {
         let cases = [
             (NewDocumentKind::Text, "", 0, PLUGIN_EDITOR, "未命名.txt"),
-            (NewDocumentKind::Mindmap, "#", 1, PLUGIN_MINDMAP, "未命名.mmap.md"),
-            (NewDocumentKind::Markdown, "", 0, PLUGIN_MARKDOWN_EDITOR, "未命名.md"),
+            (NewDocumentKind::Mindmap, "#", 1, EXPECTED_MINDMAP_PLUGIN, "未命名.mmap.md"),
+            (NewDocumentKind::Markdown, "", 0, EXPECTED_MARKDOWN_PLUGIN, "未命名.md"),
         ];
         let workspace = build_product_workspace();
 
@@ -319,23 +323,24 @@ mod tests {
 
         assert_eq!(
             runtimes.get(tab_id).expect("prepared runtime should be installed").plugin.name(),
-            PLUGIN_MARKDOWN_EDITOR
+            EXPECTED_MARKDOWN_PLUGIN
         );
-        assert_eq!(workspace.toggle_target(), Some(PLUGIN_EDITOR));
+        let can_toggle = cfg!(feature = "markdown");
+        assert_eq!(workspace.toggle_target(), can_toggle.then_some(PLUGIN_EDITOR));
 
         workspace.switch_plugin_with_runtime(&mut runtimes);
         assert_eq!(
             runtimes.get(tab_id).expect("toggled runtime should remain installed").plugin.name(),
             PLUGIN_EDITOR
         );
-        assert!(workspace.is_toggled_for_plugin(PLUGIN_EDITOR));
+        assert_eq!(workspace.is_toggled_for_plugin(PLUGIN_EDITOR), can_toggle);
 
         workspace.switch_plugin_with_runtime(&mut runtimes);
         assert_eq!(
             runtimes.get(tab_id).expect("restored runtime should remain installed").plugin.name(),
-            PLUGIN_MARKDOWN_EDITOR
+            EXPECTED_MARKDOWN_PLUGIN
         );
-        assert!(!workspace.is_toggled_for_plugin(PLUGIN_MARKDOWN_EDITOR));
+        assert!(!workspace.is_toggled_for_plugin(EXPECTED_MARKDOWN_PLUGIN));
     }
 
     #[test]
@@ -424,50 +429,7 @@ mod tests {
                 .expect("restored typed tab should retain its runtime")
                 .plugin
                 .name(),
-            PLUGIN_MINDMAP
+            EXPECTED_MINDMAP_PLUGIN
         );
-    }
-
-    #[test]
-    fn production_tab_creation_does_not_call_workspace_product_constructors() {
-        let workspace_source = include_str!("../../appkit-shell/src/editor_tab_set.rs");
-        let tab_dispatch_source = include_str!("dispatch/tabs.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("tab dispatch production source should precede tests");
-        let lifecycle_source = include_str!("app_lifecycle.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("application lifecycle production source should precede tests");
-        let command_dispatch_source = include_str!("dispatch/commands.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("command dispatch production source should precede tests");
-
-        for legacy_call in [
-            concat!("workspace.", "open_file_with_viewport("),
-            concat!("workspace.", "new_untitled("),
-            concat!("workspace.", "new_typed_untitled("),
-            concat!("workspace.", "push_entry_for_file("),
-        ] {
-            assert!(
-                !tab_dispatch_source.contains(legacy_call),
-                "tab dispatch still calls legacy product constructor {legacy_call}"
-            );
-        }
-        assert!(
-            !lifecycle_source.contains(concat!("workspace.", "open_external_content(")),
-            "application lifecycle still calls the legacy external-content constructor"
-        );
-        assert!(
-            !command_dispatch_source.contains(concat!("workspace.", "open_file_with_viewport(")),
-            "command dispatch still calls the legacy recent-file constructor"
-        );
-        for test_only_api in ["EditorTabSet::new()", "set_active_index_for_test"] {
-            assert!(
-                !workspace_source.contains(test_only_api),
-                "EditorTabSet still exposes productized test API {test_only_api}"
-            );
-        }
     }
 }

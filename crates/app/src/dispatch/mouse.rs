@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::app_effect::AppEffect;
 use appkit_shell::editor_runtime::{EditorNotification, EditorOutcome};
 #[cfg(feature = "markdown")]
-use ui::plugin::EditHitTarget;
+use ui::plugin::EditHitResult;
 use winit::event::ElementState;
 
 impl App {
@@ -64,13 +64,10 @@ impl App {
     }
 
     #[cfg(feature = "markdown")]
-    pub(crate) fn query_plugin_edit_hit_target(
-        &self,
-        px: f32,
-        py: f32,
-    ) -> Option<Option<EditHitTarget>> {
+    pub(crate) fn query_plugin_edit_hit_target(&self, px: f32, py: f32) -> EditHitResult {
         let bounds = self.plugin_render_bounds();
-        self.active_tab_session()?.hit_test_edit_target(px, py, bounds.x, bounds.y)
+        let Some(tab) = self.active_tab_session() else { return EditHitResult::DelegateToHost };
+        tab.hit_test_edit_target(px, py, bounds.x, bounds.y)
     }
 }
 
@@ -79,7 +76,7 @@ mod tests {
     use crate::app::App;
     use crate::app_effect::AppEffect;
     use crate::dispatch::wysiwyg::semantic_test_support::{
-        RecordedSyncMessage, SemanticPluginState, SemanticQueryResponse, app_with_semantic_plugin,
+        RecordedSyncMessage, SemanticPluginState, app_with_semantic_plugin,
     };
     use crate::document_fixture::DocumentFixture;
 
@@ -87,8 +84,8 @@ mod tests {
     use std::rc::Rc;
     use ui::canvas::CanvasPoint;
     use ui::plugin::{
-        CanvasDragPhase, CanvasDragRequest, CanvasDragResponse, EditHitTarget, EditPlan,
-        EditTransaction, ViewPlugin,
+        CanvasDragPhase, CanvasDragRequest, CanvasDragResponse, EditHitResult, EditHitTarget,
+        EditPlan, EditTransaction, ViewPlugin,
     };
     use winit::event::ElementState;
 
@@ -161,8 +158,8 @@ mod tests {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
-            Some(Some(self.state.borrow().hit_target.clone()))
+        ) -> EditHitResult {
+            EditHitResult::Hit(self.state.borrow().hit_target.clone())
         }
     }
 
@@ -458,7 +455,7 @@ mod tests {
                 let target = app.query_plugin_edit_hit_target(point.0, point.1);
                 if matches!(
                     target,
-                    Some(Some(EditHitTarget::SourceObject { source_range })) if source_range == child_range
+                    EditHitResult::Hit(EditHitTarget::SourceObject { source_range }) if source_range == child_range
                 ) {
                     child_target_seen = true;
                 }
@@ -648,9 +645,9 @@ mod tests {
     #[test]
     fn source_object_drag_ignore_keeps_object_selection() {
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            hit_target_response: SemanticQueryResponse::Target(Some(EditHitTarget::SourceObject {
+            hit_target_response: EditHitResult::Hit(EditHitTarget::SourceObject {
                 source_range: 1..5,
-            })),
+            }),
             hit_test_byte_result: Some(3),
             ..SemanticPluginState::default()
         }));
@@ -662,10 +659,7 @@ mod tests {
 
         let _ = app.dispatch_editor_mouse_input(ElementState::Pressed, press_x, press_y);
         state.borrow_mut().hit_target_response =
-            SemanticQueryResponse::Target(Some(EditHitTarget::TextCaret {
-                byte_offset: 4,
-                selection_scope: None,
-            }));
+            EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset: 4, selection_scope: None });
         let _ = app.dispatch_editor_cursor_moved(press_x + 10.0, press_y, false);
 
         let entry = app.active_tab_session().expect("active entry");
@@ -680,9 +674,9 @@ mod tests {
     }
 
     #[test]
-    fn mouse_semantic_none_consumes_press_without_byte_fallback() {
+    fn mouse_plugin_miss_consumes_press_without_byte_fallback() {
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            hit_target_response: SemanticQueryResponse::Target(None),
+            hit_target_response: EditHitResult::Miss,
             hit_test_byte_result: Some(4),
             ..SemanticPluginState::default()
         }));
@@ -735,10 +729,10 @@ mod tests {
     #[test]
     fn semantic_text_caret_press_keeps_an_anchor_for_drag_selection() {
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            hit_target_response: SemanticQueryResponse::Target(Some(EditHitTarget::TextCaret {
+            hit_target_response: EditHitResult::Hit(EditHitTarget::TextCaret {
                 byte_offset: 1,
                 selection_scope: None,
-            })),
+            }),
             ..SemanticPluginState::default()
         }));
         let mut app = app_with_semantic_plugin("abcdef", state);
@@ -759,10 +753,10 @@ mod tests {
     #[test]
     fn semantic_text_caret_double_click_selects_its_source_word() {
         let state = Rc::new(RefCell::new(SemanticPluginState {
-            hit_target_response: SemanticQueryResponse::Target(Some(EditHitTarget::TextCaret {
+            hit_target_response: EditHitResult::Hit(EditHitTarget::TextCaret {
                 byte_offset: 1,
                 selection_scope: None,
-            })),
+            }),
             ..SemanticPluginState::default()
         }));
         let mut app = app_with_semantic_plugin("title other", state);

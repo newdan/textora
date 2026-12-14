@@ -29,6 +29,7 @@ fn editor_tab_for_test(
     app.tab_session_mut(tab_id).expect("test tab session should exist")
 }
 
+#[cfg(feature = "markdown")]
 fn active_document_text(app: &App) -> String {
     app.active_tab_session().expect("active document should exist").document().full_text()
 }
@@ -1308,35 +1309,35 @@ fn regression_edit_sequence_no_cursor_desync() {
 
     // 序列: 输入 → 移动 → 删除 → 选区 → 删除选区
     dv.insert_at_cursor(b"abc");
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.cursor_move_left();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.cursor_move_right();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.delete_backward(1);
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.extend_selection_left();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.extend_selection_right();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.delete_selection();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.select_all();
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     dv.cursor_move_to_offset(0);
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 
     // 模拟 set_cursor_offset_synced 后的断言
     dv.set_cursor_offset_synced(5);
-    assert_eq!(dv.tb().cursor_offset(), dv.cursor_offset());
+    assert_eq!(dv.text_buffer().cursor_offset(), dv.cursor_offset());
 }
 
 /// 回归测试: close_entry 关闭当前活动 tab(非最后一个)后，
@@ -1631,8 +1632,8 @@ fn test_backspace_with_empty_selection() {
     // Read full text from buffer
     let mut content = Vec::new();
     let mut off = 0;
-    while off < dv.tb.text_length() {
-        let chunk = dv.tb.read_forward(off);
+    while off < dv.text_buffer().text_length() {
+        let chunk = dv.text_buffer().read_forward(off);
         if chunk.is_empty() {
             break;
         }
@@ -2233,6 +2234,18 @@ impl ui::plugin::ViewPluginCapabilities for RecordingPreviewPlugin {
 }
 
 impl ui::plugin::SelectionView for RecordingPreviewPlugin {
+    fn flat_lines(&self) -> Vec<ui::plugin::FlatLine> {
+        [("中文", 2), ("", 0), ("👩‍💻", 1)]
+            .into_iter()
+            .map(|(text, grapheme_count)| ui::plugin::FlatLine {
+                text: text.into(),
+                grapheme_count,
+                rect: ui::Rect::default(),
+                grapheme_x: Vec::new(),
+            })
+            .collect()
+    }
+
     fn has_selection(&self) -> bool {
         let state = self.state.borrow();
         state.selection_anchor.is_some()
@@ -2302,6 +2315,30 @@ impl ui::plugin::SelectionView for RecordingPreviewPlugin {
         state.selection_anchor = None;
         state.selection_cursor = None;
         true
+    }
+}
+
+#[test]
+fn preview_selection_crosses_empty_lines_by_grapheme_and_stops_at_document_edges() {
+    use appkit_core::edit_command::EditCommand::*;
+    let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingPreviewState::default()));
+    let doc = AppTestSession::document(vec!["中文".into(), String::new(), "👩‍💻".into()]);
+    let mut app = AppTestSession::with_plugin(doc, RecordingPreviewPlugin::new(state.clone()));
+    for (command, expected) in [
+        (ExtendToDocStart, (0, 0)),
+        (ExtendLeft, (0, 0)),
+        (ExtendToLineEnd, (0, 2)),
+        (ExtendRight, (1, 0)),
+        (ExtendRight, (2, 0)),
+        (ExtendRight, (2, 1)),
+        (ExtendRight, (2, 1)),
+        (ExtendToLineStart, (2, 0)),
+        (ExtendLeft, (1, 0)),
+        (ExtendLeft, (0, 2)),
+        (ExtendToDocEnd, (2, 1)),
+    ] {
+        let _ = app.dispatch_edit_command(command, &mut appkit_shell::SystemClipboard);
+        assert_eq!(state.borrow().selection_cursor, Some(expected));
     }
 }
 
@@ -2672,7 +2709,7 @@ fn wysiwyg_search_geometry_uses_the_document_match_list() {
     AppTestSession::sync_and_render_wysiwyg(&mut app);
     {
         let mut tab = app.active_tab_session_mut().expect("active Markdown editor");
-        let generation = tab.document().tb().gap_buffer().generation();
+        let generation = tab.document().generation();
         let search = tab.search_state_mut();
         search.query = "one".into();
         search.options.match_case = true;
@@ -2812,7 +2849,7 @@ fn mmap_text_caret_hit_point(app: &mut App, expected_byte_offset: usize) -> (f32
             let screen_y = bounds.y + y as f32;
             if matches!(
                 tab.hit_test_edit_target(screen_x, screen_y, bounds.x, bounds.y),
-                Some(Some(ui::plugin::EditHitTarget::TextCaret { byte_offset, .. }))
+                ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::TextCaret { byte_offset, .. })
                     if byte_offset == expected_byte_offset
             ) {
                 return (screen_x, screen_y);
@@ -2891,7 +2928,7 @@ fn mmap_node_card_bounds_in_render_bounds(
             let tab = app.active_tab_session().expect("active mmap tab");
             let matches_node = matches!(
                 tab.hit_test_edit_target(screen_x, screen_y, bounds.x, bounds.y),
-                Some(Some(ui::plugin::EditHitTarget::SourceObject { source_range }))
+                ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::SourceObject { source_range })
                     if source_range == expected_source_range
             );
             if !matches_node {
@@ -3231,7 +3268,7 @@ fn mmap_demote_adjusts_whole_subtree_and_undoes_once() {
     let mut app = app_with_mmap_source(source);
     select_mmap_source_object(&mut app, second_range);
 
-    let _ = app.dispatch_transactional_edit(ui::plugin::EditIntent::DemoteObject, None);
+    let _ = app.dispatch_transactional_edit(ui::plugin::EditIntent::DemoteObject);
     assert_eq!(active_document_text(&app), "# Root\n## First\n### Second\n#### Leaf\n");
 
     undo_active_mmap_edit(&mut app);
@@ -3299,7 +3336,7 @@ fn mmap_invalid_source_exposes_no_edit_target() {
 
     let tab = app.active_tab_session().expect("active mmap tab");
     assert_eq!(tab.document().full_text(), INVALID_SOURCE);
-    assert!(tab.hit_test_edit_target(10.0, 10.0, 0.0, 0.0).flatten().is_none());
+    assert_eq!(tab.hit_test_edit_target(10.0, 10.0, 0.0, 0.0), ui::plugin::EditHitResult::Miss);
 }
 
 #[test]
@@ -4143,7 +4180,7 @@ fn sync_plugin_state_pushes_source_and_cursor() {
 #[test]
 fn sync_plugin_state_pulls_selection_range_into_document() {
     let doc = AppTestSession::document(vec!["abcdef".to_string()]);
-    let generation = doc.tb().gap_buffer().generation();
+    let generation = doc.generation();
     let state = std::rc::Rc::new(std::cell::RefCell::new(RecordingWysiwygState {
         generation,
         selection_range: Some((1, 4)),

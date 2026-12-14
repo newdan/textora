@@ -58,10 +58,10 @@ cargo build -p textora-app
 cargo build -p notora-app
 ```
 
-Build the smaller executable with basic Markdown and mind maps, without LaTeX, Mermaid diagrams, or HTML rich paste:
+The compact build uses the standard Textora entry point with basic Markdown, mind maps and Syncthing sync. It excludes LaTeX, Mermaid diagrams and HTML rich paste. The existing `cargo lite` alias still works.
 
 ```bash
-cargo lite
+cargo compact
 ```
 
 The binary is written to `target/lite/textora`. Math and HTML tags remain visible as source text, while `mermaid` fences render as ordinary code blocks.
@@ -120,8 +120,10 @@ Markdown documents can be switched between editing and preview-oriented views. M
 | Directory | Cargo package | Responsibility |
 | --- | --- | --- |
 | [`crates/app`](crates/app) | `textora-app` | Textora product layer: windows, command routing, file workspaces, and sync integration |
+| [`crates/textora-lite`](crates/textora-lite) | `textora_lite` | Plain-text entry point using `textora-app` with its default features disabled |
 | [`crates/notora-app`](crates/notora-app) | `notora-app` | Notora product layer: library UI, note actions, autosave, and editor integration |
 | [`crates/notora-core`](crates/notora-core) | `notora-core` | Notes domain: library directories, SQLite index, note commands, and file monitoring |
+| [`crates/notora-sync`](crates/notora-sync) | `notora-sync` | Synology Note Station integration for Notora, including notebook mapping, pull, writeback and recovery |
 | [`crates/file-watch`](crates/file-watch) | `textora-file-watch` | Shared file watching backed by `notify`, used by the Textora app and Notora notes domain |
 | [`crates/appkit-core`](crates/appkit-core) | `textora-appkit-core` | Headless `DocumentModel`, `TabSet`, session persistence, and file safety |
 | [`crates/appkit-shell`](crates/appkit-shell) | `textora-appkit-shell` | Shared desktop host: `EditorRuntime`, tab runtime, input and painting pipelines, and save jobs |

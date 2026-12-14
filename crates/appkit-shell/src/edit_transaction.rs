@@ -176,8 +176,10 @@ fn delete_selection_or_adjacent_grapheme(
         ))
     } else {
         use textora_core::types::ByteIndex;
-        let target =
-            doc.tb.grapheme_boundary_delta(ByteIndex(request.cursor_byte), delta).to_usize();
+        let target = doc
+            .text_buffer()
+            .grapheme_boundary_delta(ByteIndex(request.cursor_byte), delta)
+            .to_usize();
         let (start, end) = if target < request.cursor_byte {
             (target, request.cursor_byte)
         } else {
@@ -196,11 +198,15 @@ fn delete_selection_or_adjacent_grapheme(
 }
 
 fn default_indent_text(doc: &DocumentModel) -> String {
-    if doc.tb.indent_with_tabs() { "\t".into() } else { " ".repeat(doc.tb.tab_size() as usize) }
+    if doc.text_buffer().indent_with_tabs() {
+        "\t".into()
+    } else {
+        " ".repeat(doc.text_buffer().tab_size() as usize)
+    }
 }
 
 fn default_newline_text(doc: &DocumentModel) -> String {
-    if doc.tb.is_crlf() { "\r\n".into() } else { "\n".into() }
+    if doc.text_buffer().is_crlf() { "\r\n".into() } else { "\n".into() }
 }
 
 pub fn validate_edit_transaction(
@@ -419,14 +425,8 @@ fn execute_apply_transaction(
 
 fn apply_selection(doc: &mut DocumentModel, selection: EditSelection) {
     match selection {
-        EditSelection::Caret(byte) => {
-            doc.cursor_move_to_offset(byte);
-            doc.cursor_mut().selection_anchor = None;
-        }
-        EditSelection::Range { anchor, cursor } => {
-            doc.cursor_move_to_offset(cursor);
-            doc.cursor_mut().selection_anchor = Some(anchor);
-        }
+        EditSelection::Caret(byte) => doc.set_selection(None, byte),
+        EditSelection::Range { anchor, cursor } => doc.set_selection(Some(anchor), cursor),
     }
 }
 
@@ -532,6 +532,39 @@ mod tests {
     }
 
     #[test]
+    fn reverse_selection_survives_replacement_undo_and_redo() {
+        let mut doc = document_from_text("a中b");
+        let select = EditPlan::SetSelection(EditSelection::Range { anchor: 4, cursor: 1 });
+        execute_edit_plan(select, &mut doc).expect("both endpoints are grapheme boundaries");
+        assert_eq!(doc.cursor_offset().to_usize(), 1);
+        assert_eq!(doc.cursor().selection_anchor, Some(4));
+        let request = build_edit_request(&doc, EditIntent::InsertText("x".into()));
+        execute_edit_plan(default_edit_plan(&request, &doc), &mut doc)
+            .expect("the selection covers one Chinese character");
+        assert_eq!(doc.full_text(), "axb");
+        doc.undo();
+        assert_eq!(doc.full_text(), "a中b");
+        assert_eq!(doc.cursor_offset().to_usize(), 1);
+        assert_eq!(doc.cursor().selection_anchor, Some(4));
+        doc.redo();
+        assert_eq!(doc.full_text(), "axb");
+        assert_eq!(doc.cursor_offset().to_usize(), 2);
+        assert_eq!(doc.cursor().selection_anchor, None);
+    }
+
+    #[test]
+    fn zero_width_selection_keeps_anchor_until_explicit_caret_move() {
+        let mut doc = document_from_text("a中b");
+        let select = EditPlan::SetSelection(EditSelection::Range { anchor: 4, cursor: 4 });
+        execute_edit_plan(select, &mut doc).expect("zero width range has valid endpoints");
+        assert_eq!(doc.selection_range(), Some((4, 4)));
+        assert_eq!(build_edit_request(&doc, EditIntent::DeleteBackward).selection, None);
+        execute_edit_plan(EditPlan::SetSelection(EditSelection::Caret(4)), &mut doc)
+            .expect("caret is at the end of a grapheme");
+        assert_eq!(doc.cursor().selection_anchor, None);
+    }
+
+    #[test]
     fn set_selection_changes_focus_without_creating_text_edit() {
         let mut doc = document_from_text("abcdef");
         let plan = EditPlan::SetSelection(EditSelection::Range { anchor: 1, cursor: 5 });
@@ -589,8 +622,12 @@ mod tests {
 
     #[test]
     fn default_paragraph_break_in_crlf_document_uses_crlf_sequence() {
-        let mut doc = document_from_text("firstsecond");
-        doc.tb.set_crlf(true);
+        let mut buffer =
+            textora_core::buffer::TextBuffer::new(false).expect("CRLF fixture needs a text buffer");
+        buffer.set_crlf(true);
+        buffer.write_raw(b"firstsecond");
+        buffer.mark_as_clean();
+        let mut doc = DocumentModel::new(buffer);
         doc.cursor_move_to_offset("first".len());
         let request = build_edit_request(&doc, EditIntent::InsertParagraphBreak);
 

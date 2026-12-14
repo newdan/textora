@@ -1,4 +1,4 @@
-//! EditorPlugin — 标准代码编辑器插件（Phase 1 stub 实现）。
+//! 源码视图的默认插件。共享宿主在 `editor_runtime::editor_painter` 中绘制源码。
 
 use shaping::Shaper;
 use textora_core::document::DocView;
@@ -7,8 +7,7 @@ use ui::core::paint::DrawList;
 use ui::plugin::{PluginFactory, ViewPlugin, ViewPluginCapabilities};
 use ui::theme::Theme;
 
-/// 标准编辑器插件。Phase 1 仅作为占位 stub；
-/// 实际渲染逻辑将在后续 phase 从 workspace/app 层迁移到此处。
+/// 通过 [`ui::plugin::PluginMode::Source`] 选择宿主的文本绘制路径。
 pub struct EditorPlugin {
     line_height: f32,
 }
@@ -43,7 +42,7 @@ impl PluginFactory for EditorPluginFactory {
 
 impl ViewPlugin for EditorPlugin {
     fn name(&self) -> &str {
-        "editor"
+        ui::plugin::PLUGIN_EDITOR
     }
 
     fn mode(&self) -> ui::plugin::PluginMode {
@@ -58,7 +57,6 @@ impl ViewPlugin for EditorPlugin {
         _shaper: &mut Shaper,
         _dpi_scale: f32,
     ) -> DrawList {
-        // Phase 1 stub: 返回空 DrawList，渲染仍由 app 层处理。
         DrawList::new()
     }
 }

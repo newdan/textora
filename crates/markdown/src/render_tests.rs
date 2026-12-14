@@ -1324,21 +1324,20 @@ fn focused_inline_code_draws_both_source_delimiters() {
 
 #[test]
 fn table_inline_code_delimiters_follow_focus_and_keep_source_anchors() {
-    use ui::plugin::ViewPlugin;
+    use ui::plugin::{EditableView, ViewPlugin};
 
     let source = "| heading | other |\n| --- | --- |\n| before `中文` after | `next` |";
     let code_start = source.find('`').expect("fixture contains inline code");
     let code_end = code_start + "`中文`".len();
     let next_code_cursor = source.find("next").expect("fixture contains adjacent code");
     let document = textora_core::document::StringDocView::new(source);
-    let mut editor = crate::view::MarkdownView::new();
+    let mut editor = crate::view::MarkdownEditorView::new();
     editor.set_source(source.to_owned(), 1);
-    editor.engine_mut().set_edit_source(Some(source.to_owned()));
     let mut shaper = shaping::Shaper::new().expect("focus test requires a text shaper");
     for (cursor_byte, expected_delimiters) in
         [(0, 0), (code_start + "`".len(), 2), (next_code_cursor, 2), (0, 0)]
     {
-        editor.engine_mut().handle_set_cursor_byte(cursor_byte);
+        editor.set_cursor_byte(cursor_byte);
         let drawing = ViewPlugin::render(
             &mut editor,
             &document,

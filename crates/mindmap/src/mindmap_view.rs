@@ -867,8 +867,9 @@ impl ui::plugin::EditableView for MindmapView {
         y: f32,
         _offset_x: f32,
         _offset_y: f32,
-    ) -> Option<Option<ui::plugin::EditHitTarget>> {
-        Some(self.semantic_hit_target(x, y))
+    ) -> ui::plugin::EditHitResult {
+        self.semantic_hit_target(x, y)
+            .map_or(ui::plugin::EditHitResult::Miss, ui::plugin::EditHitResult::Hit)
     }
 
     fn move_edit_target(

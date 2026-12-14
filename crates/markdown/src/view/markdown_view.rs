@@ -27,9 +27,9 @@ impl MarkdownView {
     pub fn set_source(&mut self, text: String, generation: u32) {
         if self.source.as_str() != text {
             self.source = MarkdownSource::snapshot(text);
-            self.engine.mark_source_dirty();
+            self.engine.document_layout.mark_source_dirty();
         }
-        self.engine.set_source_generation(generation);
+        self.engine.document_layout.set_source_generation(generation);
         self.cached_generation = Some(generation);
     }
 
@@ -64,12 +64,12 @@ impl MarkdownView {
         shaper: Option<&mut shaping::Shaper>,
     ) -> (DrawList, bool) {
         let style = settings.style_at_dpi(theme, dpi_scale);
-        self.engine.toc_max_depth = settings.toc_max_depth;
+        let layout = &mut self.engine.document_layout;
+        layout.toc_max_depth = settings.toc_max_depth;
         let source = &self.source;
-        let editing = self.engine.edit_source.is_some();
-        let engine = &mut self.engine;
+        let editing = layout.edit_source.is_some();
         let string_doc = textora_core::document::StringDocView::new(source);
-        engine.render_with_mode(
+        layout.render_with_mode(
             theme,
             viewport_w,
             viewport_h,
@@ -93,7 +93,7 @@ impl MarkdownView {
         &mut self.engine
     }
     pub fn scroll_y(&self) -> f32 {
-        self.engine.scroll_y
+        self.engine.document_layout.scroll_y
     }
     pub fn headings(&self) -> &[HeadingEntry] {
         self.engine.headings()
@@ -117,14 +117,15 @@ impl ViewPlugin for MarkdownView {
         shaper: &mut shaping::Shaper,
         dpi_scale: f32,
     ) -> DrawList {
-        let font_family = self.engine.base_font_family.clone();
+        let layout = &self.engine.document_layout;
+        let font_family = layout.base_font_family.clone();
         let settings = MarkdownRenderSettings {
             font_family: &font_family,
-            font_size: self.engine.base_font_size * dpi_scale,
-            line_height: self.engine.base_line_height * dpi_scale,
-            toc_max_depth: self.engine.toc_max_depth,
-            markdown_first_line_indent: self.engine.markdown_first_line_indent,
-            text_spacing_mode: self.engine.text_spacing_mode,
+            font_size: layout.base_font_size * dpi_scale,
+            line_height: layout.base_line_height * dpi_scale,
+            toc_max_depth: layout.toc_max_depth,
+            markdown_first_line_indent: layout.markdown_first_line_indent,
+            text_spacing_mode: layout.text_spacing_mode,
         };
         let (dl, _) = self.render_at_dpi(
             theme,

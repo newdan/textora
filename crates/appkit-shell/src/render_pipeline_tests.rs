@@ -15,7 +15,7 @@ fn editing_an_earlier_line_keeps_plain_text_layout_keys_stable() {
     let mut document = DocumentModel::from_lines(&["first".into(), "unchanged text".into()]);
     let mut presentation = DocumentPresentation::new(10, 10.0);
     let layout_key = |document: &DocumentModel, presentation: &mut DocumentPresentation| {
-        let bytes = document.doc_line_bytes(1).expect("the unchanged line must exist");
+        let bytes = document.document_line_bytes(1).expect("the unchanged line must exist");
         let byte_offset = document.line_byte_offset(1).expect("the unchanged line has an offset");
         super::lookup_or_prepare_cached_line(
             super::LineCacheInput {
@@ -695,76 +695,188 @@ fn debug_real_shaper_cjk_mixed() {
     }
 }
 
-// ── Cached cursor pixel_x computation tests ──
-
-/// Create mock cluster data: Vec<(byte_start, byte_end, advance)>
-fn mock_cluster_data(data: &[(usize, usize, f32)]) -> Vec<(usize, usize, f32)> {
-    data.to_vec()
+/// 第一行和第二行各有一个中文字符，末行是 ASCII。
+fn wrapped_cursor_positions(
+    column: usize,
+    after_end: bool,
+    skipped_rows: usize,
+    scope: super::ShapedLineScope,
+) -> [super::CursorRenderState; 2] {
+    use super::{CursorRenderState, LinePlacement, ShapedLineScope};
+    let source = "甲乙x";
+    let mut document = DocumentModel::from_lines(&[source.into()]);
+    document.cursor_move_to_offset(column);
+    document.cursor_mut().last_command_was_end = after_end;
+    let placement = LinePlacement {
+        doc_index: 0,
+        screen_row: 0,
+        skipped_rows,
+        sub_line_offset: 0.0,
+        active: true,
+    };
+    let subset_start = if scope == ShapedLineScope::VisualSubset { skipped_rows } else { 0 };
+    let clusters = [(0, 3, 16.0), (3, 6, 16.0), (6, 7, 8.0)];
+    let visible = &clusters[subset_start..];
+    let shaped = shaping::ShapedRun {
+        clusters: visible
+            .iter()
+            .map(|&(start, end, width)| mock_cluster(start, end, width))
+            .collect(),
+        width: visible.iter().map(|cluster| cluster.2).sum(),
+    };
+    let cached = super::CachedLine {
+        instances: vec![],
+        line_number_glyphs: vec![],
+        atlas_generation: 0,
+        visual_line_count: 3,
+        content_hash: 0,
+        visual_lines: visible
+            .iter()
+            .enumerate()
+            .map(|(i, cluster)| (i, i + 1, cluster.2))
+            .collect(),
+        visual_line_instance_starts: vec![0; visible.len()],
+        cluster_data: visible.to_vec(),
+        subset_start,
+    };
+    let skip = skipped_rows - subset_start;
+    let fresh_rows = build_advance_cache_entries(
+        &cached.visual_lines,
+        skip,
+        &shaped,
+        source.as_bytes(),
+        8.0,
+        0,
+        &mut Vec::new(),
+        10.0,
+    );
+    let cached_rows = super::build_cached_advance_cache_entries(&cached, 0, skip, 10.0);
+    [fresh_rows, cached_rows].map(|rows| {
+        let mut cursor = CursorRenderState::new();
+        cursor.sticky_x_dirty = true;
+        super::update_cursor_from_rows(&document, &mut cursor, &rows, placement, rows.len(), 10.0);
+        cursor
+    })
 }
 
 #[test]
-fn cursor_pixel_x_cached_at_start_of_line() {
-    // Single cluster [0, 10, 40.0], cursor_col=0 (at start)
-    let clusters = mock_cluster_data(&[(0, 10, 40.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 1, 0, 10, 32.0).unwrap();
-    assert_eq!(px, 32.0); // left margin only
+fn wrapped_cursor_end_and_normal_movement_choose_different_sides_on_cache_hit() {
+    for (after_end, row, x) in [(true, 0, 26.0), (false, 1, 10.0)] {
+        for cursor in wrapped_cursor_positions(3, after_end, 0, super::ShapedLineScope::FullLine) {
+            assert_eq!(cursor.cursor_visual_line, Some(row));
+            assert_eq!(cursor.cursor_visual_line_in_doc, row);
+            assert_eq!(cursor.cursor_pixel_x, x);
+            assert_eq!(cursor.sticky_x, x);
+            assert!(!cursor.sticky_x_dirty);
+        }
+    }
 }
 
 #[test]
-fn cursor_pixel_x_cached_at_cluster_boundary() {
-    // Two ASCII clusters: [0,1) advance 8, [1,2) advance 8, cursor_col=1
-    let clusters = mock_cluster_data(&[(0, 1, 8.0), (1, 2, 8.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 2, 1, 2, 32.0).unwrap();
-    assert_eq!(px, 32.0 + 8.0); // after first cluster
+fn wrapped_cursor_subset_counts_scrolled_rows_once() {
+    for scope in [super::ShapedLineScope::FullLine, super::ShapedLineScope::VisualSubset] {
+        for cursor in wrapped_cursor_positions(7, false, 2, scope) {
+            assert_eq!(cursor.cursor_visual_line, Some(0));
+            assert_eq!(cursor.cursor_visual_line_in_doc, 2);
+            assert_eq!(cursor.cursor_pixel_x, 18.0);
+            assert_eq!(cursor.sticky_x, 18.0);
+        }
+    }
 }
 
 #[test]
-fn cursor_pixel_x_cached_mid_cluster() {
-    // Multi-byte cluster [0, 3, 24.0], cursor_col=2 (inside cluster)
-    let clusters = mock_cluster_data(&[(0, 3, 24.0)]);
-    // cursor_col=2 < byte_end=3 → break without adding advance
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 1, 2, 3, 32.0).unwrap();
-    assert_eq!(px, 32.0); // left margin, cluster advance NOT added
+fn wrapped_cursor_above_viewport_does_not_move_to_the_last_visible_row() {
+    for scope in [super::ShapedLineScope::FullLine, super::ShapedLineScope::VisualSubset] {
+        for (column, after_end) in [(3, false), (6, true)] {
+            for cursor in wrapped_cursor_positions(column, after_end, 2, scope) {
+                assert_eq!(cursor.cursor_visual_line, None);
+                assert!(cursor.sticky_x_dirty);
+            }
+        }
+    }
 }
 
 #[test]
-fn cursor_pixel_x_cached_after_mid_cluster() {
-    // Multi-byte cluster [0, 3, 24.0], cursor_col=3 (at boundary after cluster)
-    let clusters = mock_cluster_data(&[(0, 3, 24.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 1, 3, 3, 32.0).unwrap();
-    assert_eq!(px, 32.0 + 24.0); // after full cluster
+fn wrapped_cursor_stays_visible_when_wrapping_trims_spaces() {
+    let mut document = DocumentModel::from_lines(&["a  b  ".into()]);
+    let placement = super::LinePlacement {
+        doc_index: 0,
+        screen_row: 0,
+        skipped_rows: 0,
+        sub_line_offset: 0.0,
+        active: true,
+    };
+    // 折行跳过续行开头的空白，留下 a 和 b 两个可见字形。
+    let rows = [0, 3].map(|start| super::AdvanceCacheEntry {
+        doc_line: 0,
+        vl_byte_start: start,
+        vl_grapheme_start: start,
+        clusters: vec![(1, 18.0, 0)],
+    });
+    for (column, expected_row, x) in [(1, 0, 18.0), (2, 0, 18.0), (3, 1, 10.0), (6, 1, 18.0)] {
+        document.cursor_move_to_offset(column);
+        let mut cursor = super::CursorRenderState::new();
+        super::update_cursor_from_rows(&document, &mut cursor, &rows, placement, rows.len(), 10.0);
+        assert_eq!(cursor.cursor_visual_line, Some(expected_row), "column {column}");
+        assert_eq!(cursor.cursor_pixel_x, x);
+    }
+    let mut cursor = super::CursorRenderState::new();
+    super::update_cursor_from_rows(&document, &mut cursor, &rows[..1], placement, rows.len(), 10.0);
+    assert_eq!(cursor.cursor_visual_line, None, "a partial cache cannot stand in for the last row");
 }
 
 #[test]
-fn cursor_pixel_x_cached_mixed_clusters() {
-    // Mixed: ASCII [0,1,8], CJK [1,4,24], ASCII [4,5,8], cursor_col=2 (inside CJK)
-    let clusters = mock_cluster_data(&[(0, 1, 8.0), (1, 4, 24.0), (4, 5, 8.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 3, 2, 5, 32.0).unwrap();
-    // Only first ASCII cluster added: 32 + 8 = 40
-    assert_eq!(px, 40.0);
+fn empty_line_uses_left_margin_and_preserves_preferred_x_during_vertical_movement() {
+    let placement = super::LinePlacement {
+        doc_index: 1,
+        screen_row: 3,
+        skipped_rows: 0,
+        sub_line_offset: 0.0,
+        active: true,
+    };
+    let mut cursor = super::CursorRenderState::new();
+    cursor.sticky_x_dirty = false;
+    cursor.sticky_x = 84.0;
+    super::place_cursor(&mut cursor, placement, 0, 32.0);
+    assert_eq!(cursor.cursor_visual_line, Some(3));
+    assert_eq!(cursor.cursor_visual_line_in_doc, 0);
+    assert_eq!(cursor.cursor_pixel_x, 32.0);
+    assert_eq!(cursor.sticky_x, 84.0);
 }
 
 #[test]
-fn cursor_pixel_x_cached_cursor_beyond_end() {
-    // cursor_col=20 > cluster_end=10 → None
-    let clusters = mock_cluster_data(&[(0, 10, 40.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 1, 20, 10, 32.0);
-    assert!(px.is_none());
-}
-
-#[test]
-fn cursor_pixel_x_cached_multiple_added() {
-    // Three ASCII clusters, cursor_col=2 → first two added
-    let clusters = mock_cluster_data(&[(0, 1, 8.0), (1, 2, 8.0), (2, 3, 8.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 3, 2, 3, 32.0).unwrap();
-    assert_eq!(px, 32.0 + 8.0 + 8.0); // first two clusters
-}
-
-#[test]
-fn cursor_pixel_x_cached_dpi_scaling() {
-    let clusters = mock_cluster_data(&[(0, 1, 10.0)]);
-    let px = super::compute_cursor_pixel_x_cached(&clusters, 0, 1, 0, 1, 64.0).unwrap();
-    assert_eq!(px, 64.0); // 32.0 * 2.0
+fn cursor_pixel_x_counts_only_complete_clusters_within_the_row() {
+    for (widths, column, margin, expected) in [
+        (&[(10, 40.0)][..], 0, 32.0, 32.0),
+        (&[(1, 8.0), (2, 8.0)], 1, 32.0, 40.0),
+        (&[(3, 24.0)], 2, 32.0, 32.0),
+        (&[(3, 24.0)], 3, 32.0, 56.0),
+        (&[(1, 8.0), (4, 24.0), (5, 8.0)], 2, 32.0, 40.0),
+        (&[(10, 40.0)], 20, 32.0, 72.0),
+        (&[(1, 8.0), (2, 8.0), (3, 8.0)], 2, 32.0, 48.0),
+        (&[(1, 10.0)], 0, 64.0, 64.0),
+        (&[], 0, 32.0, 32.0),
+    ] {
+        let mut x = margin;
+        let row = super::AdvanceCacheEntry {
+            doc_line: 0,
+            vl_byte_start: 0,
+            vl_grapheme_start: 0,
+            clusters: widths
+                .iter()
+                .enumerate()
+                .map(|(index, &(end, width))| {
+                    x += width;
+                    (end, x, index as u32)
+                })
+                .collect(),
+        };
+        assert_eq!(
+            super::cursor_x_in_row(&row, column, margin),
+            expected,
+            "{widths:?}, byte {column}"
+        );
+    }
 }
 
 #[test]
@@ -971,12 +1083,19 @@ fn long_line_shaping_plan_keeps_the_visible_rows_and_cursor_in_one_subset() {
 }
 
 #[test]
+fn full_line_cache_keeps_row_zero_when_first_painted_after_scrolling() {
+    let metadata =
+        super::render_cache_metadata_for_shaped_line(super::ShapedLineScope::FullLine, 3, 3, 0);
+    assert_eq!(metadata.subset_start, 0);
+    assert_eq!(metadata.visual_line_count, 3);
+}
+
+#[test]
 fn visual_subset_cache_metadata_preserves_doc_visual_range() {
     let metadata = super::render_cache_metadata_for_shaped_line(
         super::ShapedLineScope::VisualSubset,
         21,
         38,
-        0,
         7,
     );
 

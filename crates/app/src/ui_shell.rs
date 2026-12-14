@@ -3666,6 +3666,7 @@ mod tests {
         assert_eq!(shell.forward_key(KeyCode::Enter, Modifiers::NONE, &theme, 1.0), None);
     }
 
+    #[cfg(feature = "markdown")]
     #[test]
     fn inspector_panel_updates_existing_widget_without_rebuild() {
         let theme = test_theme();

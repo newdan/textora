@@ -1,7 +1,6 @@
-//! edit-plus core: gap buffer, unicode measurement, simd, icu, fuzzy.
+//! Textora 文本内核，提供 Unicode 导航、搜索、高亮与文件读写。
 //!
-//! The full TextBuffer (cursor, selection, history, render) is deferred
-//! to stage 6. See `buffer/text_buffer.rs.deferred` for the original.
+//! [`buffer::TextBuffer`] 管理正文、光标、选区和撤销历史。
 
 pub use document::{DocView, DocViewMut};
 

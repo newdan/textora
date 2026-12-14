@@ -68,7 +68,7 @@ impl App {
             let target_line = view_state.cursor_line.min(document.line_count().saturating_sub(1));
             if let Some(line_offset) = document.line_byte_offset(target_line) {
                 let column_offset = document
-                    .doc_line_bytes(target_line)
+                    .document_line_bytes(target_line)
                     .map(|line_bytes| {
                         let line = String::from_utf8_lossy(&line_bytes);
                         let target_column = view_state.cursor_column.min(line.chars().count());
@@ -196,7 +196,8 @@ impl App {
                 effect = effect.merge(self.dispatch_editor_shortcut(shortcut, event_loop));
             }
             crate::menu_handler::AppCommand::Edit(cmd) => {
-                effect = effect.merge(self.dispatch_edit_command(cmd, event_loop));
+                effect = effect
+                    .merge(self.dispatch_edit_command(cmd, &mut appkit_shell::SystemClipboard));
             }
             crate::menu_handler::AppCommand::ClearRecentFiles => {
                 self.workspace_services.clear_history();
@@ -338,6 +339,7 @@ mod recent_file_tests {
     use appkit_core::file_history::FileHistoryEntry;
 
     use super::App;
+    #[cfg(feature = "markdown")]
     use crate::document_fixture::DocumentFixture;
 
     #[cfg(feature = "markdown")]
@@ -393,7 +395,7 @@ mod recent_file_tests {
             assert_eq!(tab.document().cursor_column(), 2);
             assert_eq!(tab.scroll_anchor_doc_line(), 3);
             assert_eq!(tab.scroll_anchor_pixel_offset(), 8.5);
-            assert_eq!(tab.plugin_name(), ui::plugin::PLUGIN_MARKDOWN_EDITOR);
+            assert_eq!(tab.plugin_name(), crate::app_test_session::EXPECTED_MARKDOWN_PLUGIN);
         }
         assert!(app.tab_runtime(active_id).is_some());
         assert_eq!(
@@ -459,6 +461,15 @@ mod recent_file_tests {
             .generation();
 
         let effect = app.open_table_picker();
+
+        let tab = app.active_tab_session().expect("opened file should stay active");
+        assert_eq!(tab.document().generation(), generation_before);
+        assert_eq!(tab.document().full_text(), "existing text");
+        if !cfg!(feature = "markdown") {
+            assert_eq!(effect, crate::app_effect::AppEffect::NONE);
+            assert!(!app.ui_shell.active_overlay_is_modal());
+            return;
+        }
 
         assert_eq!(effect, crate::app_effect::AppEffect::REDRAW);
         assert!(app.ui_shell.active_overlay_is_modal());

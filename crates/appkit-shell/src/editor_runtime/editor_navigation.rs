@@ -196,7 +196,7 @@ impl EditorRuntime {
         let position =
             tab.hit_test_caret(0.0, 0.0, 0.0, 0.0).unwrap_or_else(|| VisualCaretPosition {
                 byte_offset: tab.document.cursor_offset().to_usize(),
-                affinity: tab.document.tb().cursor_affinity(),
+                affinity: tab.document.text_buffer().cursor_affinity(),
             });
         let Some(mut tab) = self.tab_session_mut(tab_id) else {
             return ShellEffect::NONE;
@@ -281,9 +281,8 @@ pub fn set_wysiwyg_cursor_and_selection(
     requested_cursor_byte: usize,
     selection_anchor: Option<usize>,
 ) -> usize {
-    tab.document.cursor_move_to_offset(requested_cursor_byte);
+    tab.document.set_selection(selection_anchor, requested_cursor_byte);
     let snapped_cursor_byte = tab.document.cursor_offset().to_usize();
-    tab.document.cursor_mut().selection_anchor = selection_anchor;
     tab.set_cursor_byte(snapped_cursor_byte);
     tab.set_visual_caret(VisualCaretPosition {
         byte_offset: snapped_cursor_byte,
@@ -304,26 +303,23 @@ pub fn set_wysiwyg_visual_caret_and_selection(
     if snapped_byte != position.byte_offset {
         return;
     }
-    tab.document.tb.set_cursor_affinity(position.affinity);
+    tab.document.set_cursor_affinity(position.affinity);
     tab.set_visual_caret(position);
 }
 
 pub fn apply_target_to_document(doc: &mut DocumentModel, target: EditHitTarget) {
     match target {
         EditHitTarget::TextCaret { byte_offset, .. } => {
-            doc.cursor_move_to_offset(byte_offset);
-            doc.cursor_mut().selection_anchor = None;
+            doc.set_selection(None, byte_offset);
         }
         EditHitTarget::SourceObject { source_range } => {
             let Some(source_range) = validated_source_object_range(doc, source_range) else {
                 return;
             };
-            doc.cursor_move_to_offset(source_range.end);
-            doc.cursor_mut().selection_anchor = Some(source_range.start);
+            doc.set_selection(Some(source_range.start), source_range.end);
         }
         EditHitTarget::ClearFocus => {
-            doc.cursor_move_to_offset(doc.buffer_len());
-            doc.cursor_mut().selection_anchor = None;
+            doc.set_selection(None, doc.buffer_len());
         }
     }
 }
@@ -343,7 +339,9 @@ pub(super) fn validated_source_object_range(
 
     let start = ByteIndex(source_range.start);
     let end = ByteIndex(source_range.end);
-    if !doc.tb().is_grapheme_boundary(start) || !doc.tb().is_grapheme_boundary(end) {
+    if !doc.text_buffer().is_grapheme_boundary(start)
+        || !doc.text_buffer().is_grapheme_boundary(end)
+    {
         return None;
     }
 

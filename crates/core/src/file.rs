@@ -332,7 +332,7 @@ fn decode_non_utf8_bytes(raw: Vec<u8>) -> (Vec<u8>, &'static str) {
 /// Reads the file in chunks, writing directly into the GapBuffer's gap.
 /// Memory peak ≈ file size + 64KB chunk buffer (essentially 1×).
 ///
-/// UTF-8 validation uses [`Utf8StreamValidator`] so that multi-byte
+/// UTF-8 validation uses `Utf8StreamValidator` so that multi-byte
 /// characters split across chunk boundaries stay on the fast path.
 ///
 /// Rejects binary files (null bytes in first 8KB).

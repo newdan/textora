@@ -18,7 +18,7 @@ impl<S: BlockSource> ReplacementPreedit<S> {
         }
     }
 
-    pub(super) fn preview_byte(&self, source_byte: usize) -> usize {
+    pub(super) fn preedit_byte(&self, source_byte: usize) -> usize {
         if source_byte <= self.selection.start {
             return source_byte;
         }
@@ -28,26 +28,30 @@ impl<S: BlockSource> ReplacementPreedit<S> {
         source_byte - self.selection.len() + self.inserted_len
     }
 
-    pub(super) fn source_byte(&self, preview_byte: usize) -> usize {
-        if preview_byte <= self.selection.start {
-            return preview_byte;
+    pub(super) fn source_byte(&self, preedit_byte: usize) -> usize {
+        if preedit_byte <= self.selection.start {
+            return preedit_byte;
         }
-        if preview_byte <= self.selection.start + self.inserted_len {
+        if preedit_byte <= self.selection.start + self.inserted_len {
             return self.selection.start;
         }
-        preview_byte - self.inserted_len + self.selection.len()
+        preedit_byte - self.inserted_len + self.selection.len()
     }
 }
 
 impl<S: BlockSource> BlockViewEngine<S> {
     pub(super) fn update_replacement_preedit(&mut self) {
-        let Some(context) = self.edit_ctx.as_ref().filter(|context| context.preedit_text.is_some())
+        let document = &self.document_layout;
+        let Some(context) =
+            document.edit_ctx.as_ref().filter(|context| context.preedit_text.is_some())
         else {
             self.clear_replacement_preedit();
             return;
         };
+        // 选区端点可能来自输入法布局，需由引擎映射回正文。
         let selection = self.byte_selection_range().map(|(start, end)| start..end).or_else(|| {
-            self.lazy
+            document
+                .lazy
                 .as_ref()
                 .filter(|layout| cursor_in_code_block(layout.source.blocks(), context.cursor_byte))
                 .map(|_| context.cursor_byte..context.cursor_byte)
@@ -56,7 +60,7 @@ impl<S: BlockSource> BlockViewEngine<S> {
             self.clear_replacement_preedit();
             return;
         };
-        let Some(source) = self.edit_source.as_deref() else { return };
+        let Some(source) = document.edit_source.as_deref() else { return };
         if source.get(selection.clone()).is_none() {
             return;
         }
@@ -64,16 +68,16 @@ impl<S: BlockSource> BlockViewEngine<S> {
         let requested_caret =
             selection.start + preedit_cursor_offset(preedit_text, context.preedit_cursor);
         let inserted_len = preedit_text.len();
-        let mut preview_source = source.as_str().to_owned();
-        preview_source.replace_range(selection.clone(), preedit_text);
-        let caret_byte = textora_core::unicode::grapheme_start_indices(&preview_source)
+        let mut preedit_source = source.as_str().to_owned();
+        preedit_source.replace_range(selection.clone(), preedit_text);
+        let caret_byte = textora_core::unicode::grapheme_start_indices(&preedit_source)
             .map(|(_, byte)| byte)
-            .chain(std::iter::once(preview_source.len()))
+            .chain(std::iter::once(preedit_source.len()))
             .take_while(|byte| *byte <= requested_caret)
             .last()
             .unwrap_or_default();
-        let original_spacing = self.document_layout.text_spacing_mode;
-        let original_generation = self.document_layout.source_generation;
+        let original_spacing = document.text_spacing_mode;
+        let original_generation = document.source_generation;
         let composition = self.replacement_preedit.get_or_insert_with(|| {
             Box::new(ReplacementPreedit {
                 layout: BlockViewLayout::new(),
@@ -89,9 +93,9 @@ impl<S: BlockSource> BlockViewEngine<S> {
             layout.mark_source_dirty();
         }
         if layout.edit_source.as_deref().map(MarkdownSource::as_str)
-            != Some(preview_source.as_str())
+            != Some(preedit_source.as_str())
         {
-            layout.set_edit_source(Some(preview_source));
+            layout.set_edit_source(Some(preedit_source));
             layout.mark_source_dirty();
         }
         layout.set_source_generation(original_generation);
@@ -104,10 +108,10 @@ impl<S: BlockSource> BlockViewEngine<S> {
             .map_or(&self.document_layout, |replacement| &replacement.layout)
     }
 
-    pub(super) fn preview_byte(&self, source_byte: usize) -> usize {
+    pub(super) fn preedit_byte(&self, source_byte: usize) -> usize {
         self.replacement_preedit
             .as_deref()
-            .map_or(source_byte, |replacement| replacement.preview_byte(source_byte))
+            .map_or(source_byte, |replacement| replacement.preedit_byte(source_byte))
     }
 
     pub(super) fn source_anchor(&self, anchor: SourceAnchor) -> SourceAnchor {
@@ -118,7 +122,7 @@ impl<S: BlockSource> BlockViewEngine<S> {
 
     fn clear_replacement_preedit(&mut self) {
         if self.replacement_preedit.take().is_some() {
-            self.dirty = EngineDirty::SourceChanged;
+            self.document_layout.dirty = EngineDirty::SourceChanged;
         }
     }
 }
@@ -149,10 +153,10 @@ pub(super) fn render_replacement(
     }
     preview.scroll_y = original.scroll_y;
     preview.cursor_visible = original.cursor_visible;
-    let preview_source = preview.edit_source.clone().expect("replacement preview owns its source");
+    let preedit_source = preview.edit_source.clone().expect("replacement preview owns its source");
     let mut commands = editor_render::render_engine(
         preview,
-        &preview_source,
+        &preedit_source,
         Some(composition.selection.start..composition.selection.start + composition.inserted_len),
         bounds,
         theme,
@@ -269,18 +273,19 @@ mod tests {
     fn standalone_preedit_preserves_body_font_and_caret_width() {
         let mut view = MarkdownEditorView::new();
         view.set_source(String::new(), 1);
-        view.engine.base_font_family = "Menlo".into();
+        view.engine.document_layout.base_font_family = "Menlo".into();
         view.engine.handle_set_cursor_byte(0);
         render(&mut view);
         // Exercise the fallback when the cached layout has no virtual IME projection.
-        let context = view.engine.edit_ctx.as_mut().expect("editor owns an edit context");
+        let context =
+            view.engine.document_layout.edit_ctx.as_mut().expect("editor owns an edit context");
         context.preedit_text = Some("Skill".into());
         context.preedit_cursor = Some((5, 5));
-        assert!(view.engine.standalone_preedit_render_data().is_some());
+        assert!(view.engine.document_layout.standalone_preedit_render_data().is_some());
         let mut shaper = shaping::Shaper::new().expect("preedit test requires system fonts");
         let mut commands = DrawList::new();
         super::draw_standalone_preedit(
-            &mut view.engine,
+            &mut view.engine.document_layout,
             &mut commands,
             ui::Rect::new(0.0, 0.0, 800.0, 600.0),
             &ui::theme::test_theme(),
@@ -295,7 +300,10 @@ mod tests {
             })
             .expect("fallback preedit text should render");
         assert_eq!(layout.font_family.as_deref(), Some("Menlo"));
-        assert_eq!(view.engine.standalone_preedit_cursor_advance, Some(layout.shaped.width));
+        assert_eq!(
+            view.engine.document_layout.standalone_preedit_cursor_advance,
+            Some(layout.shaped.width)
+        );
     }
 
     fn render(view: &mut MarkdownEditorView) -> DrawList {
@@ -344,7 +352,10 @@ mod tests {
 
         render(&mut view);
 
-        assert_eq!(view.engine.text_spacing_mode, ui::typography::TextSpacingMode::Verbatim);
+        assert_eq!(
+            view.engine.document_layout.text_spacing_mode,
+            ui::typography::TextSpacingMode::Verbatim
+        );
         assert_eq!(
             view.engine
                 .replacement_preedit
@@ -366,7 +377,8 @@ mod tests {
         view.set_preedit("新".into(), Some((3, 3)));
         render(view);
         assert_eq!(text(view), expected, "identical IME events must not retain a stale selection");
-        let cursor_byte = view.engine.edit_ctx.as_ref().expect("active caret").cursor_byte;
+        let cursor_byte =
+            view.engine.document_layout.edit_ctx.as_ref().expect("active caret").cursor_byte;
         let range = view
             .engine
             .selection_source_range()
@@ -452,7 +464,12 @@ mod tests {
                 assert_eq!(text(&view), expected, "source={source:?}, cursor={cursor}");
                 assert_eq!(view.source.as_str(), source);
                 assert_eq!(
-                    view.engine.edit_ctx.as_ref().expect("cursor was set").cursor_byte,
+                    view.engine
+                        .document_layout
+                        .edit_ctx
+                        .as_ref()
+                        .expect("cursor was set")
+                        .cursor_byte,
                     cursor
                 );
                 assert_eq!(view.engine.selection_source_range(), Some((range.start, range.end)));
@@ -519,9 +536,19 @@ mod tests {
         view.engine.set_preedit_text("新".into(), Some((3, 3)));
         render(&mut view);
         assert_eq!(text(&view), "a新ef");
+        let document_text = view
+            .engine
+            .document_layout
+            .flat_lines()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(document_text, original);
         view.engine.set_preedit_text(String::new(), None);
         render(&mut view);
         assert_eq!(text(&view), original);
+        assert!(std::ptr::eq(view.engine.displayed_layout(), &view.engine.document_layout));
         assert_eq!(view.engine.selection_source_range(), Some((1, 6)));
         assert_eq!(view.source.as_str(), source);
     }
@@ -537,7 +564,15 @@ mod tests {
         render(&mut view);
         view.set_source("one two".into(), 2);
         assert!(view.engine.replacement_preedit.is_none());
-        assert!(view.engine.edit_ctx.as_ref().expect("cursor remains").preedit_text.is_none());
+        assert!(
+            view.engine
+                .document_layout
+                .edit_ctx
+                .as_ref()
+                .expect("cursor remains")
+                .preedit_text
+                .is_none()
+        );
     }
 
     #[test]

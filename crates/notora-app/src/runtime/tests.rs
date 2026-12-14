@@ -417,7 +417,7 @@ fn switching_workspaces_clears_cached_encrypted_note_sessions() {
     assert!(app.document_runtime.cached_unlocked_workspace_note_session(note_id).is_none());
 }
 
-fn active_editor_input_context() -> EditorInputContext {
+pub(super) fn active_editor_input_context() -> EditorInputContext {
     EditorInputContext { focus: EditorFocus::Active, modal_blocked: false }
 }
 
@@ -897,7 +897,7 @@ fn install_registered_external(
     (identity, tab_id)
 }
 
-fn install_registered_untitled_external(
+pub(super) fn install_registered_untitled_external(
     app: &mut NotoraRuntime,
 ) -> (DocumentIdentity, appkit_core::tab_set::types::TabId) {
     let identity = app.action_runtime.create_untitled_external(DocumentKind::Markdown);
@@ -1894,6 +1894,8 @@ fn session_workspace_identity_mismatch_closes_the_unexpected_workspace() {
 
 #[test]
 fn session_restore_registers_all_external_paths_but_activates_only_the_saved_last_document() {
+    use appkit_shell::DesktopFrames;
+
     let directory = tempfile::tempdir().expect("external fixture directory should be created");
     let saved_last_path = directory.path().join("last.md");
     let other_path = directory.path().join("other.md");
@@ -1908,11 +1910,17 @@ fn session_restore_registers_all_external_paths_but_activates_only_the_saved_las
         ..crate::session::ProductSession::default()
     });
 
-    app.restore_pending_session();
+    app.after_present();
+    assert!(app.persistence_runtime.has_pending_session());
+    assert_eq!(app.editor_runtime_tab_count(), 0);
+
+    app.editor_runtime_mut().mark_frame_presented();
+    app.after_present();
+    assert!(!app.persistence_runtime.has_pending_session());
 
     let deadline = Instant::now() + Duration::from_secs(2);
     wait_while(&mut app, deadline, |app| {
-        app.action_runtime.state.external_files.sessions().len() < 2
+        app.state().external_files.sessions().len() < 2 || selected_document_tab(app).is_none()
     })
     .expect("external sessions should restore promptly");
     let selected_identity = app
@@ -3447,7 +3455,7 @@ fn pending_trash_move_rejects_a_document_changed_after_its_save_started() {
     })
     .expect("created note should install a preview tab");
     let action = AfterSave::MoveToTrash(note_id);
-    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(app.document_runtime.is_saved_revision(tab_id, saved_revision));
     app.document_runtime
         .start_pending_operation(
             tab_id,
@@ -3457,7 +3465,7 @@ fn pending_trash_move_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(!app.document_runtime.is_saved_revision(tab_id, saved_revision));
     let outcome = app
         .document_runtime
         .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
@@ -3493,7 +3501,7 @@ fn pending_note_move_rejects_a_document_changed_after_its_save_started() {
         note_id,
         target_directory: "archive".into(),
     });
-    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(app.document_runtime.is_saved_revision(tab_id, saved_revision));
     app.document_runtime
         .start_pending_operation(
             tab_id,
@@ -3503,7 +3511,7 @@ fn pending_note_move_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(!app.document_runtime.is_saved_revision(tab_id, saved_revision));
     let outcome = app
         .document_runtime
         .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
@@ -3540,7 +3548,7 @@ fn pending_title_update_rejects_a_document_changed_after_its_save_started() {
         expected_title_revision: 0,
         title: "新标题".to_owned(),
     });
-    assert!(app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(app.document_runtime.is_saved_revision(tab_id, saved_revision));
     app.document_runtime
         .start_pending_operation(
             tab_id,
@@ -3550,7 +3558,7 @@ fn pending_title_update_rejects_a_document_changed_after_its_save_started() {
     app.dispatch_action(NotoraAction::FocusRequested(FocusTarget::Editor));
     app.commit_editor_text("newer edit".to_owned());
 
-    assert!(!app.document_runtime.is_current_save(tab_id, saved_revision));
+    assert!(!app.document_runtime.is_saved_revision(tab_id, saved_revision));
     let outcome = app
         .document_runtime
         .submit_autosave(AutoSaveRequest { tab_id, content_revision: saved_revision }, None);
@@ -4030,6 +4038,29 @@ fn first_editor_drag_from_card_list_depends_on_window_focus() {
 }
 
 #[test]
+fn shutdown_persists_the_latest_session_and_settings_before_returning() {
+    let directory = tempfile::tempdir().expect("创建隔离的产品目录");
+    let paths = NotoraPaths::from_config_directory(directory.path().join("notora"))
+        .expect("初始化产品路径");
+    let mut app = NotoraRuntime::with_paths(paths.clone()).expect("创建无窗口应用");
+    let word_wrap = !app.persistence_runtime.product_settings().editor.word_wrap;
+    app.persistence_runtime
+        .apply_settings_update(crate::settings_overlay::ProductSettingsUpdate::WordWrap(word_wrap));
+    app.toggle_navigation_from_title_bar();
+    let expected_session = app.capture_product_session();
+
+    app.shutdown();
+
+    assert!(paths.session_file.is_file());
+    let saved = crate::load_product_session(&paths.session_file);
+    assert_eq!(saved.diagnostic, None);
+    assert_eq!(saved.session, expected_session);
+    let settings = crate::load_product_settings(&paths.settings_file);
+    assert_eq!(settings.diagnostic, None);
+    assert_eq!(settings.settings.editor.word_wrap, word_wrap);
+}
+
+#[test]
 fn shutting_down_with_dirty_external_text_preserves_source_and_writes_recovery() {
     let directory = tempfile::tempdir().expect("external fixture directory should exist");
     let original = "abcdefghij\n";
@@ -4074,10 +4105,10 @@ fn regression_closed_tab_releases_pending_document_workflows() {
     app.document_runtime
         .start_pending_operation(
             tab_id,
-            PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs {
+            PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs::new(
                 external_file_id,
                 content_revision,
-            }),
+            )),
         )
         .expect("save as should be installed on its tab");
     app.record_autosave_failure(
@@ -4142,6 +4173,37 @@ fn closing_a_dirty_untitled_file_can_discard_its_record_and_runtime_tab() {
 }
 
 #[test]
+fn save_as_ignores_path_callbacks_before_disk_completion() {
+    let mut app = app();
+    let (identity, tab_id) = install_registered_untitled_external(&mut app);
+    let DocumentIdentity::ExternalFile(external_file_id) = identity else {
+        panic!("测试需要外部文件");
+    };
+    let documents = &mut app.document_runtime;
+    let content_revision =
+        documents.editor().document_summary(tab_id).expect("已打开").content_revision;
+    documents
+        .start_pending_operation(
+            tab_id,
+            PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs::new(
+                external_file_id,
+                content_revision,
+            )),
+        )
+        .expect("登记另存为");
+    documents.request_external_file_close_after_save(external_file_id);
+    let outcome = documents.complete_external_save_as_canonicalization(
+        tab_id,
+        external_file_id,
+        content_revision,
+        Err("过期路径结果".into()),
+    );
+    assert!(outcome.actions.is_empty());
+    assert!(documents.pending_operation(tab_id).is_some());
+    assert!(documents.external_file_close_is_pending(external_file_id));
+}
+
+#[test]
 fn successful_untitled_save_requested_by_close_closes_after_path_promotion() {
     let directory = tempfile::tempdir().expect("external save fixture directory should exist");
     let saved_path = directory.path().join("saved-before-close.md");
@@ -4163,10 +4225,10 @@ fn successful_untitled_save_requested_by_close_closes_after_path_promotion() {
     app.document_runtime
         .start_pending_operation(
             tab_id,
-            PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs {
+            PendingTabOperation::ExternalSaveAs(PendingExternalSaveAs::new(
                 external_file_id,
-                content_revision: prepared.content_revision,
-            }),
+                prepared.content_revision,
+            )),
         )
         .expect("save as should be installed on its tab");
     app.document_runtime.request_external_file_close_after_save(external_file_id);

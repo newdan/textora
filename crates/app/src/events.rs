@@ -23,7 +23,7 @@ use appkit_shell::window_input::{
     command_allowed_during_preedit, is_ime_process_key, ui_modifiers,
 };
 use ui::core::widget::{Event, EventCtx, MouseButton as WidgetMouseButton, WidgetAction};
-#[cfg(any(feature = "markdown", test))]
+#[cfg(feature = "markdown")]
 use ui::plugin::EditHitTarget;
 
 pub(crate) const WINDOW_RESIZE_MARGIN_LOGICAL: f32 = 6.0;
@@ -78,121 +78,78 @@ fn is_toggle_pin_shortcut(key_text: Option<&str>, modifiers: ModifiersState) -> 
     modifiers.super_key() && modifiers.shift_key() && matches!(key_text, Some("p" | "P"))
 }
 
-fn dispatch_tab_key(
-    app: &mut App,
-    key_code: &ui::core::widget::KeyCode,
-    modifiers: &ui::core::Modifiers,
-) -> bool {
-    if *key_code != ui::core::widget::KeyCode::Tab
-        || !app.active_allows_editing()
-        || !app.editor_runtime.preedit().0.is_empty()
-        || modifiers.cmd
-        || modifiers.ctrl
-        || modifiers.alt
-    {
-        return false;
-    }
-
-    let intent = if modifiers.shift {
-        ui::plugin::EditIntent::Outdent
-    } else {
-        ui::plugin::EditIntent::Indent
-    };
-    let effect = app.dispatch_transactional_edit(intent, None);
-    app.apply_effect(effect);
-    true
+fn command_route(command: AppCommand) -> Option<AppAction> {
+    Some(AppAction::ExecuteAppCommands(vec![command]))
 }
 
-/// Handle keyboard input events.
-pub(crate) fn handle_keyboard(app: &mut App, event: &winit::event::KeyEvent) -> Vec<AppAction> {
-    let mut actions = Vec::new();
-
-    // ── IME 互斥守卫 ────────────────────────────────────────────
-    // macOS + winit 0.30 会同时派发 Ime::Preedit 和 KeyboardInput。
-    // IME composition 期间禁止文档修改走 KeyboardInput 路径，
-    // 让 Ime::Commit 作为输入提交的唯一入口，避免双插入或提前删除。
-    //
-    // 条件 1：平台明确标记此键已被 IME 消费。
-    if is_ime_process_key(&event.logical_key) {
-        return actions;
-    }
-
-    let key_code =
-        crate::app_lifecycle::winit_key_to_keycode(&event.logical_key, event.text.as_deref());
-    let input_modifiers = app.editor_runtime.input_modifiers();
-    let modifiers = ui_modifiers(input_modifiers);
-
-    // 条件 2：当前正处于 IME composition（preedit_text 非空）。
-    // 必须先于插件快捷键映射检查，否则 Enter / Backspace 会通过
-    // EditIntent 直接修改文档。导航与非编辑快捷键仍可继续执行。
-    let (preedit_text, _) = app.editor_runtime.preedit();
-    if !preedit_text.is_empty() {
-        if let Some(command) = key_to_app_command(&event.logical_key, input_modifiers)
-            && match &command {
-                AppCommand::Edit(edit) => command_allowed_during_preedit(&preedit_text, edit),
-                AppCommand::EditorShortcut(_) => true,
-                _ => false,
-            }
-        {
-            actions.push(AppAction::ExecuteAppCommands(vec![command]));
-        }
-        return actions;
-    }
-
-    let markdown_editor_is_focused = app.active_plugin_name()
-        == Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR)
-        && app.active_allows_editing()
-        && app.ui_shell.keyboard_focus() == crate::ui_shell::KeyboardFocusTarget::Editor;
-    if markdown_editor_is_focused
-        && let Some(command) = markdown_semantic_shortcut(event.physical_key, input_modifiers)
-    {
-        let effect = app.dispatch_semantic_edit(command);
-        app.apply_effect(effect);
-        return Vec::new();
-    }
-
-    let mapped_intent = key_code.as_ref().and_then(|key_code| {
-        app.active_tab_session().and_then(|tab| tab.map_key_intent(key_code, &modifiers))
-    });
-    if let Some(intent) = mapped_intent {
-        let effect = app.dispatch_transactional_edit(intent, None);
-        app.apply_effect(effect);
-        return Vec::new();
-    }
-
-    if let Some(key_code) = key_code.as_ref()
-        && dispatch_tab_key(app, key_code, &modifiers)
-    {
-        return Vec::new();
-    }
-
-    let key_text = event.logical_key.to_text();
-    if is_toggle_pin_shortcut(key_text, input_modifiers) {
-        actions.push(AppAction::TogglePin);
-        return actions;
-    }
-
-    let fallback_cmd = key_to_app_command(&event.logical_key, input_modifiers);
-
-    // Reading mode: Space acts as PageDown instead of inserting a character.
-    let is_reading_mode = app.active_is_reading_mode();
-    let fallback_cmd = if is_reading_mode {
-        match fallback_cmd {
-            Some(AppCommand::Edit(appkit_core::edit_command::EditCommand::InsertChar(s)))
-                if s == " " =>
-            {
-                Some(AppCommand::Edit(appkit_core::edit_command::EditCommand::PageDown))
-            }
-            other => other,
-        }
-    } else {
-        fallback_cmd
+/// 输入法组合期间只有 Ime::Commit 能提交文本，插件的按键映射也必须绕过。
+fn preedit_route(command: Option<AppCommand>, preedit: &str) -> Option<AppAction> {
+    let command = command?;
+    let allowed = match &command {
+        AppCommand::Edit(edit) => command_allowed_during_preedit(preedit, edit),
+        AppCommand::EditorShortcut(_) => true,
+        _ => false,
     };
+    if allowed { command_route(command) } else { None }
+}
 
-    if let Some(cmd) = fallback_cmd {
-        actions.push(AppAction::ExecuteAppCommands(vec![cmd]));
+/// 只决定按键的接收者，窗口层统一执行命令和应用效果。
+pub(crate) fn route_keyboard(
+    app: &App,
+    logical_key: &winit::keyboard::Key,
+    physical_key: PhysicalKey,
+    key_code: Option<ui::KeyCode>,
+) -> Option<AppAction> {
+    if is_ime_process_key(logical_key) {
+        return None;
     }
-    actions
+    let input_modifiers = app.editor_runtime.input_modifiers();
+    let fallback = || key_to_app_command(logical_key, input_modifiers);
+    let (preedit, _) = app.editor_runtime.preedit();
+    if !preedit.is_empty() {
+        return preedit_route(fallback(), &preedit);
+    }
+
+    if app.active_plugin_name() == Some(ui::plugin::PLUGIN_MARKDOWN_EDITOR)
+        && app.active_allows_editing()
+        && app.ui_shell.keyboard_focus() == crate::ui_shell::KeyboardFocusTarget::Editor
+        && let Some(command) = markdown_semantic_shortcut(physical_key, input_modifiers)
+    {
+        return Some(AppAction::ExecuteSemanticEdit(command));
+    }
+
+    let modifiers = ui_modifiers(input_modifiers);
+    if let Some(code) = key_code
+        && let Some(tab) = app.active_tab_session()
+        && let Some(intent) = tab.map_key_intent(&code, &modifiers)
+    {
+        return Some(AppAction::ApplyEditIntent(intent));
+    }
+    if key_code == Some(ui::KeyCode::Tab)
+        && app.active_allows_editing()
+        && !modifiers.cmd
+        && !modifiers.ctrl
+        && !modifiers.alt
+    {
+        return Some(AppAction::ApplyEditIntent(if modifiers.shift {
+            ui::plugin::EditIntent::Outdent
+        } else {
+            ui::plugin::EditIntent::Indent
+        }));
+    }
+    if is_toggle_pin_shortcut(logical_key.to_text(), input_modifiers) {
+        return Some(AppAction::TogglePin);
+    }
+    use appkit_core::edit_command::EditCommand;
+    match fallback() {
+        Some(AppCommand::Edit(EditCommand::InsertChar(text)))
+            if text == " " && app.active_is_reading_mode() =>
+        {
+            command_route(AppCommand::Edit(EditCommand::PageDown))
+        }
+        Some(command) => command_route(command),
+        None => None,
+    }
 }
 
 /// Handle mouse scroll events.
@@ -553,7 +510,7 @@ fn table_structure_context_menu(
         return None;
     }
     app.sync_plugin_state();
-    let Some(Some(EditHitTarget::TextCaret { byte_offset, .. })) =
+    let ui::plugin::EditHitResult::Hit(EditHitTarget::TextCaret { byte_offset, .. }) =
         app.query_plugin_edit_hit_target(px, py)
     else {
         return None;
@@ -937,11 +894,23 @@ mod tests {
             tab.set_cursor_byte(next_cell);
         }
 
-        assert!(dispatch_tab_key(
-            &mut app,
-            &KeyCode::Tab,
-            &ui::core::Modifiers { shift: true, ..ui::core::Modifiers::NONE },
-        ));
+        let tab_route = |app: &App| {
+            route_keyboard(
+                app,
+                &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab),
+                PhysicalKey::Code(winit::keyboard::KeyCode::Tab),
+                Some(KeyCode::Tab),
+            )
+        };
+        app.editor_runtime.set_input_modifiers(ModifiersState::SHIFT);
+        let Some(AppAction::ApplyEditIntent(intent)) = tab_route(&app) else {
+            panic!("表格应接收 Shift+Tab")
+        };
+        assert_eq!(
+            app.active_tab_session().expect("表格标签").document().cursor_offset().0,
+            next_cell
+        );
+        let _ = app.reduce_action(AppAction::ApplyEditIntent(intent), None);
         assert_eq!(
             app.active_tab_session()
                 .expect("Markdown tab should remain active")
@@ -965,12 +934,9 @@ mod tests {
             modal_blocked: false,
         };
         app.editor_runtime.update_preedit(input_context, "拼".to_owned(), Some((0, 1)));
-        assert!(!dispatch_tab_key(&mut app, &KeyCode::Tab, &ui::core::Modifiers::NONE));
-        assert!(!dispatch_tab_key(
-            &mut app,
-            &KeyCode::Tab,
-            &ui::core::Modifiers { shift: true, ..ui::core::Modifiers::NONE },
-        ));
+        assert!(tab_route(&app).is_none());
+        app.editor_runtime.set_input_modifiers(ModifiersState::empty());
+        assert!(tab_route(&app).is_none());
         assert_eq!(
             app.active_tab_session()
                 .expect("Markdown tab should remain active")
@@ -1180,8 +1146,11 @@ mod tests {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
-            Some(self.target.borrow().clone())
+        ) -> ui::plugin::EditHitResult {
+            self.target
+                .borrow()
+                .clone()
+                .map_or(ui::plugin::EditHitResult::Miss, ui::plugin::EditHitResult::Hit)
         }
     }
 

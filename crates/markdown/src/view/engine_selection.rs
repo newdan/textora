@@ -56,9 +56,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         selection::hit_test(&lazy.flat_lines, self.scroll_y, px, py, offset_x, offset_y)
     }
 
-    pub fn selection_range(&self) -> Option<(ViewPos, ViewPos)> {
-        self.sel.range()
-    }
     pub fn word_at_pos(&self, pos: ViewPos) -> (ViewPos, ViewPos) {
         let Some(ref lazy) = self.lazy else { return (pos, pos) };
         selection::word_at_pos(&lazy.flat_lines, pos)
@@ -159,7 +156,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
             self.dirty = EngineDirty::SelectionChanged;
         }
         self.cached_dl = None;
-        self.cached_vertices = None;
         self.standalone_preedit_cursor_advance = None;
     }
 
@@ -211,16 +207,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
         self.scroll_y = self.search.scroll_to(active_idx, viewport_h, self.scroll_y);
     }
 
-    // ── Vertex cache ──
-
-    pub fn cache_vertices(&mut self, verts: Vec<GlyphVertex>) {
-        self.cached_vertices = Some(verts);
-    }
-
-    pub fn get_cached_vertices(&self) -> Option<&Vec<GlyphVertex>> {
-        self.cached_vertices.as_ref()
-    }
-
     // ── Flat lines ──
 
     pub fn flat_lines(&self) -> &[crate::layout::FlatLine] {
@@ -250,10 +236,6 @@ impl<S: BlockSource> BlockViewLayout<S> {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    pub fn sel_mut(&mut self) -> &mut SelectionState {
-        &mut self.sel
     }
 
     // ── WYSIWYG edit support ──
@@ -354,66 +336,61 @@ impl<S: BlockSource> BlockViewEngine<S> {
     }
 
     pub fn clear_selection(&mut self) {
-        self.sel.clear();
-        self.sel_anchor_byte = None;
-        self.sel_cursor_byte = None;
+        self.document_layout.sel.clear();
+        self.document_layout.sel_anchor_byte = None;
+        self.document_layout.sel_cursor_byte = None;
         self.mark_selection_changed();
     }
 
     pub fn select_all(&mut self) {
-        if let Some(lazy) = &self.document_layout.lazy {
+        let layout = &mut self.document_layout;
+        if let Some(lazy) = &layout.lazy {
             if lazy.window_scoped_projections {
-                self.document_layout.sel.clear();
+                layout.sel.clear();
             } else {
-                self.document_layout.sel.select_all(&lazy.flat_lines);
+                layout.sel.select_all(&lazy.flat_lines);
             }
-        } else if self.document_layout.edit_source.is_none() {
+        } else if layout.edit_source.is_none() {
             return;
         }
-        self.sel_anchor_byte = self.edit_source.as_ref().map(|_| 0);
-        self.sel_cursor_byte = self.edit_source.as_deref().map(|source| source.len());
+        layout.sel_anchor_byte = layout.edit_source.as_ref().map(|_| 0);
+        layout.sel_cursor_byte = layout.edit_source.as_deref().map(|source| source.len());
         self.mark_selection_changed();
     }
 
     pub fn set_sel_cursor(&mut self, pos: Option<(usize, usize)>) {
-        self.sel.cursor =
+        self.document_layout.sel.cursor =
             pos.map(|(line_idx, grapheme_pos)| ViewPos::from_indices(line_idx, grapheme_pos));
-        self.sel_cursor_byte = None;
+        self.document_layout.sel_cursor_byte = None;
         self.mark_selection_changed();
     }
 
     pub fn set_sel_anchor(&mut self, pos: Option<(usize, usize)>) {
-        self.sel.anchor =
+        self.document_layout.sel.anchor =
             pos.map(|(line_idx, grapheme_pos)| ViewPos::from_indices(line_idx, grapheme_pos));
-        self.sel_anchor_byte = None;
+        self.document_layout.sel_anchor_byte = None;
         self.mark_selection_changed();
     }
 
     pub fn set_sel_cursor_byte(&mut self, byte: Option<usize>) {
-        if byte.is_none() && self.sel_cursor_byte.is_none() && self.sel.cursor.is_none() {
+        let layout = &self.document_layout;
+        if byte.is_none() && layout.sel_cursor_byte.is_none() && layout.sel.cursor.is_none() {
             return;
         }
-        if let Some(b) = byte {
-            self.sel_cursor_byte = Some(b);
-            self.sel.cursor = self.find_flat_and_grapheme_for_byte(b);
-        } else {
-            self.sel.cursor = None;
-            self.sel_cursor_byte = None;
-        }
+        self.document_layout.sel_cursor_byte = byte;
+        self.document_layout.sel.cursor =
+            byte.and_then(|offset| self.find_flat_and_grapheme_for_byte(offset));
         self.mark_selection_changed();
     }
 
     pub fn set_sel_anchor_byte(&mut self, byte: Option<usize>) {
-        if byte.is_none() && self.sel_anchor_byte.is_none() && self.sel.anchor.is_none() {
+        let layout = &self.document_layout;
+        if byte.is_none() && layout.sel_anchor_byte.is_none() && layout.sel.anchor.is_none() {
             return;
         }
-        if let Some(b) = byte {
-            self.sel_anchor_byte = Some(b);
-            self.sel.anchor = self.find_flat_and_grapheme_for_byte(b);
-        } else {
-            self.sel.anchor = None;
-            self.sel_anchor_byte = None;
-        }
+        self.document_layout.sel_anchor_byte = byte;
+        self.document_layout.sel.anchor =
+            byte.and_then(|offset| self.find_flat_and_grapheme_for_byte(offset));
         self.mark_selection_changed();
     }
 }
@@ -425,12 +402,12 @@ mod tests {
     #[test]
     fn synchronizing_empty_selection_keeps_clean_markdown_layout() {
         let mut layout = BlockViewEngine::<crate::builder::MarkdownDoc>::new();
-        layout.dirty = EngineDirty::Clean;
+        layout.document_layout.dirty = EngineDirty::Clean;
 
         layout.set_sel_anchor_byte(None);
         layout.set_sel_cursor_byte(None);
 
-        assert_eq!(layout.dirty, EngineDirty::Clean);
+        assert_eq!(layout.document_layout.dirty, EngineDirty::Clean);
     }
 
     #[test]
@@ -438,12 +415,12 @@ mod tests {
         let mut layout = BlockViewEngine::<crate::builder::MarkdownDoc>::new();
         layout.set_sel_anchor_byte(Some(0));
         layout.set_sel_cursor_byte(Some(4));
-        layout.dirty = EngineDirty::Clean;
+        layout.document_layout.dirty = EngineDirty::Clean;
 
         layout.set_sel_anchor_byte(None);
         layout.set_sel_cursor_byte(None);
 
-        assert_eq!(layout.dirty, EngineDirty::SelectionChanged);
+        assert_eq!(layout.document_layout.dirty, EngineDirty::SelectionChanged);
         assert_eq!(layout.selection_source_range(), None);
     }
 }

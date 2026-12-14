@@ -20,7 +20,6 @@ use crate::selection::{self, FlatLineIdx, SelectionState, ViewPos};
 use crate::source_snapshot::SOURCE_LINE_MAP_BUILD_COUNT;
 use crate::source_snapshot::{MarkdownSource, SourceSnapshot};
 use crate::style::MarkdownStyle;
-use render::GlyphVertex;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -352,23 +351,8 @@ pub struct BlockViewEngine<S: BlockSource = MarkdownDoc> {
     pub(in crate::view) replacement_preedit: Option<Box<preedit::ReplacementPreedit<S>>>,
 }
 
-impl<S: BlockSource> std::ops::Deref for BlockViewEngine<S> {
-    type Target = BlockViewLayout<S>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.document_layout
-    }
-}
-
-impl<S: BlockSource> std::ops::DerefMut for BlockViewEngine<S> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.document_layout
-    }
-}
-
 /// Layout, caches, and geometry queries for one source snapshot.
-#[doc(hidden)]
-pub struct BlockViewLayout<S: BlockSource = MarkdownDoc> {
+struct BlockViewLayout<S: BlockSource = MarkdownDoc> {
     pub(in crate::view) lazy: Option<LazyLayout<S>>,
     pub(in crate::view) dirty: EngineDirty,
     pub(in crate::view) cached_style_hash: u64,
@@ -391,7 +375,6 @@ pub struct BlockViewLayout<S: BlockSource = MarkdownDoc> {
     pub(in crate::view) cached_dl: Option<DrawList>,
     pub(in crate::view) cached_dl_scroll_y: f32,
     pub(in crate::view) cached_dl_viewport: (f32, f32),
-    pub(in crate::view) cached_vertices: Option<Vec<GlyphVertex>>,
     pub(in crate::view) cached_offset_x: f32,
     pub(in crate::view) cached_offset_y: f32,
 

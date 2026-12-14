@@ -179,16 +179,6 @@ pub(crate) fn build_product_editor_runtime(
     Ok(runtime)
 }
 
-#[cfg(test)]
-mod product_runtime_assembly_tests {
-    #[test]
-    fn product_factory_keeps_plugin_registration_outside_shared_shell() {
-        let source = include_str!("app_init.rs");
-        assert!(source.contains("EditorRuntime::new(EditorRuntimeConfig"));
-        assert!(source.contains("register_plugin_factory"));
-    }
-}
-
 fn settings_from_persisted(
     persisted: &crate::settings_io::PersistedSettings,
 ) -> ui::settings::Settings {
@@ -426,7 +416,7 @@ impl App {
                     let vp_w = screen_w
                         - metrics.scrollbar_reserve
                         - self.editor_left_margin(dv.line_count());
-                    let anchor_bytes = dv.doc_line_bytes(anchor_doc).unwrap_or_default();
+                    let anchor_bytes = dv.document_line_bytes(anchor_doc).unwrap_or_default();
                     let expected_hash = appkit_core::content_hash::content_hash(
                         anchor_bytes.as_ref(),
                         aoff,
@@ -489,7 +479,7 @@ impl App {
             // Collect line strings for viewport range
             let mut vld: Vec<(usize, String, usize, u32)> = Vec::new();
             for dl in pre_start..pre_end {
-                if let Some(bytes) = dv.doc_line_bytes(dl)
+                if let Some(bytes) = dv.document_line_bytes(dl)
                     && let Ok(s) = std::str::from_utf8(&bytes)
                     && !s.is_empty()
                 {
@@ -593,7 +583,7 @@ impl App {
                     } else {
                         let len = dv.line_byte_length(i).unwrap_or(0);
                         let off = dv.line_byte_offset(i).unwrap_or(0);
-                        let line_bytes = dv.doc_line_bytes(i).unwrap_or_default();
+                        let line_bytes = dv.document_line_bytes(i).unwrap_or_default();
                         let hash = appkit_core::content_hash::content_hash(
                             line_bytes.as_ref(),
                             off,

@@ -8,7 +8,7 @@ Always run the verification script before committing:
 ./scripts/verify.sh
 ```
 
-This checks formatting (`cargo fmt`), lints (`cargo clippy`), and tests (`cargo test`) across the entire workspace.
+The script checks architecture boundaries, formatting and Clippy. It runs `notora-app` tests on one thread, then tests the remaining packages including `notora-sync`, except for `textora-sync`. Run `cargo test -p textora-sync` separately for Syncthing changes. Some tests need local loopback ports. See the [verification guide](README.en.md#verify) for scope.
 
 ## Bug Fixes
 
@@ -31,8 +31,8 @@ This checks formatting (`cargo fmt`), lints (`cargo clippy`), and tests (`cargo 
 New UI widgets must follow the project's architecture:
 
 - Define a **pure data input struct** in `crates/ui`.
-- `crates/app` is responsible for extracting data from `DocumentView` and constructing that struct.
-- UI modules must not depend on `DocumentView`, `EditorTabSet`, or app-layer types directly.
+- Each product maps document and editor state to that input at its UI boundary.
+- UI modules must not depend on `DocumentModel`, `EditorTabSet`, or app-layer types directly.
 
 ## No Production Stubs
 

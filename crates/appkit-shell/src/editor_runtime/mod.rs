@@ -1,4 +1,8 @@
-//! 可嵌入产品的最小编辑器 runtime facade。
+//! Textora 与 Notora 共用的编辑器宿主。
+//!
+//! 输入从 [`EditorRuntime::handle_key_input`] 或 [`EditorRuntime::edit_active_document`] 进入。
+//! [`EditorRuntime::apply_active_document_edit_transaction`] 用于独立于视图的文档级替换。
+//! 异步保存由 [`EditorRuntime::prepare_save`] 创建快照，再由 [`EditorRuntime::apply_save_completion`] 应用结果。
 
 mod contract;
 mod document_save;
@@ -941,8 +945,7 @@ impl EditorRuntime {
         transaction: ui::plugin::EditTransaction,
     ) -> EditorOutcome {
         self.input_session.set_preferred_x(None);
-        self.model_session
-            .apply_active_document_edit_transaction(transaction, self.editor_line_height())
+        self.model_session.apply_document_transaction(transaction, self.editor_line_height())
     }
 
     /// Applies a source-editor command after product shortcuts and view-specific navigation.
@@ -1778,8 +1781,10 @@ mod tests {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
-            Some(Some(ui::plugin::EditHitTarget::SourceObject { source_range: 0..5 }))
+        ) -> ui::plugin::EditHitResult {
+            ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::SourceObject {
+                source_range: 0..5,
+            })
         }
     }
 
@@ -1871,7 +1876,7 @@ mod tests {
             _y: f32,
             _offset_x: f32,
             _offset_y: f32,
-        ) -> Option<Option<ui::plugin::EditHitTarget>> {
+        ) -> ui::plugin::EditHitResult {
             let byte_offset = if x < POINTER_PROBE_MIDDLE_HIT_X_PX {
                 2
             } else if x < POINTER_PROBE_TRAILING_HIT_X_PX {
@@ -1879,7 +1884,10 @@ mod tests {
             } else {
                 14
             };
-            Some(Some(ui::plugin::EditHitTarget::TextCaret { byte_offset, selection_scope: None }))
+            ui::plugin::EditHitResult::Hit(ui::plugin::EditHitTarget::TextCaret {
+                byte_offset,
+                selection_scope: None,
+            })
         }
     }
 

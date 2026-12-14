@@ -167,7 +167,7 @@ struct ReshapeLayout {
 impl ReshapeLayout {
     fn request(&self, tab: &TabSession<'_>, line: usize) -> Option<ReshapeRequest> {
         let document = tab.document;
-        let line_bytes = document.doc_line_bytes(line)?;
+        let line_bytes = document.document_line_bytes(line)?;
         let byte_offset = document.line_byte_offset(line)?;
         let byte_length = document.line_byte_length(line)?;
         let spacing = &tab.runtime.presentation.source_spacing;

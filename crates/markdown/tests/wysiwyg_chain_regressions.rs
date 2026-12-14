@@ -426,6 +426,22 @@ mod tests {
         );
     }
     #[test]
+    fn preedit_hit_after_longer_replacement_returns_the_original_source_byte() {
+        let source = "abc tail";
+        let (mut view, document) = editor(source, 3);
+        let selection = view.selection_mut().expect("编辑器支持选区");
+        selection.set_selection_anchor_byte(Some(0));
+        selection.set_selection_cursor_byte(Some(3));
+        view.set_preedit("中文输入".into(), Some((12, 12)));
+        render(&mut view, &document);
+        assert_eq!(rendered_text(&view), "中文输入 tail");
+        let byte = source.find("ail").expect("选区后的字符");
+        let (x, y, _, height) = view.cursor_screen_rect(byte).expect("正文光标可见");
+        let hit = view.hit_test_caret(x, y + height / 2.0, 0.0, 0.0).expect("命中正文");
+        assert_eq!(hit.byte_offset, byte);
+    }
+
+    #[test]
     fn preedit_previews_replacement_at_selection_start() {
         let (mut view, document) = editor("one two one", 3);
         view.selection_mut()

@@ -71,14 +71,14 @@ pub enum CloseTabDecision {
 /// Manages all open document tabs and their navigation state.
 pub struct EditorTabSet {
     model: TabSet<DocumentModel>,
-    preview_index: Option<usize>,
+    transient_tab_index: Option<usize>,
     registry: ui::plugin::PluginRegistry,
     view_routes: ViewRouteTable,
 }
 
 impl EditorTabSet {
     pub fn with_plugins(registry: ui::plugin::PluginRegistry, view_routes: ViewRouteTable) -> Self {
-        Self { model: TabSet::new(), preview_index: None, registry, view_routes }
+        Self { model: TabSet::new(), transient_tab_index: None, registry, view_routes }
     }
 
     fn default_plugin_for_path(&self, path: &Path) -> &'static str {
@@ -182,15 +182,15 @@ impl EditorTabSet {
         let mut replaced_preview = None;
 
         if disposition == OpenDisposition::Preview
-            && let Some(preview_index) = self.preview_index
-            && let Some(preview_id) = self.model.id_at(preview_index)
+            && let Some(transient_tab_index) = self.transient_tab_index
+            && let Some(preview_id) = self.model.id_at(transient_tab_index)
             && preview_id != id
             && !self.model.is_pinned(preview_id)
-            && !self.model.entry(preview_index).is_some_and(|entry| entry.value.dirty)
+            && !self.model.entry(transient_tab_index).is_some_and(|entry| entry.value.dirty)
         {
-            self.preview_index = None;
+            self.transient_tab_index = None;
             let _ = self
-                .close_entry_inner(preview_index)
+                .close_entry_inner(transient_tab_index)
                 .expect("tracked preview must remain closable during replacement");
             replaced_preview = Some(preview_id);
         }
@@ -199,7 +199,7 @@ impl EditorTabSet {
             .index_of(id)
             .expect("a newly installed tab must remain addressable by its stable ID");
         if disposition == OpenDisposition::Preview {
-            self.preview_index = Some(index);
+            self.transient_tab_index = Some(index);
         }
 
         let activation = if self.len() == 1 {
@@ -403,8 +403,7 @@ impl EditorTabSet {
 
     // ── Tab switching ──
 
-    /// Switch to a tab by index.
-    /// Returns the new target index if switched, or None if already active.
+    /// 按索引切换标签。关闭临时标签时同时返回被关闭和新激活的标签 ID。
     pub fn switch_to(&mut self, index: usize) -> WorkspaceEffect {
         if index >= self.model.len() {
             return WorkspaceEffect::None;
@@ -412,16 +411,16 @@ impl EditorTabSet {
         let mut target = index;
         let mut preview_closed_id = None;
         // Auto-close preview tab when switching away
-        if let Some(prev_idx) = self.preview_index
-            && prev_idx != index
-            && prev_idx < self.model.len()
-            && !self.model.entry(prev_idx).map(|e| e.value.dirty).unwrap_or(true)
+        if let Some(transient_tab_index) = self.transient_tab_index
+            && transient_tab_index != index
+            && transient_tab_index < self.model.len()
+            && !self.model.entry(transient_tab_index).map(|e| e.value.dirty).unwrap_or(true)
         {
-            self.preview_index = None;
-            if let Some(id) = self.model.id_at(prev_idx) {
+            self.transient_tab_index = None;
+            if let Some(id) = self.model.id_at(transient_tab_index) {
                 preview_closed_id = Some(id);
                 let _ = self.model.close_by_id(id);
-                if prev_idx < index {
+                if transient_tab_index < index {
                     target = index.saturating_sub(1);
                 }
             }
@@ -452,11 +451,11 @@ impl EditorTabSet {
             return Err("tab not found".into());
         };
 
-        if let Some(pi) = self.preview_index {
-            if pi == effect.removed_index {
-                self.preview_index = None;
-            } else if pi > effect.removed_index {
-                self.preview_index = Some(pi - 1);
+        if let Some(transient_tab_index) = self.transient_tab_index {
+            if transient_tab_index == effect.removed_index {
+                self.transient_tab_index = None;
+            } else if transient_tab_index > effect.removed_index {
+                self.transient_tab_index = Some(transient_tab_index - 1);
             }
         }
 
@@ -541,12 +540,12 @@ impl EditorTabSet {
         }
     }
 
-    /// Upgrade preview tab to regular tab. Returns true if upgraded.
+    /// 将当前临时标签保留为常驻标签，变化时返回 NavEffect::ItemsChanged。
     pub fn upgrade_preview_if_needed(&mut self) -> NavEffect {
-        if let Some(idx) = self.preview_index
-            && idx == self.model.active_index()
+        if let Some(transient_tab_index) = self.transient_tab_index
+            && transient_tab_index == self.model.active_index()
         {
-            self.preview_index = None;
+            self.transient_tab_index = None;
             return NavEffect::ItemsChanged;
         }
         NavEffect::None
@@ -901,7 +900,7 @@ mod tests {
         let mut runtimes = TabRuntimeStore::default();
         let preview_id =
             workspace.append_prepared_tab(&mut runtimes, prepared_editor_tab("preview"), None);
-        workspace.preview_index = Some(0);
+        workspace.transient_tab_index = Some(0);
 
         let effect =
             workspace.open_prepared_tab(&mut runtimes, prepared_editor_tab("opened"), None);
@@ -1305,7 +1304,7 @@ mod tests {
         let mut preview_stub = document("");
         preview_stub.file_path = Some(file_path.clone());
         append_document(&mut ws, &mut runtimes, preview_stub, Box::new(EditorPlugin::new()));
-        ws.preview_index = Some(0);
+        ws.transient_tab_index = Some(0);
 
         // Tab 1: clean stub with the same file path; becomes the target after the preview closes.
         let mut target_stub = document("");
@@ -1327,7 +1326,7 @@ mod tests {
             WorkspaceEffect::Closed { closed: preview_id, activated: Some(active_id) }
         );
         assert_eq!(ws.len(), 1);
-        assert!(ws.preview_index.is_none());
+        assert!(ws.transient_tab_index.is_none());
         assert_eq!(ws.active_index(), 0);
 
         let document = ws.active_doc().expect("target stub should remain active");

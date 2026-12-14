@@ -351,7 +351,7 @@ impl App {
         self.editor_runtime.append_prepared_tab(PreparedTab::new(document, runtime), None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "markdown"))]
     pub(crate) fn active_runtime_mut(&mut self) -> Option<&mut TabRuntime> {
         self.active_tab_id().and_then(|id| self.tab_runtime_mut(id))
     }
@@ -542,17 +542,6 @@ mod tests {
     use ui::theme::Theme;
 
     #[test]
-    fn rebuild_native_menu_uses_menu_accessor() {
-        let source = include_str!("app_tab.rs");
-        let forbidden_assignment = ["self.native_", "menu ="].concat();
-
-        assert!(
-            !source.contains(&forbidden_assignment),
-            "tab updates must set the native menu through App::set_native_menu"
-        );
-    }
-
-    #[test]
     fn active_is_reading_mode_tracks_preview_state() {
         let mut app = App::new(None);
         let mut doc = DocumentFixture::new(vec!["hello".into()], 80, 10.0);
@@ -564,7 +553,7 @@ mod tests {
 
         app.switch_active_plugin();
 
-        assert!(app.active_is_reading_mode(), "preview tab should report reading mode");
+        assert_eq!(app.active_is_reading_mode(), cfg!(feature = "markdown"));
     }
 
     #[test]

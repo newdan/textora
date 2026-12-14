@@ -901,47 +901,21 @@ mod build_shell_inputs_tests {
     }
 }
 
-#[cfg(test)]
-mod shutdown_sync_controller_boundary_tests {
+#[cfg(all(test, feature = "sync"))]
+mod shutdown_tests {
     use super::App;
-
-    fn has_direct_sync_controller_take(compact_source: &str) -> bool {
-        let direct_take = ["self.sync_", "controller.take()"].concat();
-
-        compact_source.contains(&direct_take)
-    }
+    use crate::sync_controller::SyncController;
 
     #[test]
-    fn shutdown_routes_product_cleanup_through_product_host() {
-        let production_source = include_str!("app_window.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("app window production source should precede tests");
-        let compact_production_source = production_source.split_whitespace().collect::<String>();
-
-        assert!(
-            compact_production_source.contains("ProductHost::shutdown(&mutself.product);"),
-            "app shutdown must route product cleanup through ProductHost"
-        );
-    }
-
-    #[test]
-    fn direct_sync_controller_take_detector_rejects_field_take_without_rejecting_accessor() {
-        let direct_take = ["self.sync_", "controller.take()"].concat();
-        let accessor_take = ["self.take_sync_", "controller()"].concat();
-
-        assert!(has_direct_sync_controller_take(&direct_take));
-        assert!(!has_direct_sync_controller_take(&accessor_take));
-    }
-
-    #[test]
-    #[cfg(feature = "sync")]
-    fn shutdown_product_services_removes_configured_sync_controller() {
-        let mut app = App::new(None);
-        app.set_sync_controller(crate::sync_controller::SyncController::new_default(|| {}));
+    fn shutdown_product_services_releases_the_product_controller_and_can_be_repeated() {
+        let home = tempfile::tempdir().expect("创建独立的同步配置目录");
+        let mut app = App::new_with_test_home(home.path());
+        app.set_sync_controller(SyncController::isolated_for_test(home.path()));
+        assert!(app.product.sync_controller().is_some());
 
         app.shutdown_product_services();
-
+        assert!(app.product.sync_controller().is_none());
+        app.shutdown_product_services();
         assert!(app.sync_controller().is_none());
     }
 }

@@ -269,49 +269,39 @@ mod tests {
         );
     }
 
-    fn has_direct_sync_controller_field_access(compact_source: &str) -> bool {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        compact_source.match_indices(&sync_controller_field).any(|(index, _)| {
-            let suffix = &compact_source[index + sync_controller_field.len()..];
-            !suffix.starts_with("()") && !suffix.starts_with("_mut()")
-        })
-    }
-
-    #[test]
-    fn settings_overlay_routes_sync_controller_access_through_app_accessors() {
-        let production_source = include_str!("settings_overlay.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("settings overlay production source should precede tests");
-        let compact_production_source = production_source.split_whitespace().collect::<String>();
-
-        assert!(
-            !has_direct_sync_controller_field_access(&compact_production_source),
-            "settings overlay must use App sync-controller accessors"
-        );
-    }
-
-    #[test]
-    fn sync_controller_boundary_rejects_fields_without_rejecting_accessors() {
-        let sync_controller_field = ["self.sync_", "controller"].concat();
-
-        assert!(has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}.as_ref()"
-        )));
-        assert!(has_direct_sync_controller_field_access(&format!("{sync_controller_field}=None;")));
-        assert!(!has_direct_sync_controller_field_access(&format!("{sync_controller_field}()")));
-        assert!(!has_direct_sync_controller_field_access(&format!(
-            "{sync_controller_field}_mut()"
-        )));
-    }
-
     #[test]
     fn settings_overlay_uses_expanded_preferred_height() {
         assert_eq!(
             SETTINGS_PANEL_LAYOUT.resolve(ui::Rect::new(0.0, 0.0, 1200.0, 800.0), 1.0),
             ui::Rect::new(240.0, 120.0, 720.0, 560.0),
         );
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_notices_wait_for_the_settings_overlay_and_are_consumed_on_refresh() {
+        use crate::sync_controller::{SyncController, SyncNotice};
+
+        let home = tempfile::tempdir().expect("创建独立同步配置目录");
+        let mut app = App::new_with_test_home(home.path());
+        let mut controller = SyncController::isolated_for_test(home.path());
+        controller.push_local_error("设置未打开".into());
+        app.product.set_sync_controller(controller);
+
+        app.refresh_sync_settings_overlay();
+        let controller = app.sync_controller_mut().expect("产品已安装同步控制器");
+        assert!(matches!(controller.drain_notices().as_slice(),
+            [SyncNotice::LocalError { message }] if message == "设置未打开"));
+        controller.push_local_error("打开时读取".into());
+        let _ = app.open_settings_overlay();
+        let controller = app.product.sync_controller_mut().expect("打开设置保留控制器");
+        assert!(controller.drain_notices().is_empty());
+
+        controller.push_local_error("刷新时读取".into());
+        app.refresh_sync_settings_overlay();
+        let mut controller = app.product.take_sync_controller().expect("刷新保留控制器");
+        assert!(controller.drain_notices().is_empty());
+        controller.shutdown();
     }
 
     #[test]

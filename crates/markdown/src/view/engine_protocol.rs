@@ -32,13 +32,13 @@ impl<S: BlockSource> BlockViewEngine<S> {
         current_byte: usize,
         kind: crate::augmenter::AugmentKind,
     ) -> Option<crate::augmenter::EditAugmentation> {
-        let source = self.edit_source.as_deref()?;
+        let source = self.document_layout.edit_source.as_deref()?;
         crate::augmenter::augment_source(source, current_byte, kind)
     }
 
     /// 判断光标是否在某个 span 内。
     pub fn cursor_in_span(&self, span: &crate::builder::StyleSpan) -> bool {
-        let Some(ctx) = self.edit_ctx.as_ref() else {
+        let Some(ctx) = self.document_layout.edit_ctx.as_ref() else {
             return false;
         };
         crate::edit::cursor_in_span(span, ctx.cursor_byte)
@@ -48,31 +48,31 @@ impl<S: BlockSource> BlockViewEngine<S> {
         &mut self,
         settings: ui::plugin::ViewRenderSettings,
     ) {
-        if self.base_font_family != settings.font_family {
-            self.base_font_family = settings.font_family;
-            if !matches!(self.dirty, EngineDirty::SourceChanged) {
-                self.dirty = EngineDirty::StyleChanged;
+        let layout = &mut self.document_layout;
+        if layout.base_font_family != settings.font_family {
+            layout.base_font_family = settings.font_family;
+            if !matches!(layout.dirty, EngineDirty::SourceChanged) {
+                layout.dirty = EngineDirty::StyleChanged;
             }
-            self.cached_dl = None;
-            self.cached_vertices = None;
+            layout.cached_dl = None;
         }
-        self.base_font_size = settings.font_size;
-        self.base_line_height = settings.line_height;
-        self.toc_max_depth = settings.toc_max_depth;
-        self.markdown_first_line_indent = settings.markdown_first_line_indent;
+        layout.base_font_size = settings.font_size;
+        layout.base_line_height = settings.line_height;
+        layout.toc_max_depth = settings.toc_max_depth;
+        layout.markdown_first_line_indent = settings.markdown_first_line_indent;
     }
 
     pub(in crate::view) fn set_view_text_spacing_mode(
         &mut self,
         mode: ui::typography::TextSpacingMode,
     ) {
-        if self.text_spacing_mode == mode {
+        let layout = &mut self.document_layout;
+        if layout.text_spacing_mode == mode {
             return;
         }
-        self.text_spacing_mode = mode;
-        self.dirty = EngineDirty::StyleChanged;
-        self.cached_dl = None;
-        self.cached_vertices = None;
+        layout.text_spacing_mode = mode;
+        layout.dirty = EngineDirty::StyleChanged;
+        layout.cached_dl = None;
     }
 }
 
@@ -99,11 +99,11 @@ impl<S: BlockSource> ui::plugin::OutlineProvider for BlockViewEngine<S> {
 
 impl<S: BlockSource> ui::plugin::ScrollableView for BlockViewEngine<S> {
     fn scroll_y(&self, _document: &dyn DocView) -> f32 {
-        self.scroll_y
+        self.document_layout.scroll_y
     }
 
     fn content_height(&self) -> f32 {
-        self.content_height
+        self.document_layout.content_height
     }
 
     fn scroll(&mut self, delta: f32, viewport_height: f32) -> bool {
@@ -147,15 +147,15 @@ macro_rules! markdown_selection_view {
     ($view:ty) => {
         impl ui::plugin::SelectionView for $view {
             fn has_selection(&self) -> bool {
-                self.engine.has_selection()
+                self.engine.document_layout.has_selection()
             }
 
             fn selected_text(&self) -> Option<String> {
-                self.engine.selected_reading_text(&self.source)
+                self.engine.document_layout.selected_reading_text(&self.source)
             }
 
             fn selection_cursor(&self) -> Option<ui::plugin::ReadingPosition> {
-                self.engine.sel.cursor.map(reading_position)
+                self.engine.document_layout.sel.cursor.map(reading_position)
             }
 
             fn selection_source_range(&self) -> Option<std::ops::Range<usize>> {
@@ -248,15 +248,15 @@ markdown_selection_view!(MarkdownView);
 
 impl ui::plugin::SelectionView for NovelView {
     fn has_selection(&self) -> bool {
-        self.engine.has_selection()
+        self.engine.document_layout.has_selection()
     }
 
     fn selected_text(&self) -> Option<String> {
-        self.engine.selected_text()
+        self.engine.document_layout.selected_text()
     }
 
     fn selection_cursor(&self) -> Option<ui::plugin::ReadingPosition> {
-        self.engine.sel.cursor.map(reading_position)
+        self.engine.document_layout.sel.cursor.map(reading_position)
     }
 
     fn hit_test_position(

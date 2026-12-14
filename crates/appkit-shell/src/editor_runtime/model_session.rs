@@ -357,7 +357,8 @@ impl ModelSession {
         outcome
     }
 
-    pub(crate) fn apply_active_edit_transaction(
+    /// 视图发起的操作要求文档可写，且当前插件接受编辑。
+    pub(crate) fn apply_view_transaction(
         &mut self,
         transaction: ui::plugin::EditTransaction,
         line_height: f32,
@@ -373,7 +374,8 @@ impl ModelSession {
             .unwrap_or_default()
     }
 
-    pub(crate) fn apply_active_document_edit_transaction(
+    /// 搜索替换等文档级操作可在预览中执行，仍须遵守文档的只读权限。
+    pub(crate) fn apply_document_transaction(
         &mut self,
         transaction: ui::plugin::EditTransaction,
         line_height: f32,
@@ -949,7 +951,7 @@ impl ModelSession {
                 let content_lines = (0..document.line_count())
                     .filter_map(|line| {
                         document
-                            .doc_line_bytes(line)
+                            .document_line_bytes(line)
                             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     })
                     .collect();
@@ -1173,7 +1175,7 @@ fn synchronize_plugin_source(tab: &mut TabSessionMut<'_>, reason: SyncReason) {
 fn synchronize_plugin_caret(tab: &mut TabSessionMut<'_>) {
     use ui::plugin::VisualCaretPosition;
     let byte_offset = tab.document.cursor_offset().to_usize();
-    let affinity = tab.document.tb().cursor_affinity();
+    let affinity = tab.document.text_buffer().cursor_affinity();
     let anchor = tab.document.cursor().selection_anchor;
     tab.set_plugin_selection_anchor_byte(anchor);
     tab.set_plugin_selection_cursor_byte(anchor.map(|_| byte_offset));
@@ -1598,6 +1600,32 @@ mod tests {
     }
 
     #[test]
+    fn read_only_document_rejects_both_view_and_document_transactions() {
+        let mut session = model_session();
+        let mut prepared = prepared_text("abc");
+        prepared.runtime.set_editing_access(DocumentEditingAccess::ReadOnly);
+        let transaction = ui::plugin::EditTransaction::replace(
+            prepared.document.generation(),
+            0..1,
+            "x".into(),
+            1,
+        );
+        let _ = session.install_prepared_tab(prepared, None, OpenDisposition::Persistent);
+        let tab_id = session.active_tab_id().expect("只读标签已安装");
+        let before = session.document_text_snapshot(tab_id).expect("只读文档已加载");
+        const LINE_HEIGHT: f32 = 20.0;
+
+        for apply in
+            [ModelSession::apply_view_transaction, ModelSession::apply_document_transaction]
+        {
+            let outcome = apply(&mut session, transaction.clone(), LINE_HEIGHT);
+            assert!(outcome.notifications.is_empty());
+            assert_eq!(session.document_text_snapshot(tab_id).as_ref(), Some(&before));
+            assert!(!session.document_summary(tab_id).expect("只读文档仍在").dirty);
+        }
+    }
+
+    #[test]
     fn invalid_resulting_caret_rejects_transaction_before_writing() {
         let mut session = model_session();
         let _ =
@@ -1608,7 +1636,7 @@ mod tests {
             session.tab_session(tab_id).expect("document exists").document.generation();
         let transaction = ui::plugin::EditTransaction::replace(generation, 1..2, "中".into(), 2);
 
-        let outcome = session.apply_active_edit_transaction(transaction, 20.0);
+        let outcome = session.apply_view_transaction(transaction, 20.0);
 
         let after = session.document_text_snapshot(tab_id).expect("document snapshot still exists");
         assert_eq!(after.text, before.text);
@@ -1930,9 +1958,7 @@ mod tests {
                 session.workspace.index_of(tab_id).expect("plan sync tab should be indexed");
             let document =
                 session.workspace.entry_mut(index).expect("plan sync tab should remain installed");
-            document.tb.replace_range(0..0, b"z");
-            document.line_index = appkit_core::line_index::LineIndex::rebuild_from(&document.tb);
-            document.mark_content_changed();
+            document.replace_range(0..0, "z");
         }
 
         let outcome =
