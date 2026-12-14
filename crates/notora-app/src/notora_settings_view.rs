@@ -49,9 +49,8 @@ const MESSAGE_LINE_HEIGHT_LOGICAL: f32 = 16.0;
 const MESSAGE_MAXIMUM_LINES: usize = 2;
 const RETRY_BUTTON_WIDTH_LOGICAL: f32 = ui::button::ButtonMetrics::text_width(2);
 
-const APPEARANCE_CATEGORY_ID: WidgetId = WidgetId(0x6e6f_746f_6170_7065);
+const GENERAL_CATEGORY_ID: WidgetId = WidgetId(0x6e6f_746f_6170_7065);
 const EDITOR_CATEGORY_ID: WidgetId = WidgetId(0x6e6f_746f_6564_6974);
-const INTERFACE_CATEGORY_ID: WidgetId = WidgetId(0x6e6f_746f_696e_7466);
 const WORKSPACE_CATEGORY_ID: WidgetId = WidgetId(0x6e6f_746f_776f_726b);
 const THEME_SYSTEM_ID: WidgetId = WidgetId(0x6e6f_746f_7468_7379);
 const THEME_DARK_ID: WidgetId = WidgetId(0x6e6f_746f_7468_6461);
@@ -131,15 +130,27 @@ const SYNC_CATEGORY: ProductCategory = ProductCategory {
     fields: &[],
 };
 
-const CATEGORIES: [ProductCategory; 5] = [
+const CATEGORIES: [ProductCategory; 4] = [
     ProductCategory {
-        navigation: SettingsCategorySpec::new(APPEARANCE_CATEGORY_ID, "外观"),
-        description: "选择外观，即时生效。",
-        fields: &[&fields::ThemeSetting::new(
-            THEME_IDS,
-            |s: &ProductSettings| s.appearance.theme_mode,
-            Update::ThemeMode,
-        )],
+        navigation: SettingsCategorySpec::new(GENERAL_CATEGORY_ID, "通用"),
+        description: "主题和状态栏即时生效，字体按 Enter 应用。",
+        fields: &[
+            &fields::ThemeSetting::new(
+                THEME_IDS,
+                |s: &ProductSettings| s.appearance.theme_mode,
+                Update::ThemeMode,
+            ),
+            &UI_FONT_FAMILY.bind(
+                UI_FONT_FAMILY_ID,
+                |s: &ProductSettings| s.interface.ui_font_family.clone(),
+                Update::UiFontFamily,
+            ),
+            &fields::STATUS_BAR.bind(
+                STATUS_BAR_ID,
+                |s: &ProductSettings| s.interface.show_status_bar,
+                Update::ShowStatusBar,
+            ),
+        ],
     },
     ProductCategory {
         navigation: SettingsCategorySpec::new(EDITOR_CATEGORY_ID, "编辑器"),
@@ -155,19 +166,11 @@ const CATEGORIES: [ProductCategory; 5] = [
         ],
     },
     ProductCategory {
-        navigation: SettingsCategorySpec::new(INTERFACE_CATEGORY_ID, "界面"),
-        description: "数值输入按 Enter 应用。",
-        fields: product_fields![
-            UI_FONT_FAMILY_ID: UI_FONT_FAMILY, interface.ui_font_family.clone() => UiFontFamily;
-            STATUS_BAR_ID: fields::STATUS_BAR, interface.show_status_bar => ShowStatusBar;
-            RUNTIME_TAB_LIMIT_ID: RUNTIME_TAB_LIMIT, interface.runtime_tab_limit.to_string() => RuntimeTabLimit;
-        ],
-    },
-    ProductCategory {
         navigation: SettingsCategorySpec::new(WORKSPACE_CATEGORY_ID, "工作区"),
         description: "数值输入按 Enter 应用。",
         fields: product_fields![
             AUTO_SAVE_DELAY_ID: AUTO_SAVE_DELAY, workspace.auto_save_delay_millis.to_string() => AutoSaveDelayMillis;
+            RUNTIME_TAB_LIMIT_ID: RUNTIME_TAB_LIMIT, interface.runtime_tab_limit.to_string() => RuntimeTabLimit;
             CATALOG_BACKUP_RETENTION_ID: CATALOG_RETENTION, workspace.catalog_backup_retention.to_string() => CatalogBackupRetention;
         ],
     },
@@ -206,6 +209,7 @@ pub(super) struct NotoraSettingsView {
     form_needs_layout: bool,
     text_drafts: HashMap<WidgetId, String>,
     sync_draft: sync::SyncDraft,
+    center: Option<sync::center::CenterNavigation>,
     notebook_menu: Option<notebook_menu::NotebookMenu>,
     validation: Option<FieldValidation>,
     message_rect: Rect,
@@ -234,6 +238,7 @@ impl NotoraSettingsView {
             form_needs_layout: true,
             text_drafts: HashMap::new(),
             sync_draft: sync::SyncDraft::default(),
+            center: None,
             notebook_menu: None,
             validation: None,
             message_rect: Rect::ZERO,
@@ -253,6 +258,7 @@ impl NotoraSettingsView {
             || input.sync.source_changed_from(previous)
         {
             self.clear_sync_workspace_drafts();
+            self.reset_center_page();
         }
         if input.sync.connected && !input.sync.busy {
             self.clear_submitted_remember_login();
@@ -264,6 +270,7 @@ impl NotoraSettingsView {
             && (self.input.sync.workspace_key != input.sync.workspace_key
                 || (!self.input.sync.connected && input.sync.connected))
             || self.input.sync.conflict_review.is_some() != input.sync.conflict_review.is_some()
+            || self.input.sync.move_preview.is_some() != input.sync.move_preview.is_some()
             || self.input.sync.detach_preview.is_some() != input.sync.detach_preview.is_some()
             || self.input.sync.local_changes.is_some() != input.sync.local_changes.is_some()
             || self.input.sync.recycle_preview.is_some() != input.sync.recycle_preview.is_some()
@@ -311,6 +318,15 @@ impl NotoraSettingsView {
     }
 
     pub(super) fn paint(&self, context: &mut PaintCtx<'_>) {
+        if self.center.is_some() {
+            context.list.fill_rounded(
+                self.rect,
+                self.settings_theme.modal_surface,
+                PANEL_CORNER_RADIUS_LOGICAL * context.dpi,
+            );
+            paint_widget_at(&self.form, self.form_rect, context);
+            return;
+        }
         SettingsPanelColumns::paint_panel(
             self.rect,
             context,
@@ -357,6 +373,9 @@ impl NotoraSettingsView {
         {
             return self.open_notebook_menu();
         }
+        if self.center.is_some() {
+            return self.dispatch_form_event(event, context);
+        }
         let route = fields::SettingsNavigationEvent::route(
             &mut self.panel_buttons,
             self.form.is_capturing(),
@@ -394,14 +413,15 @@ impl NotoraSettingsView {
         columns: SettingsPanelColumns,
         context: &mut LayoutCtx<'_>,
     ) {
-        let footer_height = if self.validation.is_some() || self.retry_is_visible() {
-            MESSAGE_HEIGHT_LOGICAL * context.dpi
-        } else {
-            0.0
-        };
+        let footer_height =
+            if self.center.is_none() && (self.validation.is_some() || self.retry_is_visible()) {
+                MESSAGE_HEIGHT_LOGICAL * context.dpi
+            } else {
+                0.0
+            };
         [self.form_rect, self.message_rect] = columns.form_and_footer(
             self.rect,
-            true,
+            self.center.is_none(),
             PANEL_HEADER_HEIGHT_LOGICAL * context.dpi,
             footer_height,
             MESSAGE_GAP_LOGICAL * context.dpi,
@@ -419,6 +439,9 @@ impl NotoraSettingsView {
             } else {
                 self.notebook_menu = None;
             }
+        }
+        if self.center.is_some() {
+            return;
         }
         let retry_rect = self.retry_is_visible().then(|| self.retry_button_rect());
         SettingsCategorySpec::layout_with_footer(
@@ -465,7 +488,9 @@ impl NotoraSettingsView {
 
     fn cycle_focus(&mut self, direction: FocusDirection) -> Option<SettingsOverlayAction> {
         let mut ids = Vec::new();
-        self.panel_buttons.collect_focusable_ids(&mut ids);
+        if self.center.is_none() {
+            self.panel_buttons.collect_focusable_ids(&mut ids);
+        }
         let retry = ids.last() == Some(&RETRY_PERSISTENCE_ID);
         if retry {
             ids.pop();
@@ -516,7 +541,7 @@ impl NotoraSettingsView {
                 let category = CATEGORIES.iter().find(|category| category.navigation.id == id)?;
                 if self.active_category.navigation.id != id {
                     if self.active_category.navigation.id == sync::CATEGORY_ID {
-                        self.clear_sync_credentials();
+                        self.leave_sync_page();
                     }
                     self.active_category = category;
                     self.validation = None;
@@ -731,9 +756,9 @@ mod tests {
     #[test]
     fn notora_owns_product_categories_including_sync() {
         let view = laid_out_view();
-        assert_eq!(view.panel_buttons.buttons().len(), 5);
-        assert_eq!(view.panel_buttons.buttons()[4].id(), Some(sync::CATEGORY_ID));
-        assert_eq!(view.active_category.navigation.id, APPEARANCE_CATEGORY_ID);
+        assert_eq!(view.panel_buttons.buttons().len(), 4);
+        assert_eq!(view.panel_buttons.buttons()[3].id(), Some(sync::CATEGORY_ID));
+        assert_eq!(view.active_category.navigation.id, GENERAL_CATEGORY_ID);
     }
 
     #[test]
@@ -758,7 +783,9 @@ mod tests {
             })
             .collect();
 
-        assert!(visible_text.contains(&"外观"));
+        assert!(visible_text.contains(&"通用"));
+        assert!(visible_text.contains(&"界面字体"));
+        assert!(!visible_text.contains(&"驻留标签页上限"));
         assert!(visible_text.contains(&"工作区"));
         assert!(!visible_text.contains(&"视图模式"));
         assert!(!visible_text.contains(&"侧边栏"));
@@ -779,7 +806,7 @@ mod tests {
     fn category_switch_is_local_and_requests_a_redraw() {
         let mut view = editor_view(720.0, 560.0);
         assert_eq!(view.form.focused_id(), Some(FONT_FAMILY_ID));
-        let category_rect = view.panel_buttons.rects()[3];
+        let category_rect = view.panel_buttons.rects()[2];
         let action = click(&mut view, category_rect);
         assert_eq!(view.active_category.navigation.id, WORKSPACE_CATEGORY_ID);
         assert_eq!(action, Some(SettingsOverlayAction::ViewChanged));

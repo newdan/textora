@@ -1,7 +1,6 @@
-//! Notora 设置弹层边界。
+//! Notora 设置与独立同步中心共用的模态面板。
 //!
-//! 弹层只承载 Notora 自己的设置界面，并把产品设置快照映射为类型化更新；不复用
-//! Textora 的设置业务页面，也不访问文件系统或 editor runtime。
+//! 负责布局、关闭和事件转发，页面导航由视图管理。
 
 use ui::ThemeMode;
 use ui::button::{Button, ButtonStyle};
@@ -14,6 +13,13 @@ use crate::settings::ProductSettings;
 
 pub(super) const PANEL_CORNER_RADIUS_LOGICAL: f32 = 12.0;
 pub(super) const PANEL_HEADER_HEIGHT_LOGICAL: f32 = 48.0;
+const CENTER_LAYOUT: ui::core::OverlayLayout = ui::core::OverlayLayout::CenteredWithinBounds {
+    preferred_size: (580.0, 440.0),
+    min_margin: 18.0,
+    max_width_ratio: 0.94,
+    max_height_ratio: 0.92,
+};
+const BACK_BUTTON_ID: WidgetId = WidgetId(0x6e73_796e_0001_0004);
 const CLOSE_BUTTON_ID: WidgetId = WidgetId(0x6e6f_746f_636c_6f73);
 const CLOSE_BUTTON_SIZE_LOGICAL: f32 = 32.0;
 const CLOSE_BUTTON_INSET_LOGICAL: f32 = 12.0;
@@ -123,6 +129,7 @@ impl ProductSettingsUpdate {
 pub enum SettingsOverlayAction {
     Update(ProductSettingsUpdate),
     RetryPersistence,
+    OpenSyncSettings,
     NoteStation(crate::note_station::SyncAction),
     ViewChanged,
     Dismiss,
@@ -132,6 +139,7 @@ pub struct SettingsOverlay {
     view: NotoraSettingsView,
     panel_rect: Rect,
     close_button: Button,
+    back_button: Button,
 }
 
 impl Default for SettingsOverlay {
@@ -147,14 +155,28 @@ impl SettingsOverlay {
         close_button.set_icon(Some("x".to_owned()));
         close_button.set_icon_size(CLOSE_ICON_SIZE_LOGICAL);
         close_button.set_accessibility_label(Some("关闭设置".to_owned()));
+        let mut back_button =
+            Button::new(BACK_BUTTON_ID, close_button_style(&ui::theme::test_theme()));
+        back_button.set_icon(Some("chevron-left".to_owned()));
+        back_button.set_icon_size(CLOSE_ICON_SIZE_LOGICAL);
+        back_button.set_accessibility_label(Some("返回上一级".to_owned()));
         Self {
+            back_button,
             view: NotoraSettingsView::new(SettingsOverlayInput::default()),
             panel_rect: Rect::ZERO,
             close_button,
         }
     }
 
+    pub(crate) fn set_center_target(&mut self, target: Option<crate::state::SyncCenterTarget>) {
+        if self.view.set_center_target(target) {
+            let label = if target.is_some() { "关闭同步中心" } else { "关闭设置" };
+            self.close_button.set_accessibility_label(Some(label.to_owned()));
+        }
+    }
+
     pub(crate) fn focus_note_station(&mut self) {
+        self.set_center_target(None);
         self.view.focus_sync_category();
     }
 
@@ -180,11 +202,15 @@ impl SettingsOverlay {
     }
 
     pub fn set_rect(&mut self, overlay_rect: Rect, context: &mut LayoutCtx<'_>) {
-        self.panel_rect = SETTINGS_PANEL_LAYOUT.resolve(overlay_rect, context.dpi);
+        let layout = if self.view.center_is_open() { CENTER_LAYOUT } else { SETTINGS_PANEL_LAYOUT };
+        self.panel_rect = layout.resolve(overlay_rect, context.dpi);
         self.view.set_rect(Rect::new(0.0, 0.0, self.panel_rect.w, self.panel_rect.h), context);
         self.close_button.set_style(close_button_style(context.theme));
-        self.close_button
-            .set_rect(resolve_close_button_rect(self.panel_rect, context.dpi), context);
+        let close = resolve_close_button_rect(self.panel_rect, context.dpi);
+        self.close_button.set_rect(close, context);
+        self.back_button.set_style(close_button_style(context.theme));
+        let left = self.panel_rect.x + self.panel_rect.right() - close.right();
+        self.back_button.set_rect(Rect::new(left, close.y, close.w, close.h), context);
     }
 
     pub fn paint(&self, context: &mut PaintCtx<'_>) {
@@ -193,12 +219,18 @@ impl SettingsOverlay {
             (saved_offset.0 + self.panel_rect.x, saved_offset.1 + self.panel_rect.y);
         self.view.paint(context);
         context.list.offset = saved_offset;
+        let title_x = if self.view.center_shows_detail() {
+            self.back_button.paint(context);
+            self.back_button.rect().right()
+        } else {
+            self.panel_rect.x + HEADER_TITLE_INSET_LOGICAL * context.dpi
+        };
         context.text(
-            self.panel_rect.x + HEADER_TITLE_INSET_LOGICAL * context.dpi,
+            title_x,
             self.panel_rect.y + HEADER_TITLE_BASELINE_LOGICAL * context.dpi,
             HEADER_TITLE_FONT_SIZE_LOGICAL * context.dpi,
             context.theme.application_theme().text_primary,
-            "设置",
+            if self.view.center_is_open() { "同步中心" } else { "设置" },
         );
         self.close_button.paint(context);
     }
@@ -213,7 +245,13 @@ impl SettingsOverlay {
             return self.view.route_event(local_event.as_ref(), context);
         }
         if matches!(event, Event::KeyDown(ui::KeyCode::Escape, _)) {
-            return self.dismiss(context);
+            return self.view.navigate_back().or_else(|| self.dismiss(context));
+        }
+        if self.view.center_shows_detail()
+            && (self.back_button.is_capturing()
+                || matches!(event, Event::MouseDown {px, py, ..} if self.back_button.rect().contains(*px,*py)))
+        {
+            return self.route_back_event(event, context);
         }
         if self.close_button.is_capturing()
             && matches!(event, Event::MouseMove { .. } | Event::MouseUp { .. })
@@ -232,12 +270,30 @@ impl SettingsOverlay {
             event,
             Event::MouseMove { .. } | Event::PointerLeave | Event::InteractionCancel
         ) {
-            self.route_close_event(event, context)
+            let back = self
+                .view
+                .center_shows_detail()
+                .then(|| self.route_back_event(event, context))
+                .flatten();
+            self.route_close_event(event, context).or(back)
         } else {
             None
         };
         let local_event = Dock::to_local(event, self.panel_rect.x, self.panel_rect.y);
         self.view.route_event(local_event.as_ref(), context).or(close_action)
+    }
+
+    fn route_back_event(
+        &mut self,
+        event: &Event,
+        context: &mut EventCtx<'_>,
+    ) -> Option<SettingsOverlayAction> {
+        match self.back_button.on_event(event, context)? {
+            WidgetAction::Control(ControlAction::Activated { id: BACK_BUTTON_ID }) => {
+                self.view.navigate_back()
+            }
+            _ => Some(SettingsOverlayAction::ViewChanged),
+        }
     }
 
     fn route_close_event(
@@ -254,9 +310,10 @@ impl SettingsOverlay {
     }
 
     fn dismiss(&mut self, context: &mut EventCtx<'_>) -> Option<SettingsOverlayAction> {
+        let _ = self.back_button.on_event(&Event::InteractionCancel, context);
         let _ = self.close_button.on_event(&Event::InteractionCancel, context);
         let _ = self.view.route_event(&Event::InteractionCancel, context);
-        self.view.clear_sync_credentials();
+        self.view.leave_sync_page();
         Some(SettingsOverlayAction::Dismiss)
     }
 }

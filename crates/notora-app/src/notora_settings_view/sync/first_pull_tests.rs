@@ -15,6 +15,7 @@ use crate::note_station::{ReplayCredentialVault, SyncRuntime};
 use crate::product::NotoraProduct;
 use crate::runtime::NotoraRuntime;
 use crate::settings_overlay::SettingsOverlayInput;
+use crate::state::SyncCenterTarget;
 use crate::synology_replay::{MockDsm, Request, Response};
 use crate::workspace_controller::ActiveWorkspace;
 
@@ -443,6 +444,34 @@ impl DesktopSetup {
         self.control(ControlAction::Activated { id });
     }
 
+    fn request_review(&mut self, action: SyncAction) {
+        self.settings.track_review(&action);
+        self.runtime.send(action);
+    }
+
+    fn overview_labels(&mut self) -> Vec<String> {
+        self.settings.set_center_target(Some(SyncCenterTarget::Workspace));
+        self.settings.reset_center_page();
+        super::tests::painted_sync_form_labels(&mut self.settings)
+    }
+
+    fn records_labels(&mut self) -> Vec<String> {
+        self.settings.set_center_target(Some(SyncCenterTarget::Workspace));
+        self.click(center::RECORDS_ID);
+        super::tests::painted_sync_form_labels(&mut self.settings)
+    }
+
+    fn outbox_labels(&mut self) -> Vec<String> {
+        self.settings.set_center_target(Some(SyncCenterTarget::Workspace));
+        self.click(center::OUTBOX_ID);
+        super::tests::painted_sync_form_labels(&mut self.settings)
+    }
+
+    fn current_note_labels(&mut self) -> Vec<String> {
+        self.settings.set_center_target(Some(SyncCenterTarget::CurrentNote));
+        super::tests::painted_sync_form_labels(&mut self.settings)
+    }
+
     fn click_legacy_action(&mut self, matches_action: impl Fn(&SyncAction) -> bool) {
         let _ = super::tests::painted_sync_form_labels(&mut self.settings);
         let id = self
@@ -772,7 +801,7 @@ fn create_receipt_waits_for_the_original_mapping_directory_before_retry() {
     let [row] = rows.as_slice() else { panic!("新建回执应继续显示") };
     assert_eq!(row.note_id, note_id);
     assert!(row.state.readback_object_id().is_none(), "异目录时不可从队列发起回读");
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label.contains("恢复原映射目录后可回读")));
     assert!(
         !desktop.settings.sync_draft.result_actions.values().any(|action| {
@@ -787,7 +816,7 @@ fn create_receipt_waits_for_the_original_mapping_directory_before_retry() {
             current_sync_note: Some(CurrentSyncNote { note_id, saved_locally_modified: false }),
             ..SettingsOverlayInput::default()
         });
-        super::tests::painted_sync_form_labels(&mut desktop.settings)
+        desktop.current_note_labels()
     };
     let labels = current_note_labels(&mut desktop);
     for expected in ["当前笔记", "目标笔记本", "写回状态", "已收到新建回执，恢复原映射目录后可回读"]
@@ -985,7 +1014,7 @@ fn desktop_explains_when_a_queued_edit_cannot_be_written_by_this_deployment() {
 
     desktop.click(PULL_ID);
     assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::LocalOnly);
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.outbox_labels();
     let reason = LocalPendingReason::EditCapability.to_string();
     assert!(labels.iter().any(|label| label.contains(&reason)), "编辑记录必须显示自身的写入限制");
     desktop.settings.set_input(SettingsOverlayInput {
@@ -996,11 +1025,11 @@ fn desktop_explains_when_a_queued_edit_cannot_be_written_by_this_deployment() {
         }),
         ..SettingsOverlayInput::default()
     });
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.current_note_labels();
     assert!(labels.iter().any(|label| label == "写回状态"));
     assert!(labels.iter().any(|label| label == &reason), "当前笔记详情也应显示实际的写入限制");
 
-    desktop.runtime.send(SyncAction::PreviewLocalChanges(mapping.notebook_id.clone()));
+    desktop.request_review(SyncAction::PreviewLocalChanges(mapping.notebook_id.clone()));
     desktop.await_snapshot();
     assert_reviewed_copy_permission(&mut desktop, &mapping, &source, baseline.note_id);
 }
@@ -1013,7 +1042,7 @@ fn a_first_copy_with_an_archived_attachment_requires_multipart_creation_in_the_p
     assert!(!baseline.resources.is_empty(), "原笔记含独立 PDF");
     let path = root.path().join(&baseline.relative_path);
     std::fs::write(&path, LOCAL_TEXT).expect("保存不包含附件链接的正文修改");
-    desktop.runtime.send(SyncAction::PreviewLocalChanges(baseline.notebook_id.clone()));
+    desktop.request_review(SyncAction::PreviewLocalChanges(baseline.notebook_id.clone()));
     desktop.await_snapshot();
 
     let workspace = Workspace::open_or_initialize(root.path()).expect("打开笔记工作区");
@@ -1079,7 +1108,7 @@ fn the_sync_center_lists_an_expired_copy_approval_under_its_own_note() {
     drop(lease);
     std::fs::write(&path, "原笔记后续编辑").expect("原笔记继续编辑");
 
-    desktop.runtime.send(SyncAction::PreviewLocalChanges(baseline.notebook_id));
+    desktop.request_review(SyncAction::PreviewLocalChanges(baseline.notebook_id));
     desktop.await_snapshot();
     let review = desktop.runtime.view().local_changes.as_ref().expect("读取恢复后的预览");
     assert!(
@@ -1217,13 +1246,13 @@ fn desktop_blocks_an_unsent_edit_outside_its_current_mapping() {
     let mapping_notice = "请恢复覆盖原笔记所在目录的笔记本映射";
     for directory in [PathBuf::new(), PathBuf::from("重新分配的目录")] {
         set_mapping(&mut desktop, directory);
-        let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+        let labels = desktop.outbox_labels();
         assert!(labels.iter().any(|label| label.contains(mapping_notice)));
         assert_eq!(queue.operations(&source).expect("读取保留的修订"), original);
     }
 
     set_mapping(&mut desktop, original_mapping.directory);
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.outbox_labels();
     assert!(!labels.iter().any(|label| label.contains(mapping_notice)));
     assert_eq!(queue.operations(&source).expect("读取恢复映射后的修订"), original);
     assert_eq!(desktop.baseline(SECOND_NOTE), &baseline);
@@ -1293,7 +1322,7 @@ fn a_confirmed_edit_remains_visible_until_its_mapping_is_restored() {
     let [row] = rows.as_slice() else { panic!("移除映射后应保留一条已确认的编辑") };
     assert_eq!(row.note_id, baseline.note_id);
     assert!(row.state.readback_object_id().is_none());
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.outbox_labels();
     assert!(labels.iter().any(|label| label.contains("恢复原笔记本映射后可更新本地基线")));
     assert!(!labels.iter().any(|label| label == "回读此项"));
 
@@ -1457,11 +1486,16 @@ fn desktop_shows_both_approved_move_directories_while_awaiting_mapping_restorati
         desktop.click(PULL_ID);
 
         assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::Deferred);
-        let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
-        let mapping_hints = labels.iter().filter(|label| {
-            label.contains("恢复原映射") && label.contains("本地二") && label.contains("本地三")
-        });
-        assert_eq!(mapping_hints.count(), 2, "队列和笔记条目均需显示两个原目录");
+        for labels in [desktop.records_labels(), desktop.outbox_labels()] {
+            assert!(
+                labels.iter().any(|label| {
+                    label.contains("恢复原映射")
+                        && label.contains("本地二")
+                        && label.contains("本地三")
+                }),
+                "队列和笔记条目均需显示两个原目录"
+            );
+        }
         assert!(!desktop.settings.sync_draft.result_actions.values().any(|action| {
             matches!(action, SyncAction::Retry(object_id) if object_id == SECOND_NOTE)
         }));
@@ -1530,7 +1564,7 @@ fn desktop_requires_a_new_approval_when_an_unsent_move_mapping_changes() {
     for (index, directory) in [(0, "本地二"), (1, "本地三/归档")] {
         mappings[index].directory = directory.into();
         set_mapping(&mut desktop, &mappings[index]);
-        let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+        let labels = desktop.outbox_labels();
         assert!(labels.iter().any(|label| label.contains("按当前来源和目标映射重新核对移动")));
         assert_eq!(
             queue.operations(&source).expect("读取未提交的原操作").as_slice(),
@@ -1544,7 +1578,7 @@ fn desktop_requires_a_new_approval_when_an_unsent_move_mapping_changes() {
         operation = reapproved;
         desktop.runtime.send(SyncAction::SetAutomatic(false));
         desktop.await_snapshot();
-        let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+        let labels = desktop.outbox_labels();
         assert!(!labels.iter().any(|label| label.contains("按当前来源和目标映射重新核对移动")));
     }
 
@@ -3279,7 +3313,7 @@ fn encrypted_note_skip_reason_is_visible_before_and_after_first_pull() {
     assert!(view.last_success.is_some());
     assert_eq!(desktop.item_state(FIRST_NOTE), &ItemState::Skipped(Disposition::Encrypted));
     assert_eq!(desktop.baseline(SECOND_NOTE).version, "1");
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label.contains("跳过加密笔记")));
     let requests = replay.lock().expect("读取回放请求");
     assert_eq!(requests.requests_for_notes, [SECOND_NOTE]);
@@ -3365,7 +3399,7 @@ fn same_named_attachments_with_equal_sizes_keep_separate_offline_controls() {
     let workspace = Workspace::open_or_initialize(directory.path()).expect("重开原工作区");
     desktop.switch_workspace(&workspace, &directory.path().join("profile"), 2);
     assert_eq!(desktop.runtime.view().phase, SyncPhase::WaitingLogin);
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert_eq!(labels.iter().filter(|label| label.as_str() == PDF_NAME).count(), 2);
     assert!(labels.iter().any(|label| label.contains("同名附件 1/2")));
     assert!(labels.iter().any(|label| label.contains("同名附件 2/2")));
@@ -3657,7 +3691,7 @@ fn missing_attachment_can_be_restored_from_the_local_archive_without_dsm_login()
     let workspace = Workspace::open_or_initialize(directory.path()).expect("重开原工作区");
     desktop.switch_workspace(&workspace, &directory.path().join("profile"), 2);
     assert_eq!(desktop.runtime.view().phase, SyncPhase::WaitingLogin);
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label == "从本地恢复"));
 
     let restore_control = |desktop: &DesktopSetup| {
@@ -3674,7 +3708,7 @@ fn missing_attachment_can_be_restored_from_the_local_archive_without_dsm_login()
 
     std::fs::remove_file(&attachment_path).expect("清除测试用的替换文件");
     desktop.click(CHECK_ATTACHMENTS_ID);
-    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let _ = desktop.records_labels();
     desktop.click(restore_control(&desktop));
     assert_eq!(std::fs::read(attachment_path).expect("离线恢复本机原件"), PDF);
     assert_eq!(std::fs::read_to_string(note_path).expect("本地正文保留"), LOCAL_TEXT);
@@ -3683,7 +3717,7 @@ fn missing_attachment_can_be_restored_from_the_local_archive_without_dsm_login()
 }
 
 #[test]
-fn a_merge_attachment_can_be_restored_offline_from_the_settings_list() {
+fn a_merge_attachment_can_be_restored_offline_from_sync_records() {
     use notora_sync::engine::ConflictResolution;
 
     let directory = tempfile::tempdir().expect("创建隔离工作区");
@@ -3727,7 +3761,7 @@ fn a_merge_attachment_can_be_restored_offline_from_the_settings_list() {
     desktop.switch_workspace(&workspace, &directory.path().join("profile"), 2);
     assert_eq!(desktop.runtime.view().phase, SyncPhase::WaitingLogin);
     let restore_control = |desktop: &mut DesktopSetup| {
-        super::tests::painted_sync_form_labels(&mut desktop.settings);
+        desktop.records_labels();
         desktop.settings.sync_draft.result_actions.iter().find_map(|(id, action)| {
             matches!(action, SyncAction::RestoreAttachment(path) if path == &archived.relative_path)
                 .then_some(*id)
@@ -3786,7 +3820,7 @@ fn local_writeback_review_locates_a_complex_block_and_accepts_unrelated_edits() 
     let original = std::fs::read_to_string(&path).expect("读取本地投影");
     let edited = original.replace("彩色段落", "编辑彩色段落");
     std::fs::write(&path, &edited).expect("保存重叠复杂格式的改动");
-    desktop.runtime.send(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
+    desktop.request_review(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
     desktop.await_snapshot();
     let view = desktop.runtime.view();
     let entry = view
@@ -3813,7 +3847,7 @@ fn local_writeback_review_locates_a_complex_block_and_accepts_unrelated_edits() 
     );
 
     std::fs::write(&path, original.replace("第一段", "编辑第一段")).expect("保存独立普通段落");
-    desktop.runtime.send(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
+    desktop.request_review(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
     desktop.await_snapshot();
     let view = desktop.runtime.view();
     let entry = view
@@ -3859,6 +3893,7 @@ fn recycle_preview_lists_bound_trash_offline() {
     notora_core::move_to_trash(&workspace, &catalog, unbound.note_id).expect("回收未绑定笔记");
     let mut offline = DesktopSetup::open(&workspace, &profile, None);
     assert!(!offline.runtime.view().connected);
+    offline.click(MAINTENANCE_ID);
     let labels = super::tests::painted_sync_form_labels(&mut offline.settings);
     assert!(labels.iter().any(|label| label == "查看回收预览"));
     let open = |desktop: &mut DesktopSetup| {
@@ -3985,7 +4020,7 @@ fn format_overlap_offers_to_save_a_simplified_copy_offline() {
     assert!(offline.runtime.view().message.contains("重新预览"));
     assert!(store.local_conflict_copy_note_ids().expect("检查旧确认").is_empty());
 
-    offline.runtime.send(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
+    offline.request_review(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
     offline.await_snapshot();
     for _ in 0..2 {
         let copy = copy_control(&mut offline);
@@ -4003,7 +4038,7 @@ fn format_overlap_offers_to_save_a_simplified_copy_offline() {
         Outbox::open(&store).expect("读取队列").operations(&source).expect("读取操作").is_empty()
     );
 
-    offline.runtime.send(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
+    offline.request_review(SyncAction::PreviewLocalChanges(FIRST_NOTEBOOK.into()));
     offline.await_snapshot();
     let view = offline.runtime.view();
     let review = view.local_changes.as_ref().expect("预览已另存的副本");
@@ -4110,7 +4145,7 @@ fn revoked_notebook_access_keeps_local_copies_and_continues_other_mappings() {
     assert_eq!(desktop.runtime.view().last_success, last_full_success);
     assert_eq!(desktop.item_state(FIRST_NOTE), &ItemState::NotebookUnavailable);
     assert!(!desktop.runtime.view().notebook_is_available(FIRST_NOTEBOOK));
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label.contains("笔记本当前不可访问")));
     assert_eq!(replay.lock().expect("核对详情读取").requests_for_notes, [SECOND_NOTE]);
 
@@ -4158,7 +4193,7 @@ fn dsm_recycle_parent_preserves_the_original_mapping_and_conflicts_with_saved_ch
     assert_eq!(visible_item.notebook_id, FIRST_NOTEBOOK);
     assert_eq!(desktop.baseline(FIRST_NOTE), &baseline);
     assert!(replay.lock().expect("清单已确认回收，无须详情").requests_for_notes.is_empty());
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label.contains("远端已回收，本地文件已保留")));
 
     std::fs::write(&note_path, LOCAL_TEXT).expect("在本地继续保存已回收的笔记");
@@ -4237,11 +4272,14 @@ fn a_conflicting_note_remains_retryable_when_the_next_remote_read_fails() {
         }),
         ..Default::default()
     });
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let details = desktop.current_note_labels();
+    assert!(details.iter().any(|label| label.contains("已保留冲突快照 · 有本地修改")));
+    assert!(details.iter().any(|label| label == "查看冲突"));
+    assert!(details.iter().any(|label| label == "重试此项"));
+    let labels = desktop.records_labels();
     for label in ["重试失败项", "重试此项", "查看冲突"] {
         assert!(labels.iter().any(|rendered| rendered == label), "应显示{label}");
     }
-    assert!(labels.iter().any(|label| label.contains("已保留冲突快照 · 有本地修改")));
     assert!(desktop.settings.sync_draft.result_actions.values().any(|action| {
         matches!(action, SyncAction::OpenNote(note_id) if *note_id == baseline.note_id)
     }));
@@ -4276,7 +4314,7 @@ fn conflict_center_requires_local_restore_before_adopting_the_remote_version() {
     replay.lock().expect("模拟独立的远端修改").second_revision = Some(2);
     desktop.click(PULL_ID);
     assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::Conflict);
-    desktop.runtime.send(SyncAction::InspectConflict(SECOND_NOTE.into()));
+    desktop.request_review(SyncAction::InspectConflict(SECOND_NOTE.into()));
     desktop.await_snapshot();
 
     let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
@@ -4665,10 +4703,9 @@ fn failed_full_listing_stays_visible_until_a_new_full_pull_completes() {
     assert_eq!(desktop.baseline(SECOND_NOTE), &second);
     assert_eq!(desktop.runtime.view().last_success, last_success);
     assert_eq!(desktop.runtime.view().short_status().as_deref(), Some("全量同步失败"));
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
-    assert!(labels.iter().any(|label| {
-        label.contains("全量同步失败") && label.contains("object repeated across pages")
-    }));
+    let labels = desktop.overview_labels();
+    assert!(labels.iter().any(|label| label.contains("全量同步失败")));
+    assert!(labels.iter().any(|label| label.contains("object repeated across pages")));
 
     desktop.click(PULL_ID);
     assert_eq!(desktop.baseline(SECOND_NOTE).version, "2");
@@ -4683,7 +4720,7 @@ fn retry_failed_rechecks_only_the_failed_notes_in_one_listing() {
     assert!(matches!(desktop.item_state(FIRST_NOTE), ItemState::Failed(_)));
     assert!(matches!(desktop.item_state(SECOND_NOTE), ItemState::Failed(_)));
     assert_eq!(desktop.item_state(THIRD_NOTE), &ItemState::Unchanged);
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(labels.iter().any(|label| label == "重试失败项"));
     {
         let mut server = replay.lock().expect("让成功过的笔记在重试前产生新版本");
@@ -4697,7 +4734,7 @@ fn retry_failed_rechecks_only_the_failed_notes_in_one_listing() {
     assert_eq!(desktop.baseline(SECOND_NOTE).version, "2");
     assert_eq!(desktop.baseline(THIRD_NOTE).version, "1");
     assert_eq!(desktop.runtime.view().last_success, Some(last_success));
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.records_labels();
     assert!(!labels.iter().any(|label| label == "重试失败项"));
     let server = replay.lock().expect("核对批量重试的网络范围");
     assert_eq!(server.note_list_pages, 1);
@@ -4929,7 +4966,7 @@ fn reenabling_automatic_sync_restores_a_startup_reconnect() {
 }
 
 #[test]
-fn the_settings_form_can_pause_startup_retries_before_reconnecting_explicitly() {
+fn sync_center_can_pause_startup_retries_before_reconnecting_explicitly() {
     use ui::Widget;
 
     let directory = tempfile::tempdir().expect("创建测试目录");
@@ -4940,7 +4977,8 @@ fn the_settings_form_can_pause_startup_retries_before_reconnecting_explicitly() 
     let scheduled = desktop.runtime.deadline().expect("断网启动已安排重试");
     let attempts = replay.lock().expect("读取连接次数").login_attempts;
     let mut controls = Vec::new();
-    desktop.settings.run_section().collect_focusable_ids(&mut controls);
+    desktop.overview_labels();
+    desktop.settings.form.collect_focusable_ids(&mut controls);
     assert!(controls.contains(&PAUSE_ID), "断网等待时暂停按钮必须可操作");
 
     desktop.click(PAUSE_ID);
@@ -4950,9 +4988,11 @@ fn the_settings_form_can_pause_startup_retries_before_reconnecting_explicitly() 
     desktop.await_snapshot();
     assert_eq!(replay.lock().expect("暂停后不再自动登录").login_attempts, attempts);
     controls.clear();
-    desktop.settings.run_section().collect_focusable_ids(&mut controls);
+    desktop.overview_labels();
+    desktop.settings.form.collect_focusable_ids(&mut controls);
     assert!(!controls.contains(&PAUSE_ID), "已暂停时不再提供重复暂停操作");
 
+    desktop.settings.set_center_target(None);
     desktop.click(CONNECT_ID);
     assert_eq!(desktop.runtime.view().phase, SyncPhase::WaitingOtp);
     desktop.verify_code(OTP);
@@ -5141,7 +5181,7 @@ fn partial_pull_shows_pending_status_and_preserves_the_last_full_success() {
     assert_eq!(desktop.baseline(SECOND_NOTE).version, "1");
     assert_eq!(desktop.runtime.view().last_success, Some(previous_success));
     assert_eq!(desktop.runtime.view().short_status().as_deref(), Some("同步待处理 · 1 项失败"));
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.overview_labels();
     assert!(labels.iter().any(|label| label.contains("本轮更新 1 篇 · 待处理 1 篇")));
     assert!(labels.iter().any(|label| label.contains("上次完整同步")));
 

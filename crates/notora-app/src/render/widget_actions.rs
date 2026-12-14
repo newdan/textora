@@ -201,6 +201,7 @@ pub(super) fn settings_overlay_action_to_notora_action(
     action: SettingsOverlayAction,
 ) -> NotoraAction {
     match action {
+        SettingsOverlayAction::OpenSyncSettings => NotoraAction::OpenSyncSettings,
         SettingsOverlayAction::Update(update) => {
             NotoraAction::ProductSettingsUpdateRequested(update)
         }

@@ -237,7 +237,7 @@ impl NotoraShell {
             if let Some(menu) = self.new_document_menu.as_mut() {
                 menu.set_rect(local_rect(self.new_document_menu_rect), context);
             }
-            if model.show_settings_overlay {
+            if self.settings_panel_open() {
                 self.settings_overlay.set_rect(layout.overlay_rect, context);
             }
             if self.new_workspace_dialog_open {
@@ -365,7 +365,7 @@ impl NotoraShell {
                 self.paint_chrome_button(context, ChromeButtonKey::CompactBack);
             });
         }
-        if model.show_settings_overlay {
+        if self.settings_panel_open() {
             frame.with_paint_context(|context| {
                 context.list.fill_rounded(
                     layout.overlay_rect,
@@ -441,7 +441,7 @@ impl NotoraShell {
                 paint_at(context, self.new_document_menu_rect, |context| menu.paint(context));
             });
         }
-        let product_overlay_visible = model.show_settings_overlay
+        let product_overlay_visible = self.settings_panel_open()
             || model.new_workspace_dialog.is_some()
             || model.confirmation.is_some()
             || model.save_conflict.is_some()
@@ -636,17 +636,18 @@ fn note_station_status(
     dpi: f32,
 ) -> Option<NoteStationStatus> {
     let overlay = &model.settings_overlay;
-    if !overlay.product_settings.interface.show_status_bar || settings.w <= 0.0 {
+    if !overlay.sync.workspace_open
+        || !overlay.product_settings.interface.show_status_bar
+        || settings.w <= 0.0
+    {
         return None;
     }
     let y = settings.y - settings.h - SIDEBAR_STATUS_GAP_LOGICAL * dpi;
     if y < search.bottom() + SHELL_PADDING_LOGICAL * dpi * 2.0 {
         return None;
     }
-    Some(NoteStationStatus {
-        rect: Rect::new(settings.x, y, settings.w, settings.h),
-        label: overlay.sync.short_status()?,
-    })
+    let label = overlay.sync.short_status().unwrap_or_else(|| "尚未配置同步".to_owned());
+    Some(NoteStationStatus { rect: Rect::new(settings.x, y, settings.w, settings.h), label })
 }
 
 pub(super) fn layout_note_toolbar(

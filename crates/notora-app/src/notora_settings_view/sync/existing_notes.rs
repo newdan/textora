@@ -157,6 +157,9 @@ mod tests {
         let (input, candidate) = history_preview();
         let mut view = NotoraSettingsView::new(input);
         view.focus_sync_category();
+        view.track_review(&SyncAction::PreviewLocalChanges(
+            view.input.sync.mappings[0].notebook_id.clone(),
+        ));
         let labels = super::super::tests::painted_sync_form_labels(&mut view);
         assert!(labels.iter().any(|label| label == "确认新增 1 篇"), "{labels:?}");
         assert!(labels.iter().any(|label| label.contains("另有 2 篇单独核对")));
@@ -210,6 +213,9 @@ mod tests {
             setting.preference = preference;
             let mut view = NotoraSettingsView::new(input.clone());
             view.focus_sync_category();
+            view.track_review(&SyncAction::PreviewLocalChanges(
+                view.input.sync.mappings[0].notebook_id.clone(),
+            ));
             let labels = super::super::tests::painted_sync_form_labels(&mut view);
             assert!(labels.iter().any(|label| label.contains("当前只读")));
             assert!(view.sync_draft.local_selection_controls.is_empty());

@@ -95,8 +95,10 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
     };
     app.editor_runtime_mut().set_scale_factor(f64::from(dpi));
     let mut full_tree_height = None;
-    for (configured, show_status_bar) in [(false, true), (true, true), (true, false)] {
-        model.settings_overlay.sync.workspace_open = true;
+    for (workspace_open, configured, show_status_bar) in
+        [(false, false, true), (true, false, true), (true, true, true), (true, true, false)]
+    {
+        model.settings_overlay.sync.workspace_open = workspace_open;
         model.settings_overlay.sync.server =
             if configured { "https://nas.example".into() } else { String::new() };
         model.settings_overlay.sync.phase = SyncPhase::Transferring { completed: 3, total: 8 };
@@ -107,9 +109,13 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
         let px = shell.settings_rect.x + 25.0 * dpi;
         let py = shell.settings_rect.y - 16.0 * dpi;
         shell.route_event(&Event::MouseMove { px, py }, FocusTarget::NavigationTree, &theme, dpi);
-        let progress_hint =
-            shell.active_tooltip.as_ref().is_some_and(|hint| hint.label == "正在同步 3/8");
-        assert_eq!(progress_hint, configured && show_status_bar);
+        let status_visible = workspace_open && show_status_bar;
+        let expected_hint = status_visible.then_some(if configured {
+            "正在同步 3/8"
+        } else {
+            "尚未配置同步"
+        });
+        assert_eq!(shell.active_tooltip.as_ref().map(|hint| hint.label.as_str()), expected_hint);
         shell.route_event(
             &Event::MouseDown { px, py, button: ui::MouseButton::Left },
             FocusTarget::NavigationTree,
@@ -122,10 +128,21 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
             &theme,
             dpi,
         );
-        if configured && show_status_bar {
+        if status_visible {
             assert_eq!(route.actions, vec![NotoraAction::NoteStation(SyncAction::OpenCenter)]);
+            app.dispatch_action(route.actions[0].clone());
+            let target = crate::state::SyncCenterTarget::Workspace;
+            assert_eq!(app.state().layout.overlay, crate::OverlayState::SyncCenter(target));
+            let opened = NotoraRenderModel::from_state(app.state());
+            assert_eq!(opened.sync_center, Some(target));
+            assert!(!opened.show_settings_overlay);
+            app.dispatch_action(NotoraAction::OpenSyncSettings);
+            let settings = NotoraRenderModel::from_state(app.state());
+            assert_eq!(app.state().layout.overlay, OverlayState::Settings);
+            assert!(settings.show_settings_overlay);
+            assert_eq!(settings.sync_center, None);
             assert!(shell.navigation_tree_rect.bottom() <= py);
-            assert!(shell.navigation_tree_rect.h < full_tree_height.expect("unconfigured height"));
+            assert!(shell.navigation_tree_rect.h < full_tree_height.expect("无状态入口时的高度"));
         } else {
             assert!(!route.actions.contains(&NotoraAction::NoteStation(SyncAction::OpenCenter)));
             assert_eq!(
@@ -137,7 +154,7 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
 }
 
 #[test]
-fn product_overlays_cover_the_editor_and_suppress_hover_tooltips_until_dismissed() {
+fn product_overlays_cover_the_editor_and_suppress_tooltips_including_the_sync_center() {
     let directory = tempfile::tempdir().expect("创建隔离的渲染测试目录");
     let paths = crate::NotoraPaths::from_config_directory(directory.path()).expect("创建配置路径");
     let mut app = crate::NotoraApp::with_paths(paths).expect("创建无窗口的 Notora 应用");
@@ -159,12 +176,18 @@ fn product_overlays_cover_the_editor_and_suppress_hover_tooltips_until_dismissed
         label: "创建文档".into(),
         target_rect: Rect::new(372.0, 56.0, 24.0, 24.0),
     };
-    shell.active_tooltip = Some(hint.clone());
-    for (settings, menu) in
-        [(false, false), (true, false), (false, true), (true, true), (false, false)]
-    {
+    for (settings, menu, sync_center) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (true, true, None),
+        (false, false, Some(crate::state::SyncCenterTarget::Workspace)),
+        (false, false, None),
+    ] {
+        shell.active_tooltip = Some(hint.clone());
         model.show_settings_overlay = settings;
         model.show_new_document_menu = menu;
+        model.sync_center = sync_center;
         let mut frame = app.editor_runtime_mut().begin_frame().expect("创建产品帧");
         let (_, tooltip_rect) = frame.with_layout_context(|context| {
             ui::tooltip::TooltipWidget::with_measure(
@@ -183,6 +206,17 @@ fn product_overlays_cover_the_editor_and_suppress_hover_tooltips_until_dismissed
             tooltip_rect,
             &model,
         );
+        if let Some(target) = sync_center {
+            let route = shell.route_event_with_overlay(
+                &Event::MouseDown { px: 1.0, py: 1.0, button: ui::MouseButton::Left },
+                FocusTarget::Overlay,
+                OverlayState::SyncCenter(target),
+                &ui::theme::test_theme(),
+                layout.dpi,
+            );
+            assert!(route.consumed, "背景点击应由同步中心消费");
+            assert_eq!(route.actions, [NotoraAction::OverlayDismissed]);
+        }
     }
 }
 
@@ -193,7 +227,7 @@ fn assert_product_overlays(
     tooltip_rect: Rect,
     model: &NotoraRenderModel,
 ) {
-    let settings = model.show_settings_overlay;
+    let modal = model.show_settings_overlay || model.sync_center.is_some();
     let menu = model.show_new_document_menu;
     frame.with_paint_context(|context| {
         let commands = &context.list.cmds;
@@ -213,9 +247,9 @@ fn assert_product_overlays(
         let scrim = fill(layout.overlay_rect, context.theme.application_theme().modal_scrim);
         let popup = fill(menu_rect, context.theme.palette.bg_elevated);
         let tooltip = fill(tooltip_rect, context.theme.palette.bg_elevated);
-        assert_eq!(scrim.is_some(), settings);
+        assert_eq!(scrim.is_some(), modal);
         assert_eq!(popup.is_some(), menu);
-        assert_eq!(tooltip.is_some(), !settings && !menu);
+        assert_eq!(tooltip.is_some(), !modal && !menu);
         for index in [scrim, popup, tooltip].into_iter().flatten() {
             assert!(index > surface, "覆盖层应位于编辑区边框上方");
         }
@@ -2544,4 +2578,25 @@ fn editor_widget_keys_translate_to_typed_note_actions() {
         )),
         Some(NotoraAction::ToggleSourceViewRequested)
     );
+}
+
+#[test]
+fn sync_center_escape_before_details_layout_returns_to_overview() {
+    let mut shell = NotoraShell::new();
+    let mut state = crate::NotoraState::default();
+    state.reduce(NotoraAction::OpenCurrentNoteSyncCenter);
+    for expected in [NotoraAction::SettingsViewChanged, NotoraAction::OverlayDismissed] {
+        let route = shell.route_event_with_overlay(
+            &Event::KeyDown(ui::KeyCode::Escape, ui::Modifiers::NONE),
+            FocusTarget::Overlay,
+            state.layout.overlay,
+            &ui::theme::test_theme(),
+            1.0,
+        );
+        assert!(route.consumed);
+        assert_eq!(route.actions.as_slice(), std::slice::from_ref(&expected));
+        state.reduce(expected);
+    }
+    assert_eq!(state.layout.overlay, OverlayState::None);
+    assert_eq!(state.layout.focus_target, FocusTarget::Editor);
 }

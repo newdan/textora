@@ -62,7 +62,7 @@ pub use settings::{
 pub use state::{
     CompactContent, CompactNavigation, FocusTarget, LayoutState, LibraryState,
     NavigationPaneVisibility, NavigationTreeState, NotoraState, OverlayState, Pane,
-    ResponsiveLayoutMode, WorkspaceRootState,
+    ResponsiveLayoutMode, SyncCenterTarget, WorkspaceRootState,
 };
 pub use workspace_controller::{
     ActiveWorkspace, WorkspaceCommand, WorkspaceCommandResult, WorkspaceController,

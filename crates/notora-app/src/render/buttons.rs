@@ -274,7 +274,7 @@ impl NotoraShell {
         }) {
             return false;
         }
-        if self.settings_overlay_open()
+        if self.settings_panel_open()
             || self.new_workspace_dialog_open
             || self.encrypted_note_dialog_open
             || self.new_document_menu_open

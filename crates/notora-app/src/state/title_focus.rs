@@ -30,6 +30,8 @@ impl NotoraState {
             | SemanticEditRequested(_)
             | SaveConflictDetected { .. }
             | OpenSettings
+            | OpenSyncSettings
+            | OpenCurrentNoteSyncCenter
             | NoteStation(crate::note_station::SyncAction::OpenCenter) => true,
             CardActivated(identity) => self.library.selected_card == Some(*identity),
             NavigationTreeLoaded(tree) => !self.navigation_scope_exists(tree),
@@ -169,13 +171,17 @@ mod tests {
     use notora_core::{CatalogNavigationTree, DocumentKind};
 
     #[test]
-    fn opening_sync_settings_leaves_an_active_title_draft() {
+    fn opening_sync_center_leaves_an_active_title_draft() {
         let mut state = NotoraState::default();
         state.layout.focus_target = FocusTarget::EditorTitle;
         state.library.title_draft = Some("待保存的笔记标题".to_owned());
-        let action = NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter);
-
-        assert!(state.will_leave_title_focus(&action));
+        for action in [
+            NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter),
+            NotoraAction::OpenCurrentNoteSyncCenter,
+            NotoraAction::OpenSyncSettings,
+        ] {
+            assert!(state.will_leave_title_focus(&action));
+        }
     }
 
     #[test]

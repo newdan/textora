@@ -305,6 +305,8 @@ pub enum NotoraAction {
     FocusRequested(FocusTarget),
     DocumentSearchRequested,
     OpenSettings,
+    OpenSyncSettings,
+    OpenCurrentNoteSyncCenter,
     ProductSettingsUpdateRequested(ProductSettingsUpdate),
     RetryProductSettingsPersistence,
     SettingsViewChanged,
@@ -318,6 +320,7 @@ pub enum NotoraAction {
 pub enum NotoraEffect {
     QueryCards(CardQuery),
     RunNoteStation(crate::note_station::SyncAction),
+    FocusSyncSettings,
     RequestNoteCreation { kind: DocumentKind, target: NoteCreationTarget },
     ExecuteNoteCommand(NoteCommand),
     ExecuteDirectoryCommand(notora_core::WorkspaceDirectoryCommand),

@@ -244,3 +244,75 @@ fn escape_during_scrollbar_drag_does_not_resume_drag_after_reopening() {
     overlay.route_event(&Event::MouseMove { px, py: py + 80.0 }, &mut context);
     assert_eq!(painted_border_positions(&overlay), after_reopening);
 }
+
+#[test]
+fn sync_center_navigation_survives_refresh_and_escapes_one_level_at_a_time() {
+    use crate::state::SyncCenterTarget;
+    for theme in [ui::theme::test_theme(), ui::theme::test_light_theme()] {
+        let mut overlay = SettingsOverlay::new();
+        let mut measure = NoopMeasure;
+        let mut input = SettingsOverlayInput::default();
+        input.sync.workspace_open = true;
+        overlay.set_input(input);
+        let target = Some(SyncCenterTarget::CurrentNote);
+        overlay.set_center_target(target);
+        let mut context = EventCtx::new(&theme, 1.0);
+        let escape = Event::KeyDown(KeyCode::Escape, Modifiers::NONE);
+        for expected in ["当前笔记", "同步中心"] {
+            overlay.set_center_target(target);
+            overlay.set_rect(
+                Rect::new(0.0, 0.0, 480.0, 400.0),
+                &mut LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 },
+            );
+            let mut draws = DrawList::new();
+            let mut shaper = shaping::Shaper::new().expect("同步中心应能排版");
+            let mut paint = PaintCtx::new(&mut draws, &theme, 1.0);
+            paint.shaper = Some(&mut shaper);
+            overlay.paint(&mut paint);
+            let labels = draws
+                .cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCmd::TextLayout { layout, .. } => Some(layout.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&expected), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| matches!(*label, "通用" | "编辑器" | "密码" | "验证码"))
+            );
+            let action = overlay.route_event(&escape, &mut context);
+            assert_eq!(
+                action,
+                Some(if expected == "当前笔记" {
+                    SettingsOverlayAction::ViewChanged
+                } else {
+                    SettingsOverlayAction::Dismiss
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_center_title_back_button_keeps_the_panel_open() {
+    let mut overlay = SettingsOverlay::new();
+    overlay.set_center_target(Some(crate::state::SyncCenterTarget::CurrentNote));
+    let theme = ui::theme::test_theme();
+    let mut measure = NoopMeasure;
+    overlay.set_rect(
+        Rect::new(0.0, 0.0, 900.0, 680.0),
+        &mut LayoutCtx { ui_measure: None, measure: &mut measure, theme: &theme, dpi: 1.0 },
+    );
+    let mut events = EventCtx::new(&theme, 1.0);
+    let rect = overlay.back_button.rect();
+    let (px, py) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    let button = MouseButton::Left;
+    overlay.route_event(&Event::MouseDown { px, py, button }, &mut events);
+    assert_eq!(
+        overlay.route_event(&Event::MouseUp { px, py, button }, &mut events),
+        Some(SettingsOverlayAction::ViewChanged)
+    );
+    assert!(overlay.view.center_is_open());
+    assert!(!overlay.view.center_shows_detail());
+}

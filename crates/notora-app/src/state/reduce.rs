@@ -6,7 +6,8 @@ use crate::effect_executor::ExternalOpenRequest;
 use super::{
     CompactContent, CompactNavigation, DirectoryCreationState, EncryptedConflictCopyState,
     EncryptedNoteUnlockState, FocusTarget, NavigationPaneVisibility, NotoraState, OverlayState,
-    ResponsiveLayoutMode, SaveConflict, WorkspaceCreationState, WorkspaceTransitionState,
+    ResponsiveLayoutMode, SaveConflict, SyncCenterTarget, WorkspaceCreationState,
+    WorkspaceTransitionState,
 };
 
 impl NotoraState {
@@ -95,6 +96,8 @@ impl NotoraState {
             | NotoraAction::EncryptedNoteUnlockCompleted
             | NotoraAction::EncryptedConflictCopyRequired { .. }
             | NotoraAction::OpenSettings
+            | NotoraAction::OpenSyncSettings
+            | NotoraAction::OpenCurrentNoteSyncCenter
             | NotoraAction::ProductSettingsUpdateRequested(..)
             | NotoraAction::RetryProductSettingsPersistence
             | NotoraAction::NoteStation(..)
@@ -102,6 +105,11 @@ impl NotoraState {
             | NotoraAction::OverlayDismissed
             | NotoraAction::EscapePressed => self.reduce_dialogs(action),
         }
+    }
+
+    fn open_sync_center(&mut self, target: SyncCenterTarget) {
+        self.layout.overlay = OverlayState::SyncCenter(target);
+        self.layout.focus_target = FocusTarget::Overlay;
     }
 
     fn reduce_navigation(&mut self, action: NotoraAction) -> Vec<NotoraEffect> {
@@ -565,6 +573,15 @@ impl NotoraState {
                 self.layout.focus_target = FocusTarget::Overlay;
                 vec![NotoraEffect::Redraw]
             }
+            NotoraAction::OpenSyncSettings => {
+                self.layout.overlay = OverlayState::Settings;
+                self.layout.focus_target = FocusTarget::Overlay;
+                vec![NotoraEffect::FocusSyncSettings, NotoraEffect::Redraw]
+            }
+            NotoraAction::OpenCurrentNoteSyncCenter => {
+                self.open_sync_center(SyncCenterTarget::CurrentNote);
+                vec![NotoraEffect::Redraw]
+            }
             NotoraAction::ProductSettingsUpdateRequested(update) => {
                 vec![NotoraEffect::ApplyProductSettingsUpdate(update), NotoraEffect::Redraw]
             }
@@ -572,6 +589,9 @@ impl NotoraState {
                 vec![NotoraEffect::PersistProductSettings, NotoraEffect::Redraw]
             }
             NotoraAction::NoteStation(action) => {
+                if matches!(action, crate::note_station::SyncAction::OpenCenter) {
+                    self.open_sync_center(SyncCenterTarget::Workspace);
+                }
                 vec![NotoraEffect::RunNoteStation(action), NotoraEffect::Redraw]
             }
             NotoraAction::SettingsViewChanged => vec![NotoraEffect::Redraw],

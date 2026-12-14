@@ -37,7 +37,10 @@ use super::{NotoraSettingsView, TEXT_BOX_WIDTH_LOGICAL};
 #[cfg(test)]
 mod first_pull_tests;
 
+pub(super) mod center;
+mod configuration;
 mod existing_notes;
+mod review_navigation;
 
 pub(super) const CATEGORY_ID: WidgetId = WidgetId(0x6e73_796e_0000_0001);
 const SERVER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0002);
@@ -58,6 +61,10 @@ const MORE_OUTBOX_ID: WidgetId = WidgetId(0x6e73_796e_0000_0010);
 const CHECK_ATTACHMENTS_ID: WidgetId = WidgetId(0x6e73_796e_0000_0011);
 const RETRY_FAILED_ID: WidgetId = WidgetId(0x6e73_796e_0000_0012);
 const CHOOSE_INDIVIDUALLY_ID: WidgetId = WidgetId(0x6e73_796e_0000_0015);
+const MANAGE_CONNECTION_ID: WidgetId = WidgetId(0x6e73_796e_0000_0016);
+const MAINTENANCE_ID: WidgetId = WidgetId(0x6e73_796e_0000_0017);
+const SETTINGS_BACK_ID: WidgetId = WidgetId(0x6e73_796e_0000_0018);
+const OPEN_CENTER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0019);
 const RESULT_ID_START: u64 = 0x6e73_796e_0200_0000;
 const RESULTS_PAGE_SIZE: usize = 20;
 const NOTEBOOK_ID_SUFFIX_LENGTH: usize = 8;
@@ -67,9 +74,12 @@ const LEGACY_ID_START: u64 = 0x6e73_796e_0300_0000;
 
 #[derive(Default)]
 pub(super) struct SyncDraft {
+    review: Option<review_navigation::ReviewPage>,
     password: Option<SensitiveText>,
     otp: Option<SensitiveText>,
     remember: Option<RememberDraft>,
+    configuration_page: configuration::ConfigurationPage,
+    connection_submitted: bool,
     result_pages: usize,
     next_result_index: u64,
     result_actions: HashMap<WidgetId, SyncAction>,
@@ -99,56 +109,22 @@ impl NotoraSettingsView {
         self.sync_draft.legacy_actions.clear();
         self.sync_draft.legacy_paths.clear();
         let snapshot = self.input.sync.clone();
-        if !snapshot.workspace_open {
+        if self.center.is_none() && !snapshot.workspace_open {
             return vec![self.schema().section(
                 "Synology Note Station",
                 "打开工作区后可设置同步。",
                 Vec::new(),
             )];
         }
-        if let Some(review) = snapshot.conflict_review {
-            return vec![self.conflict_section(review)];
-        }
-        if let Some(preview) = snapshot.detach_preview {
-            return vec![self.detach_section(preview)];
-        }
-        if let Some(review) = snapshot.move_preview {
-            return vec![self.move_section(review)];
-        }
-        if let Some(review) = snapshot.local_changes {
-            return vec![self.local_changes_section(review)];
-        }
-        if let Some(review) = snapshot.recycle_preview {
-            return vec![self.recycle_preview_section(&review)];
+        if let Some(section) = self.review_section(&snapshot) {
+            return vec![section];
         }
         self.sync_draft.result_actions.clear();
         self.sync_draft.next_result_index = 0;
-        let mut sections = vec![self.workspace_notebook_section(&snapshot)];
-        if let [mapping] = snapshot.mappings.as_slice()
-            && mapping.directory.as_os_str().is_empty()
-        {
-            sections.push(self.existing_notes_section(mapping));
+        if let Some(center) = &self.center {
+            return self.center_sections(center.page, &snapshot);
         }
-        if let Some(section) = self.current_sync_note_section(&snapshot) {
-            sections.push(section);
-        }
-        sections.push(self.connection_section());
-        if !snapshot.server.is_empty() {
-            sections.push(self.run_section());
-        }
-        if !snapshot.legacy_candidates.is_empty() {
-            sections.push(self.legacy_section());
-        }
-        if let Some(outbox) = self.outbox_section(snapshot.outbox) {
-            sections.push(outbox);
-        }
-        if matches!(snapshot.phase, SyncPhase::Note { .. })
-            || !snapshot.items.is_empty()
-            || !snapshot.conflict_history_ids.is_empty()
-        {
-            sections.extend(self.results_sections());
-        }
-        sections
+        self.configuration_sections(&snapshot)
     }
 
     fn current_sync_note_section(&mut self, snapshot: &SyncView) -> Option<FormSection> {
@@ -203,6 +179,20 @@ impl NotoraSettingsView {
                 &format!("{} 处格式保留在原文中", baseline.format_limitations),
             ));
         }
+        self.append_conflict_rows(snapshot, &item, &mut rows);
+        if matches!(
+            item.state,
+            ItemState::Failed(_) | ItemState::Deferred | ItemState::MissingRemote
+        ) && snapshot.connected
+            && operation.is_none()
+        {
+            rows.push(self.sync_action_row(
+                SyncAction::Retry(item.object_id.clone()),
+                "重新读取",
+                "仅重试当前笔记。",
+                "重试此项",
+            ));
+        }
         rows.extend(self.attachment_rows(
             snapshot,
             Some(&item),
@@ -248,66 +238,6 @@ impl NotoraSettingsView {
         )
     }
 
-    fn connection_section(&self) -> FormSection {
-        let snapshot = &self.input.sync;
-        let mut rows = vec![
-            self.text_row(
-                SERVER_ID,
-                "服务地址",
-                "HTTPS，可指定 DSM 端口。",
-                &snapshot.server,
-                "https://nas.example:5001",
-            ),
-            self.text_row(ACCOUNT_ID, "账号", "DSM 登录账号。", &snapshot.account, ""),
-            self.secret_row(PASSWORD_ID, "密码", self.sync_draft.password.as_ref()),
-        ];
-        if snapshot.phase == SyncPhase::WaitingOtp {
-            rows.push(self.secret_row(OTP_ID, "验证码", self.sync_draft.otp.as_ref()));
-        }
-        if snapshot.remember_available {
-            rows.push(self.switch_row(
-                REMEMBER_ID,
-                "记住登录",
-                "保存在此设备的系统凭据库。",
-                self.remember_login_checked(),
-            ));
-        }
-        rows.push(self.sync_button(
-            CONNECT_ID,
-            "DSM 连接",
-            "验证 HTTPS、会话和笔记本读取权限。",
-            "测试连接",
-            snapshot.phase != SyncPhase::Disconnecting,
-        ));
-        if !snapshot.server.is_empty() {
-            rows.push(self.sync_button(
-                DISCONNECT_ID,
-                "断开连接",
-                "保留工作区中的笔记和附件。",
-                "断开",
-                snapshot.phase != SyncPhase::Disconnecting,
-            ));
-        }
-        if snapshot.diagnostics_available {
-            rows.push(self.sync_button(
-                DIAGNOSTICS_ID,
-                "连接诊断",
-                "导出操作耗时、能力版本及错误码。",
-                "导出诊断",
-                true,
-            ));
-        }
-        self.schema().section(
-            "Synology Note Station",
-            if snapshot.message.is_empty() {
-                "选择 NAS 笔记本，将笔记与附件同步到此工作区。"
-            } else {
-                &snapshot.message
-            },
-            rows,
-        )
-    }
-
     fn workspace_notebook_section(&mut self, snapshot: &SyncView) -> FormSection {
         let workspace = if snapshot.workspace_name.is_empty() {
             "当前工作区".to_owned()
@@ -318,10 +248,11 @@ impl NotoraSettingsView {
             [] => None,
             [mapping] if mapping.directory.as_os_str().is_empty() => Some(mapping),
             existing => {
-                let rows = existing
+                let mut rows: Vec<_> = existing
                     .iter()
                     .map(|mapping| self.selected_notebook_row(snapshot, mapping))
                     .collect();
+                rows.extend(self.workspace_controls(snapshot));
                 return self.schema().section(
                     "群晖笔记本",
                     &format!("{workspace} · 解除旧目录映射后，可为整个工作区单选一本。"),
@@ -329,8 +260,9 @@ impl NotoraSettingsView {
                 );
             }
         };
-        let row = self.notebook_dropdown_row(snapshot, selected);
-        self.schema().section("群晖笔记本", &workspace, vec![row])
+        let mut rows = vec![self.notebook_dropdown_row(snapshot, selected)];
+        rows.extend(self.workspace_controls(snapshot));
+        self.schema().section("群晖笔记本", &workspace, rows)
     }
 
     fn notebook_dropdown_row(&self, snapshot: &SyncView, selected: Option<&Mapping>) -> FormRow {
@@ -392,113 +324,6 @@ impl NotoraSettingsView {
             &format!("{availability} · {}", mapping_directory_title(&mapping.directory)),
             "解除同步",
         )
-    }
-
-    fn run_section(&mut self) -> FormSection {
-        let snapshot = self.input.sync.clone();
-        let ready = snapshot.phase != SyncPhase::Disconnecting
-            && snapshot.connected
-            && !snapshot.mappings.is_empty();
-        let can_pull = ready && (snapshot.preview.is_some() || snapshot.mappings_reviewed);
-        let reconnecting = snapshot.mappings_reviewed
-            && matches!(
-                snapshot.phase,
-                SyncPhase::Authenticating
-                    | SyncPhase::WaitingWorkspace
-                    | SyncPhase::Listing
-                    | SyncPhase::WaitingOtp
-                    | SyncPhase::WaitingNetwork
-                    | SyncPhase::WaitingServer { .. }
-            );
-        let paused = snapshot.phase == SyncPhase::Paused;
-        let can_pause = !paused && (ready || reconnecting);
-        let pause_description = if paused && !snapshot.connected {
-            "恢复联网后，可使用「测试连接」重新登录。"
-        } else {
-            "暂停后可手动继续。"
-        };
-        let run_mode = if snapshot.has_enabled_writeback() { "同步" } else { "只读拉取" };
-        let mut rows = vec![
-            self.switch_row(
-                AUTOMATIC_ID,
-                "自动同步",
-                "打开工作区时检查，此后每 10 分钟检查。启用写入的映射保存后可提前检查。",
-                snapshot.automatic,
-            ),
-            self.sync_button(
-                PREVIEW_ID,
-                "首次预览",
-                "查看已绑定、新增和跳过的条目。",
-                "预览",
-                ready,
-            ),
-            self.sync_button(
-                PULL_ID,
-                run_mode,
-                if snapshot.write_review_required {
-                    "需要先完成一次完整的只读核对，才可重新启用写入。"
-                } else {
-                    "同步笔记与附件，保留本地修改。"
-                },
-                "立即同步",
-                can_pull,
-            ),
-            self.sync_button(PAUSE_ID, "暂停自动同步", pause_description, "暂停", can_pause),
-        ];
-        let failed_count = snapshot.failed_pull_ids().count();
-        if failed_count > 0 {
-            rows.push(self.sync_button(
-                RETRY_FAILED_ID,
-                "失败项",
-                &format!("重新读取 {failed_count} 篇失败的笔记。"),
-                "重试失败项",
-                can_pull && !snapshot.busy,
-            ));
-        }
-        if snapshot.baselines.iter().any(|baseline| !baseline.resources.is_empty()) {
-            rows.push(self.sync_button(
-                CHECK_ATTACHMENTS_ID,
-                "本地附件",
-                "离线校验附件的位置、大小和内容。",
-                "检查附件",
-                !snapshot.busy,
-            ));
-        }
-        if !snapshot.baselines.is_empty() {
-            rows.push(self.sync_action_row(
-                SyncAction::PreviewRecycleBatch,
-                "本机回收",
-                "查看哪些已绑定笔记进入了本机回收站。",
-                "查看回收预览",
-            ));
-        }
-        let mut status = snapshot.short_status().unwrap_or_default();
-        if let Some(time) = snapshot.last_success
-            && let Ok(elapsed) = time.elapsed()
-        {
-            let minutes = elapsed.as_secs() / 60;
-            status.push_str(&format!(" · 上次完整同步 {minutes} 分钟前"));
-        }
-        if snapshot.phase == SyncPhase::Idle
-            && let Some(failure) = &snapshot.full_pull_failure
-            && !snapshot.message.ends_with(failure)
-        {
-            status.push_str(" · ");
-            status.push_str(failure);
-        }
-        for mapping in snapshot.mappings.iter() {
-            if mapping.directory.as_os_str().is_empty() {
-                continue;
-            }
-            rows.push(self.mapping_writeback_row(mapping));
-            rows.push(self.sync_action_row(
-                SyncAction::PreviewLocalChanges(mapping.notebook_id.clone()),
-                "本地变更",
-                &mapping_directory_title(&mapping.directory),
-                "预览变更",
-            ));
-        }
-        self.schema().section("运行", &status, rows)
     }
 
     fn mapping_writeback_row(&mut self, mapping: &Mapping) -> FormRow {
@@ -1153,13 +978,31 @@ impl NotoraSettingsView {
             }
         }
         let mut progress_rows = Vec::new();
+        let failed_count = snapshot.failed_pull_ids().count();
+        if failed_count > 0 {
+            progress_rows.push(self.sync_button(
+                RETRY_FAILED_ID,
+                "失败项",
+                &format!("重新读取 {failed_count} 篇失败的笔记。"),
+                "重试失败项",
+                snapshot.connected
+                    && !snapshot.busy
+                    && (snapshot.preview.is_some() || snapshot.mappings_reviewed),
+            ));
+        }
         if let SyncPhase::Note { notebook_id, title, activity } = &snapshot.phase {
             let notebook = result_notebook_title(&snapshot, notebook_id);
             progress_rows
                 .push(self.sync_detail_row(&format!("{notebook} · {title}"), &activity.label()));
         }
-        let mut sections =
-            vec![self.schema().section("同步中心", &snapshot.message, progress_rows)];
+        let message =
+            if snapshot.message.is_empty() && snapshot.items.is_empty() && progress_rows.is_empty()
+            {
+                "还没有同步记录。"
+            } else {
+                &snapshot.message
+            };
+        let mut sections = vec![self.schema().section("同步记录", message, progress_rows)];
         sections.extend(groups.into_iter().map(|(notebook_id, rows)| {
             FormSection::new(
                 Label::new(
@@ -1496,7 +1339,18 @@ impl NotoraSettingsView {
     }
 
     fn activate_sync_control(&mut self, id: WidgetId) -> Option<SettingsOverlayAction> {
+        if let Some(action) = self.center_control(id) {
+            return Some(action);
+        }
         let action = match id {
+            MANAGE_CONNECTION_ID => {
+                return self.open_configuration_page(configuration::ConfigurationPage::Connection);
+            }
+            MAINTENANCE_ID => {
+                return self.open_configuration_page(configuration::ConfigurationPage::Maintenance);
+            }
+            SETTINGS_BACK_ID => return self.settings_back(),
+            OPEN_CENTER_ID => SyncAction::OpenCenter,
             CHOOSE_INDIVIDUALLY_ID => {
                 self.sync_draft.existing_note_mode = ExistingNoteMode::Individual;
                 self.form_needs_layout = true;
@@ -1511,6 +1365,7 @@ impl NotoraSettingsView {
                     self.text_drafts.get(&ACCOUNT_ID).unwrap_or(&snapshot.account).clone();
                 let password = self.sync_draft.password.take().unwrap_or_else(empty_secret);
                 let otp = self.sync_draft.otp.take().unwrap_or_else(empty_secret);
+                self.sync_draft.connection_submitted = true;
                 self.form_needs_layout = true;
                 SyncAction::Connect {
                     server,
@@ -1522,9 +1377,6 @@ impl NotoraSettingsView {
             }
             DISCONNECT_ID => {
                 self.clear_sync_credentials();
-                self.sync_draft.remember = None;
-                self.text_drafts.remove(&SERVER_ID);
-                self.text_drafts.remove(&ACCOUNT_ID);
                 SyncAction::Disconnect
             }
             PREVIEW_ID => SyncAction::Preview,
@@ -1550,6 +1402,7 @@ impl NotoraSettingsView {
                 .or_else(|| self.sync_draft.legacy_actions.get(&id))?
                 .clone(),
         };
+        self.track_review(&action);
         if matches!(action, SyncAction::PreviewLocalChanges(_) | SyncAction::PreviewRecycleBatch) {
             self.sync_draft.result_pages = 0;
         }
@@ -1565,9 +1418,8 @@ impl NotoraSettingsView {
     }
 
     pub(super) fn clear_submitted_remember_login(&mut self) {
-        if matches!(self.sync_draft.remember, Some(RememberDraft::Submitted(_))) {
-            self.sync_draft.remember = None;
-            self.form_needs_layout = true;
+        if self.sync_draft.connection_submitted || !self.input.sync.connected {
+            self.clear_sync_credentials();
         }
     }
 
@@ -1615,7 +1467,19 @@ impl NotoraSettingsView {
     pub(crate) fn clear_sync_credentials(&mut self) {
         self.sync_draft.password = None;
         self.sync_draft.otp = None;
+        self.sync_draft.remember = None;
+        self.sync_draft.connection_submitted = false;
+        self.sync_draft.configuration_page = configuration::ConfigurationPage::Overview;
+        self.text_drafts.remove(&SERVER_ID);
+        self.text_drafts.remove(&ACCOUNT_ID);
         self.form_needs_layout = true;
+    }
+
+    pub(super) fn settings_back(&mut self) -> Option<SettingsOverlayAction> {
+        if self.sync_draft.configuration_page == configuration::ConfigurationPage::Overview {
+            return None;
+        }
+        self.open_configuration_page(configuration::ConfigurationPage::Overview)
     }
 }
 
@@ -1908,6 +1772,151 @@ mod tests {
     use notora_sync::conflict::ConflictVersion;
 
     #[test]
+    fn connected_sync_configuration_keeps_credentials_and_daily_activity_off_the_main_page() {
+        let mut input = SettingsOverlayInput::default();
+        input.sync.workspace_open = true;
+        input.sync.server = "https://nas.example".into();
+        input.sync.account = "reader".into();
+        input.sync.connected = true;
+        input.sync.phase = SyncPhase::WaitingOtp;
+        input.sync.mappings_reviewed = true;
+        input.sync.diagnostics_available = true;
+        input.sync.items = Arc::new(vec![Item {
+            object_id: "remote-record".into(),
+            notebook_id: "book".into(),
+            note_id: None,
+            title: "运行记录中的笔记".into(),
+            state: ItemState::Unchanged,
+        }]);
+        let mut view = NotoraSettingsView::new(input);
+        let labels = sync_settings_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "管理"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "打开同步中心"), "{labels:?}");
+        for hidden in
+            ["密码", "验证码", "服务地址", "待发送队列", "运行记录中的笔记", "导出诊断", "首次预览"]
+        {
+            assert!(labels.iter().all(|label| label != hidden), "{labels:?}");
+        }
+    }
+
+    #[test]
+    fn configuration_subpages_keep_maintenance_separate_and_clear_login_drafts_on_return() {
+        let mut input = SettingsOverlayInput::default();
+        input.sync.workspace_open = true;
+        input.sync.server = "https://nas.example".into();
+        input.sync.account = "reader".into();
+        input.sync.connected = true;
+        input.sync.diagnostics_available = true;
+        let mut view = NotoraSettingsView::new(input);
+        view.focus_sync_category();
+
+        assert_eq!(
+            view.activate_sync_control(MANAGE_CONNECTION_ID),
+            Some(SettingsOverlayAction::ViewChanged)
+        );
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "密码"));
+        assert!(labels.iter().any(|label| label == "断开"));
+        assert!(labels.iter().all(|label| label != "导出诊断"));
+        view.edit_sync_control(
+            PASSWORD_ID,
+            TextPayload::Sensitive(SensitiveText::new("draft".into())),
+        );
+        view.edit_sync_control(SERVER_ID, TextPayload::Plain("https://other.example".into()));
+        assert_eq!(view.settings_back(), Some(SettingsOverlayAction::ViewChanged));
+        assert!(view.sync_draft.password.is_none());
+        assert!(!view.text_drafts.contains_key(&SERVER_ID));
+
+        assert_eq!(
+            view.activate_sync_control(MAINTENANCE_ID),
+            Some(SettingsOverlayAction::ViewChanged)
+        );
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "导出诊断"));
+        assert!(labels.iter().all(|label| label != "密码"));
+        assert_eq!(
+            view.activate_sync_control(DIAGNOSTICS_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::ExportDiagnostics))
+        );
+        assert_eq!(
+            view.activate_sync_control(SETTINGS_BACK_ID),
+            Some(SettingsOverlayAction::ViewChanged)
+        );
+        assert_eq!(
+            view.activate_sync_control(OPEN_CENTER_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::OpenCenter))
+        );
+    }
+
+    #[test]
+    fn management_returns_to_configuration_after_login_and_disconnect() {
+        let mut input = SettingsOverlayInput::default();
+        input.sync.workspace_open = true;
+        input.sync.server = "https://nas.example".into();
+        input.sync.account = "reader".into();
+        input.sync.connected = true;
+        let mut view = NotoraSettingsView::new(input.clone());
+        view.focus_sync_category();
+        view.activate_sync_control(MANAGE_CONNECTION_ID);
+        view.edit_sync_control(
+            PASSWORD_ID,
+            TextPayload::Sensitive(SensitiveText::new("draft".into())),
+        );
+        assert!(matches!(
+            view.activate_sync_control(CONNECT_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::Connect { .. }))
+        ));
+        let mut authorizing = input.clone();
+        authorizing.sync.connected = false;
+        authorizing.sync.busy = true;
+        view.set_input(authorizing);
+        view.set_input(input);
+        assert!(view.sync_draft.password.is_none());
+        assert_eq!(view.settings_back(), None);
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "管理"));
+        assert!(labels.iter().all(|label| label != "密码"));
+
+        view.activate_sync_control(MANAGE_CONNECTION_ID);
+        view.edit_sync_control(
+            PASSWORD_ID,
+            TextPayload::Sensitive(SensitiveText::new("draft".into())),
+        );
+        assert_eq!(
+            view.activate_sync_control(DISCONNECT_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::Disconnect))
+        );
+        assert!(view.sync_draft.password.is_none());
+        assert_eq!(view.settings_back(), None);
+    }
+
+    #[test]
+    fn settings_offer_first_pull_only_after_preview_and_hide_it_after_review() {
+        let mut input = SettingsOverlayInput::default();
+        input.sync.workspace_open = true;
+        input.sync.server = "https://nas.example".into();
+        input.sync.connected = true;
+        input.sync.mappings =
+            Arc::new(vec![Mapping { notebook_id: "book".into(), directory: PathBuf::new() }]);
+        let mut view = NotoraSettingsView::new(input.clone());
+        let labels = sync_settings_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "首次预览"));
+        assert!(labels.iter().all(|label| label != "开始首次同步"));
+
+        input.sync.preview = Some(2);
+        view.set_input(input.clone());
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|label| label == "开始首次同步"));
+
+        input.sync.mappings_reviewed = true;
+        view.set_input(input);
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().all(|label| !matches!(label.as_str(), "首次预览" | "开始首次同步")));
+        assert!(labels.iter().any(|label| label == "已有笔记"));
+        assert!(labels.iter().any(|label| label == "自动同步"));
+    }
+
+    #[test]
     fn remembered_login_is_not_inherited_by_a_different_account() {
         let mut input = SettingsOverlayInput::default();
         input.sync.server = "https://nas.example".into();
@@ -1977,7 +1986,8 @@ mod tests {
         }]);
 
         let mut view = NotoraSettingsView::new(input.clone());
-        let labels = sync_center_labels(&mut view);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::CurrentNote));
+        let labels = painted_sync_form_labels(&mut view);
         for expected in [
             "当前笔记",
             "团队笔记",
@@ -2033,7 +2043,8 @@ mod tests {
         input.current_sync_note = None;
         view.set_input(input);
         let labels = painted_sync_form_labels(&mut view);
-        assert!(!labels.iter().any(|label| label == "当前笔记"));
+        assert!(labels.iter().any(|label| label == "这篇笔记没有同步记录。"));
+        assert!(!labels.iter().any(|label| label == "会议资料.pdf" || label == "周会"));
     }
 
     #[test]
@@ -2112,14 +2123,16 @@ mod tests {
         .expect("下载进度应成为界面状态");
 
         let mut view = NotoraSettingsView::new(input.clone());
-        let labels = sync_center_labels(&mut view);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+        let labels = painted_sync_form_labels(&mut view);
 
-        assert!(labels.iter().any(|label| label == "同步中心"));
+        assert!(labels.iter().any(|label| label == "暂停"));
         assert!(labels.iter().any(|label| label == "周会 · 北区 · 会议记录"));
         assert!(labels.iter().any(|label| label == "下载附件 16384/65536 字节"));
         input.sync.phase = SyncPhase::Idle;
         view.set_input(input);
-        let labels = sync_center_labels(&mut view);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+        let labels = painted_sync_form_labels(&mut view);
         assert!(!labels.iter().any(|label| label == "周会 · 北区 · 会议记录"));
     }
 
@@ -2150,8 +2163,9 @@ mod tests {
             input.sync.phase =
                 WriteProgress { notebook_id: "target", title: "周会记录", kind, stage }.into();
             view.set_input(input.clone());
-            let labels = sync_center_labels(&mut view);
-            assert!(labels.iter().any(|label| label == "同步中心"));
+            view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+            let labels = painted_sync_form_labels(&mut view);
+            assert!(labels.iter().any(|label| label == "暂停"));
             assert!(labels.iter().any(|label| label == "目标目录 · 周会记录"));
             assert!(labels.iter().any(|label| label == expected));
         }
@@ -2187,7 +2201,9 @@ mod tests {
         }
 
         let mut view = NotoraSettingsView::new(input.clone());
-        let labels = sync_center_labels(&mut view);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+        view.activate_sync_control(center::RECORDS_ID);
+        let labels = painted_sync_form_labels(&mut view);
         let select = |expected| {
             labels
                 .iter()
@@ -2207,12 +2223,14 @@ mod tests {
         input.sync.connected = false;
         input.sync.notebooks = Arc::default();
         view.set_input(input);
-        let labels = sync_center_labels(&mut view);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+        view.activate_sync_control(center::RECORDS_ID);
+        let labels = painted_sync_form_labels(&mut view);
         assert!(labels.iter().any(|label| label == "南区"));
         assert!(labels.iter().any(|label| label == "北区"));
     }
 
-    fn sync_center_labels(view: &mut NotoraSettingsView) -> Vec<String> {
+    fn sync_settings_labels(view: &mut NotoraSettingsView) -> Vec<String> {
         view.focus_sync_category();
         painted_sync_form_labels(view)
     }
@@ -2294,6 +2312,8 @@ mod tests {
         ]);
         input.sync.move_candidates = Arc::new(HashSet::from(["moved-note".to_owned()]));
         let mut view = NotoraSettingsView::new(input.clone());
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
+        view.activate_sync_control(center::RECORDS_ID);
         view.sync_sections();
         let ids = view
             .sync_draft
@@ -2386,6 +2406,7 @@ mod tests {
                 .collect(),
         );
         let mut view = NotoraSettingsView::new(input.clone());
+        view.track_review(&SyncAction::ReviewMove("moved-note".into()));
         view.sync_sections();
         let id = view
             .sync_draft
@@ -2431,6 +2452,7 @@ mod tests {
             working_file: Some(PathBuf::from("合并稿.md")),
         });
         let mut view = NotoraSettingsView::new(input.clone());
+        view.track_review(&SyncAction::InspectConflict("周会".into()));
         view.sync_sections();
         assert!(view.sync_draft.result_actions.values().any(|action| matches!(
             action,
@@ -2500,7 +2522,7 @@ mod tests {
     fn workspace_notebook_selector_is_visible_before_login_above_credentials() {
         let mut input = SettingsOverlayInput::default();
         input.sync.workspace_open = true;
-        let labels = sync_center_labels(&mut NotoraSettingsView::new(input));
+        let labels = sync_settings_labels(&mut NotoraSettingsView::new(input));
         let picker = labels.iter().position(|label| label == "群晖笔记本").expect("显示同步目标");
         let server = labels.iter().position(|label| label == "服务地址").expect("可填写连接");
         assert!(picker < server);
@@ -2528,11 +2550,11 @@ mod tests {
                 .collect(),
         );
         let mut view = NotoraSettingsView::new(input.clone());
-        let labels = sync_center_labels(&mut view);
+        let labels = sync_settings_labels(&mut view);
         assert_eq!(labels.iter().filter(|label| label.starts_with('▾')).count(), 1);
         let first_choice =
             labels.iter().position(|label| label.starts_with('▾')).expect("笔记本下拉");
-        let credentials = labels.iter().position(|label| label == "服务地址").expect("连接区");
+        let credentials = labels.iter().position(|label| label == "DSM 账号").expect("连接区");
         assert!(first_choice < credentials);
         assert!(!labels.iter().any(|label| label.contains("输入相对目录")));
         assert!(!labels.iter().any(|label| label == "available · available"));
@@ -2542,7 +2564,7 @@ mod tests {
             Mapping { notebook_id: "unavailable".into(), directory: "离线目录".into() },
         ]);
         view.set_input(input.clone());
-        let labels = sync_center_labels(&mut view);
+        let labels = sync_settings_labels(&mut view);
         assert!(labels.iter().any(|label| label.contains("旧目录")));
         assert!(labels.iter().any(|label| label.contains("离线目录")));
         assert!(!labels.iter().any(|label| label.starts_with('▾')));
@@ -2555,7 +2577,7 @@ mod tests {
         input.sync.mappings =
             Arc::new(vec![Mapping { notebook_id: "selected".into(), directory: PathBuf::new() }]);
         view.set_input(input);
-        let labels = sync_center_labels(&mut view);
+        let labels = sync_settings_labels(&mut view);
         assert!(labels.iter().any(|label| label == "写入 · 工作区根目录"));
         assert!(labels.iter().any(|label| label.starts_with('▾') && label.contains("selected")));
         assert!(matches!(
@@ -2632,11 +2654,11 @@ mod tests {
             can_create_with_attachments: false,
         }]);
         let mut view = NotoraSettingsView::new(input.clone());
-        let labels = sync_center_labels(&mut view);
+        let labels = sync_settings_labels(&mut view);
         assert!(labels.iter().any(|label| label.contains("纯正文新建会排队发送")), "{labels:?}");
         Arc::make_mut(&mut input.sync.mapping_writeback)[0].can_create_with_attachments = true;
         view.set_input(input);
-        let labels = sync_center_labels(&mut view);
+        let labels = sync_settings_labels(&mut view);
         assert!(
             labels.iter().any(|label| label.contains("带附件的新笔记会排队发送")),
             "{labels:?}"
@@ -2728,6 +2750,7 @@ mod tests {
             access: NotebookAccess::ReadWrite,
         }]);
         let mut view = NotoraSettingsView::new(input.clone());
+        view.track_review(&SyncAction::PreviewLocalChanges("notebook-1".into()));
         view.sync_sections();
         assert!(!view.sync_draft.result_actions.contains_key(&QUEUE_LOCAL_ID));
         let id = view

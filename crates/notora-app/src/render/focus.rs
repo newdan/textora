@@ -34,7 +34,7 @@ impl NotoraShell {
                 FocusTarget::Overlay
                     if self.new_workspace_dialog_open
                         || self.encrypted_note_dialog_open
-                        || self.settings_overlay_open =>
+                        || self.settings_panel_open() =>
                 {
                     Some(FocusTarget::Overlay)
                 }
@@ -88,7 +88,7 @@ impl NotoraShell {
                 .new_workspace_dialog
                 .as_mut()
                 .is_some_and(|dialog| dialog.advance_cursor_blink(now)),
-            Some(FocusTarget::Overlay) if self.settings_overlay_open => {
+            Some(FocusTarget::Overlay) if self.settings_panel_open() => {
                 self.settings_overlay.advance_cursor_blink(now)
             }
             Some(FocusTarget::Editor) if self.encrypted_note_unlock_open => self
@@ -112,7 +112,7 @@ impl NotoraShell {
             Some(FocusTarget::Overlay) if self.new_workspace_dialog_open => {
                 self.new_workspace_dialog.as_ref()?.next_cursor_blink_at()
             }
-            Some(FocusTarget::Overlay) if self.settings_overlay_open => {
+            Some(FocusTarget::Overlay) if self.settings_panel_open() => {
                 self.settings_overlay.next_cursor_blink_at()
             }
             Some(FocusTarget::Editor) if self.encrypted_note_unlock_open => {
@@ -135,7 +135,7 @@ impl NotoraShell {
             FocusTarget::Overlay if self.new_workspace_dialog_open => {
                 self.new_workspace_dialog.as_ref().and_then(NewWorkspaceDialog::ime_cursor_rect)
             }
-            FocusTarget::Overlay if self.settings_overlay_open => {
+            FocusTarget::Overlay if self.settings_panel_open() => {
                 self.settings_overlay.ime_cursor_rect()
             }
             FocusTarget::Overlay => None,

@@ -817,7 +817,7 @@ mod chrome_tests {
     use super::*;
 
     #[test]
-    fn editor_sync_details_follow_the_bound_note_and_its_saved_bytes() {
+    fn editor_sync_center_details_follow_the_bound_note_and_its_saved_bytes() {
         use crate::note_station::{OutboxView, QueuedNote, QueuedNoteState};
         use notora_core::NoteId;
         use notora_sync::engine::Baseline;
@@ -894,13 +894,20 @@ mod chrome_tests {
             .translate_widget_action(&ui::WidgetAction::EditorToolbar(
                 EditorToolbarAction::CommandInvoked(command.command_key.clone()),
             ))
-            .expect("同步详情工具栏入口可打开同步设置");
-        assert_eq!(
-            action,
-            crate::action::NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter)
-        );
+            .expect("同步详情工具栏入口可打开当前笔记详情");
         app.dispatch_action(action);
-        assert_eq!(app.state().layout.overlay, crate::OverlayState::Settings);
+        let target = crate::state::SyncCenterTarget::CurrentNote;
+        assert_eq!(app.state().layout.overlay, crate::OverlayState::SyncCenter(target));
+        let opened = project(&app, &snapshot);
+        assert_eq!(opened.sync_center, Some(target));
+        assert!(!opened.show_settings_overlay);
+        let mut switched_workspace = app.state().clone();
+        switched_workspace.activate_workspace();
+        let switched = NotoraRenderModel::from_state(&switched_workspace);
+        assert_eq!(switched.sync_center, None);
+        assert_eq!(switched_workspace.layout.focus_target, crate::FocusTarget::NavigationTree);
+        app.dispatch_action(crate::action::NotoraAction::OverlayDismissed);
+        assert_eq!(app.state().layout.focus_target, crate::FocusTarget::Editor);
 
         std::fs::write(&path, "新保存的正文").expect("保存新正文");
         let updated = appkit_core::file_safety::capture_revision(&path).expect("读新文件修订");

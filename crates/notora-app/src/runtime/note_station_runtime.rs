@@ -311,13 +311,6 @@ impl NotoraRuntime {
     }
 
     pub(super) fn run_note_station_action(&mut self, action: SyncAction) {
-        if let SyncAction::OpenCenter = action {
-            self.frame_runtime.focus_note_station_settings();
-            self.action_runtime.enqueue(NotoraAction::OpenSettings);
-            self.synchronize_note_station_scope();
-            self.note_station.send(SyncAction::OpenCenter);
-            return;
-        }
         if let SyncAction::OpenNote(note_id) = action {
             let identity = DocumentIdentity::Note(note_id);
             self.action_runtime.enqueue(NotoraAction::OverlayDismissed);

@@ -281,10 +281,23 @@ impl NotoraShell {
         if product_overlay.is_some_and(|overlay| {
             overlay != OverlayState::None && !self.modal_input_is_ready(overlay)
         }) {
+            if let Some(OverlayState::SyncCenter(target)) = product_overlay
+                && matches!(event, Event::KeyDown(ui::KeyCode::Escape, _))
+            {
+                // 键盘返回只依赖页面状态。首帧前也沿用同一路径，保留编辑器焦点归属。
+                self.settings_overlay.set_center_target(Some(target));
+                let action = self
+                    .settings_overlay
+                    .route_event(event, event_context)
+                    .map(settings_overlay_action_to_notora_action);
+                return Some(NotoraEventRoute::consumed(action));
+            }
             return Some(NotoraEventRoute::consumed(escape_dismiss_action(event)));
         }
-        if self.settings_overlay_open()
-            && product_overlay.is_none_or(|overlay| overlay == OverlayState::Settings)
+        if self.settings_panel_open()
+            && product_overlay.is_none_or(|overlay| {
+                matches!(overlay, OverlayState::Settings | OverlayState::SyncCenter(_))
+            })
         {
             let action = self
                 .settings_overlay
@@ -517,6 +530,7 @@ impl NotoraShell {
         match overlay {
             OverlayState::None => true,
             OverlayState::Settings => self.settings_overlay_open,
+            OverlayState::SyncCenter(target) => self.sync_center == Some(target),
             OverlayState::NewDocumentMenu => self.new_document_menu_open,
             OverlayState::NewWorkspace => {
                 self.new_workspace_dialog_open && self.new_workspace_dialog.is_some()
@@ -571,8 +585,8 @@ impl NotoraShell {
         card_list_action.map(|action| splitter_action_to_notora_action(&action, Pane::CardList))
     }
 
-    pub(super) fn settings_overlay_open(&self) -> bool {
-        self.settings_overlay_open
+    pub(super) fn settings_panel_open(&self) -> bool {
+        self.settings_overlay_open || self.sync_center.is_some()
     }
 }
 

@@ -444,10 +444,7 @@ pub(super) fn editor_command_actions() -> HashMap<String, NotoraAction> {
         (DOCUMENT_SEARCH_COMMAND_KEY.to_owned(), NotoraAction::DocumentSearchRequested),
         ("toggle_source".to_owned(), NotoraAction::ToggleSourceViewRequested),
         (INSPECTOR_PANEL_COMMAND_KEY.to_owned(), NotoraAction::ToggleInspectorPanelRequested),
-        (
-            SYNC_DETAILS_COMMAND_KEY.to_owned(),
-            NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter),
-        ),
+        (SYNC_DETAILS_COMMAND_KEY.to_owned(), NotoraAction::OpenCurrentNoteSyncCenter),
     ])
     .collect()
 }

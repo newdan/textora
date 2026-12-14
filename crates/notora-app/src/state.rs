@@ -41,12 +41,19 @@ pub enum FocusTarget {
     Overlay,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncCenterTarget {
+    Workspace,
+    CurrentNote,
+}
+
 /// 不可重叠的产品 overlay 状态。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayState {
     #[default]
     None,
     Settings,
+    SyncCenter(SyncCenterTarget),
     NewDocumentMenu,
     EncryptedNoteDialog,
     NewWorkspace,
@@ -1139,11 +1146,15 @@ impl NotoraState {
         if self.layout.overlay == OverlayState::None {
             return vec![NotoraEffect::Redraw];
         }
-        let restore_editor_focus = self.layout.overlay == OverlayState::SaveConflict;
+        let restore_editor_focus = matches!(
+            self.layout.overlay,
+            OverlayState::SaveConflict | OverlayState::SyncCenter(SyncCenterTarget::CurrentNote)
+        );
         match self.layout.overlay {
             OverlayState::SaveConflict => self.library.save_conflict = None,
             OverlayState::None
             | OverlayState::Settings
+            | OverlayState::SyncCenter(_)
             | OverlayState::NewDocumentMenu
             | OverlayState::EncryptedNoteDialog
             | OverlayState::NewWorkspace

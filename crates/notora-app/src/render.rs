@@ -111,6 +111,7 @@ pub struct NotoraShell {
     inspector_panel_rect: Rect,
     settings_overlay: SettingsOverlay,
     settings_overlay_open: bool,
+    sync_center: Option<crate::state::SyncCenterTarget>,
     new_workspace_dialog: Option<NewWorkspaceDialog>,
     new_workspace_dialog_input: NewWorkspaceDialogInput,
     new_workspace_dialog_open: bool,
@@ -198,6 +199,7 @@ impl NotoraShell {
             inspector_panel_rect: Rect::ZERO,
             settings_overlay: SettingsOverlay::new(),
             settings_overlay_open: false,
+            sync_center: None,
             new_workspace_dialog: None,
             new_workspace_dialog_input: NewWorkspaceDialogInput::default(),
             new_workspace_dialog_open: false,
@@ -288,8 +290,10 @@ impl NotoraShell {
             enabled: model.new_note_control.is_enabled(),
         });
         self.new_note_button.set_menu_open(model.show_new_document_menu);
+        self.settings_overlay.set_center_target(model.sync_center);
         self.settings_overlay.set_input(model.settings_overlay.clone());
         self.settings_overlay_open = model.show_settings_overlay;
+        self.sync_center = model.sync_center;
         self.new_workspace_dialog_input = model.new_workspace_dialog.clone().unwrap_or_default();
         self.new_workspace_dialog_open = model.new_workspace_dialog.is_some();
         self.encrypted_note_dialog_input =

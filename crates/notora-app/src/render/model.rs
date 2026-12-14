@@ -61,6 +61,7 @@ pub struct NotoraRenderModel {
     pub card_list_title: String,
     pub card_empty_state: StatusStateInput,
     pub show_settings_overlay: bool,
+    pub sync_center: Option<crate::state::SyncCenterTarget>,
     pub settings_overlay: SettingsOverlayInput,
     pub new_workspace_dialog: Option<NewWorkspaceDialogInput>,
     pub encrypted_note_dialog: Option<EncryptedNoteDialogInput>,
@@ -146,6 +147,10 @@ impl NotoraRenderModel {
             card_list_title: card_list_title(selected_scope).to_owned(),
             card_empty_state: card_empty_state_input(state),
             show_settings_overlay: state.layout.overlay == OverlayState::Settings,
+            sync_center: match state.layout.overlay {
+                OverlayState::SyncCenter(target) => Some(target),
+                _ => None,
+            },
             settings_overlay: SettingsOverlayInput::from_product_settings(product_settings),
             new_workspace_dialog: match &state.workspace_creation {
                 WorkspaceCreationState::Editing { name, parent_directory } => {
@@ -587,6 +592,7 @@ pub(super) fn confirmation_overlay_input(
         }),
         OverlayState::None
         | OverlayState::Settings
+        | OverlayState::SyncCenter(_)
         | OverlayState::NewDocumentMenu
         | OverlayState::EncryptedNoteDialog
         | OverlayState::NewWorkspace
