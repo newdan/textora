@@ -473,7 +473,7 @@ impl DesktopSetup {
     }
 
     fn click_legacy_action(&mut self, matches_action: impl Fn(&SyncAction) -> bool) {
-        let _ = super::tests::painted_sync_form_labels(&mut self.settings);
+        self.overview_labels();
         let id = self
             .settings
             .sync_draft
@@ -3240,7 +3240,7 @@ fn desktop_manually_links_one_legacy_note_and_imports_another_separately() {
 
     desktop.click(PREVIEW_ID);
     assert!(desktop.runtime.view().message.contains("待确认 2 篇"));
-    let _ = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    desktop.overview_labels();
     let id = desktop
         .settings
         .sync_draft
@@ -3308,7 +3308,7 @@ fn encrypted_note_skip_reason_is_visible_before_and_after_first_pull() {
 
     desktop.click(PREVIEW_ID);
     assert_eq!(desktop.runtime.view().preview, Some(1));
-    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    let labels = desktop.overview_labels();
     assert!(labels.iter().any(|label| label.contains(skip_summary)), "{labels:?}");
 
     desktop.click(PULL_ID);
@@ -3999,7 +3999,7 @@ fn format_overlap_offers_to_save_a_simplified_copy_offline() {
     let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
     let mut offline = DesktopSetup::open(&workspace, &profile, None);
     assert!(!offline.runtime.view().connected);
-    offline.click(MAINTENANCE_ID);
+    offline.overview_labels();
     let preview = local_review_control(
         &mut offline,
         |action| matches!(action, SyncAction::PreviewLocalChanges(book) if book == FIRST_NOTEBOOK),
@@ -4658,7 +4658,7 @@ fn a_changed_mapping_requires_a_new_preview_and_full_sync_timestamp() {
     let original_note = desktop.baseline(FIRST_NOTE).note_id;
     desktop.save_legacy_mapping(THIRD_NOTEBOOK, "本地三");
     assert!(!desktop.runtime.view().mappings_reviewed);
-    assert_eq!(desktop.runtime.view().short_status().as_deref(), Some("需要预览映射"));
+    assert_eq!(desktop.runtime.view().short_status().as_deref(), Some("待预览首次同步"));
     assert_eq!(store.last_success(&source).expect("读取新范围同步时间"), None);
     assert_eq!(desktop.runtime.view().last_success, None);
     desktop.click(PREVIEW_ID);
@@ -5394,10 +5394,17 @@ fn new_notebook_selection_requires_preview_and_imports_only_that_book_at_the_roo
     desktop.await_snapshot();
     assert!(desktop.runtime.view().baselines.is_empty());
 
+    let overview = desktop.overview_labels();
+    assert!(overview.iter().any(|label| label == "预览首次同步"), "{overview:?}");
     desktop.click(PREVIEW_ID);
     assert_eq!(desktop.runtime.view().preview, Some(1));
     assert!(desktop.runtime.view().baselines.is_empty());
+    let overview = desktop.overview_labels();
+    assert!(overview.iter().any(|label| label.contains("新增 1 篇")), "{overview:?}");
+    assert!(overview.iter().any(|label| label == "开始首次同步"));
     desktop.click(PULL_ID);
+    assert!(desktop.overview_labels().iter().any(|label| label == "立即同步"));
+    desktop.settings.set_center_target(None);
     let [first] = desktop.runtime.view().baselines.as_slice() else {
         panic!("只应导入已选择的笔记本");
     };

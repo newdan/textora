@@ -106,15 +106,16 @@ impl NotoraShell {
             SEARCH_BAR_HEIGHT_LOGICAL * dpi,
         );
         let search_icon_area_width = SEARCH_ICON_AREA_WIDTH_LOGICAL * dpi;
-        let settings_rect = Rect::new(
+        let sidebar_footer_rect = Rect::new(
             layout.navigation_rect.x + padding,
             layout.navigation_rect.bottom() - (SIDEBAR_CONTROL_HEIGHT_LOGICAL + 10.0) * dpi,
             (layout.navigation_rect.w - padding * 2.0).max(0.0),
             SIDEBAR_CONTROL_HEIGHT_LOGICAL * dpi,
         );
-        self.note_station_status = note_station_status(model, search_rect, settings_rect, dpi);
+        self.note_station_status =
+            note_station_status(model, search_rect, sidebar_footer_rect, dpi);
         let footer_top =
-            self.note_station_status.as_ref().map_or(settings_rect.y, |status| status.rect.y);
+            self.note_station_status.as_ref().map_or(sidebar_footer_rect.y, |status| status.rect.y);
         let tree_rect = Rect::new(
             layout.navigation_rect.x + padding,
             search_rect.bottom() + padding,
@@ -146,7 +147,7 @@ impl NotoraShell {
         });
         self.inspector_panel_stamp =
             model.inspector_panel.as_ref().map(|panel| panel.stamp.clone());
-        self.settings_rect = settings_rect;
+        self.sidebar_footer_rect = sidebar_footer_rect;
         let card_header = card_header_layout(
             layout.card_list_rect,
             dpi,
@@ -291,8 +292,7 @@ impl NotoraShell {
                 if self.navigation_collapse_rect != Rect::ZERO {
                     self.paint_chrome_button(context, ChromeButtonKey::NavigationCollapse);
                 }
-                self.paint_chrome_button(context, ChromeButtonKey::NoteStationStatus);
-                self.paint_chrome_button(context, ChromeButtonKey::Settings);
+                self.paint_sidebar_footer(context);
             }
             self.paint_navigation_splitter(context, layout);
             self.card_list_splitter.paint(context);
@@ -609,7 +609,7 @@ impl NotoraShell {
             self.search_rect.x - SHELL_PADDING_LOGICAL * context.dpi,
             0.0,
             self.search_rect.w + SHELL_PADDING_LOGICAL * context.dpi * 2.0,
-            self.settings_rect.bottom() + 10.0 * context.dpi,
+            self.sidebar_footer_rect.bottom() + 10.0 * context.dpi,
         );
         context.list.fill(panel_rect, application_theme.window_surface);
         self.search_box.paint(context);
@@ -624,30 +624,29 @@ impl NotoraShell {
             application_theme.text_secondary,
         );
         self.navigation_tree.paint(context);
-        self.paint_chrome_button(context, ChromeButtonKey::NoteStationStatus);
-        self.paint_chrome_button(context, ChromeButtonKey::Settings);
+        self.paint_sidebar_footer(context);
     }
 }
 
 fn note_station_status(
     model: &NotoraRenderModel,
     search: Rect,
-    settings: Rect,
+    footer: Rect,
     dpi: f32,
 ) -> Option<NoteStationStatus> {
     let overlay = &model.settings_overlay;
     if !overlay.sync.workspace_open
         || !overlay.product_settings.interface.show_status_bar
-        || settings.w <= 0.0
+        || footer.w <= 0.0
     {
         return None;
     }
-    let y = settings.y - settings.h - SIDEBAR_STATUS_GAP_LOGICAL * dpi;
+    let y = footer.y - footer.h - SIDEBAR_STATUS_GAP_LOGICAL * dpi;
     if y < search.bottom() + SHELL_PADDING_LOGICAL * dpi * 2.0 {
         return None;
     }
     let label = overlay.sync.short_status().unwrap_or_else(|| "尚未配置同步".to_owned());
-    Some(NoteStationStatus { rect: Rect::new(settings.x, y, settings.w, settings.h), label })
+    Some(NoteStationStatus { rect: Rect::new(footer.x, y, footer.w, footer.h), label })
 }
 
 pub(super) fn layout_note_toolbar(

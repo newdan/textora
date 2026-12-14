@@ -106,8 +106,8 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
         let mut frame = app.editor_runtime_mut().begin_frame().expect("status button test frame");
         shell.render(&mut frame, layout, &model).expect("status button test render");
 
-        let px = shell.settings_rect.x + 25.0 * dpi;
-        let py = shell.settings_rect.y - 16.0 * dpi;
+        let px = shell.sidebar_footer_rect.x + 25.0 * dpi;
+        let py = shell.sidebar_footer_rect.y - 16.0 * dpi;
         shell.route_event(&Event::MouseMove { px, py }, FocusTarget::NavigationTree, &theme, dpi);
         let status_visible = workspace_open && show_status_bar;
         let expected_hint = status_visible.then_some(if configured {
@@ -149,6 +149,49 @@ fn note_station_status_reserves_sidebar_space_and_opens_the_sync_center() {
                 shell.navigation_tree_rect.h,
                 *full_tree_height.get_or_insert(shell.navigation_tree_rect.h)
             );
+        }
+    }
+}
+
+#[test]
+fn sidebar_footer_opens_settings_on_the_left_and_sync_center_on_the_right() {
+    let directory = tempfile::tempdir().expect("创建隔离测试目录");
+    let paths = crate::NotoraPaths::from_config_directory(directory.path()).expect("创建配置目录");
+    let mut app = crate::NotoraApp::with_paths(paths).expect("创建无窗口的 Notora 应用");
+    let mut shell = NotoraShell::new();
+    let mut model = NotoraRenderModel::from_state(&NotoraState::default());
+    model.settings_overlay.sync.workspace_open = true;
+    let theme = ui::theme::test_theme();
+    for (dpi, show_status_bar) in [(1.0, true), (2.0, false)] {
+        model.settings_overlay.product_settings.interface.show_status_bar = show_status_bar;
+        let layout = ShellLayout {
+            dpi,
+            navigation_rect: Rect::new(0.0, 0.0, 180.0 * dpi, 600.0 * dpi),
+            ..ShellLayout::default()
+        };
+        app.editor_runtime_mut().set_scale_factor(f64::from(dpi));
+        let mut frame = app.editor_runtime_mut().begin_frame().expect("创建侧边栏渲染帧");
+        shell.render(&mut frame, layout, &model).expect("绘制侧边栏");
+        for (position, expected) in [
+            (0.25, NotoraAction::OpenSettings),
+            (0.75, NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter)),
+        ] {
+            let px = layout.navigation_rect.w * position;
+            let py = shell.sidebar_footer_rect.y + shell.sidebar_footer_rect.h * 0.5;
+            let press = shell.route_event(
+                &Event::MouseDown { px, py, button: ui::MouseButton::Left },
+                FocusTarget::NavigationTree,
+                &theme,
+                dpi,
+            );
+            assert!(!press.actions.contains(&expected));
+            let release = shell.route_event(
+                &Event::MouseUp { px, py, button: ui::MouseButton::Left },
+                FocusTarget::NavigationTree,
+                &theme,
+                dpi,
+            );
+            assert_eq!(release.actions, vec![expected]);
         }
     }
 }

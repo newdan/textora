@@ -544,6 +544,15 @@ const DATA_LIST_TREE: IconSvg = IconSvg {
     stroke_width: 2.0,
 };
 
+const DATA_SYNC: IconSvg = IconSvg {
+    paths: &[
+        "M3 10C4 5 8 3 12 3C16 3 19 5 21 9M21 4V9H16",
+        "M21 14C20 19 16 21 12 21C8 21 5 19 3 15M3 20V15H8",
+    ],
+    circles: &[],
+    stroke_width: 2.0,
+};
+
 const DATA_WORKFLOW: IconSvg = IconSvg {
     paths: &[
         "M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2",
@@ -704,6 +713,7 @@ fn icon_svg(name: &str) -> Option<&'static IconSvg> {
         "replace" => Some(&DATA_REPLACE),
         "list" => Some(&DATA_LIST),
         "list-tree" => Some(&DATA_LIST_TREE),
+        "sync" => Some(&DATA_SYNC),
         "workflow" => Some(&DATA_WORKFLOW),
         "palette" => Some(&DATA_PALETTE),
         "undo-2" => Some(&DATA_UNDO_2),
@@ -902,6 +912,7 @@ mod tests {
             "file-code-corner",
             "notebook-text",
             "notebook-pen",
+            "sync",
             "workflow",
             "undo-2",
             "redo-2",

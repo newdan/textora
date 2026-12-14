@@ -753,7 +753,12 @@ impl SyncView {
         };
         let status = match self.phase {
             SyncPhase::Idle if !self.mappings_reviewed && !self.mappings.is_empty() => {
-                if self.preview.is_some() { "等待同步" } else { "需要预览映射" }.to_owned()
+                if self.preview.is_some() {
+                    "待确认首次同步"
+                } else {
+                    "待预览首次同步"
+                }
+                .to_owned()
             }
             SyncPhase::Idle if self.full_pull_failure.is_some() => "全量同步失败".to_owned(),
             SyncPhase::Idle

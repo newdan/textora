@@ -16,6 +16,7 @@ pub(super) enum ChromeButtonKey {
     NavigationCollapse,
     NavigationExpand,
     Settings,
+    SyncCenter,
     NoteStationStatus,
     ConfirmationCancel,
     ConfirmationConfirm,
@@ -34,7 +35,8 @@ impl ChromeButtonKey {
             Self::NoteStationStatus => 4,
             Self::ConfirmationCancel => 5,
             Self::ConfirmationConfirm => 6,
-            Self::SaveConflict(index) => 7 + index as u64,
+            Self::SyncCenter => 7,
+            Self::SaveConflict(index) => 8 + index as u64,
         };
         WidgetId(CHROME_BUTTON_ID_BASE + offset)
     }
@@ -102,6 +104,7 @@ impl NotoraShell {
                 style: ghost_style.clone(),
             });
         }
+        specs.extend(self.sidebar_footer_buttons(theme, context.dpi));
         specs.extend([
             ChromeButtonSpec {
                 key: ChromeButtonKey::CompactNavigation,
@@ -134,14 +137,6 @@ impl NotoraShell {
                 accessibility_label: "展开笔记库".into(),
                 icon: Some("chevron-right".into()),
                 style: ghost_style,
-            },
-            ChromeButtonSpec {
-                key: ChromeButtonKey::Settings,
-                rect: self.settings_rect,
-                text: Some("设置".into()),
-                accessibility_label: "设置".into(),
-                icon: Some("settings".into()),
-                style: ButtonStyle::ghost(theme.application_theme()),
             },
             ChromeButtonSpec {
                 key: ChromeButtonKey::ConfirmationCancel,
@@ -202,6 +197,32 @@ impl NotoraShell {
             widget.set_rect(spec.rect, context);
             self.chrome_buttons.push(ChromeButton { key: spec.key, widget });
         }
+    }
+
+    fn sidebar_footer_buttons(&self, theme: &ui::Theme, dpi: f32) -> [ChromeButtonSpec; 2] {
+        let footer = self.sidebar_footer_rect;
+        let gap = ButtonMetrics::ACTION_GAP * dpi;
+        let width = ((footer.w - gap) * 0.5).max(0.0);
+        let with_icon =
+            width >= ButtonMetrics::icon_text_width(2, super::NOTE_TOOL_ICON_SIZE_LOGICAL) * dpi;
+        let button = |key, x, label: &str, icon: &str| ChromeButtonSpec {
+            key,
+            rect: Rect::new(x, footer.y, width, footer.h),
+            text: Some(label.to_owned()),
+            accessibility_label: label.to_owned(),
+            icon: with_icon.then(|| icon.to_owned()),
+            style: ButtonStyle::ghost(theme.application_theme()),
+        };
+        [
+            button(ChromeButtonKey::Settings, footer.x, "设置", "settings"),
+            button(ChromeButtonKey::SyncCenter, footer.right() - width, "同步", "sync"),
+        ]
+    }
+
+    pub(super) fn paint_sidebar_footer(&self, context: &mut ui::PaintCtx<'_>) {
+        self.paint_chrome_button(context, ChromeButtonKey::NoteStationStatus);
+        self.paint_chrome_button(context, ChromeButtonKey::Settings);
+        self.paint_chrome_button(context, ChromeButtonKey::SyncCenter);
     }
 
     pub(super) fn paint_note_toolbar(&self, context: &mut ui::PaintCtx<'_>) {
@@ -318,7 +339,7 @@ impl NotoraShell {
                 Some(NotoraAction::NavigationPaneVisibilityToggled)
             }
             ChromeButtonKey::Settings => Some(NotoraAction::OpenSettings),
-            ChromeButtonKey::NoteStationStatus => {
+            ChromeButtonKey::SyncCenter | ChromeButtonKey::NoteStationStatus => {
                 Some(NotoraAction::NoteStation(crate::note_station::SyncAction::OpenCenter))
             }
             ChromeButtonKey::ConfirmationCancel => Some(NotoraAction::OverlayDismissed),

@@ -1912,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_offer_first_pull_only_after_preview_and_hide_it_after_review() {
+    fn settings_link_to_the_center_without_rendering_preview_or_pull_controls() {
         let mut input = SettingsOverlayInput::default();
         input.sync.workspace_open = true;
         input.sync.server = "https://nas.example".into();
@@ -1927,19 +1927,24 @@ mod tests {
             Arc::new(vec![Mapping { notebook_id: "book".into(), directory: PathBuf::new() }]);
         let mut view = NotoraSettingsView::new(input.clone());
         let labels = sync_settings_labels(&mut view);
-        assert!(labels.iter().any(|label| label == "首次预览"));
+        assert!(labels.iter().any(|label| label == "前往首次同步"));
+        assert!(labels.iter().all(|label| label != "首次预览"));
+        assert_eq!(
+            view.activate_sync_control(OPEN_CENTER_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::OpenCenter))
+        );
         assert!(labels.iter().all(|label| label != "开始首次同步"));
 
         input.sync.preview = Some(2);
         view.set_input(input.clone());
         let labels = painted_sync_form_labels(&mut view);
-        assert!(labels.iter().any(|label| label == "开始首次同步"));
+        assert!(labels.iter().all(|label| label != "开始首次同步"));
 
         input.sync.mappings_reviewed = true;
         view.set_input(input);
         let labels = painted_sync_form_labels(&mut view);
         assert!(labels.iter().all(|label| !matches!(label.as_str(), "首次预览" | "开始首次同步")));
-        assert!(labels.iter().any(|label| label == "已有笔记"));
+        assert!(labels.iter().all(|label| label != "已有笔记"));
         assert!(labels.iter().any(|label| label == "自动同步"));
     }
 
@@ -2638,7 +2643,7 @@ mod tests {
             directory: PathBuf::from("会议"),
         }]);
         let mut view = NotoraSettingsView::new(input);
-        view.activate_sync_control(MAINTENANCE_ID);
+        view.set_center_target(Some(crate::state::SyncCenterTarget::Workspace));
         view.sync_sections();
         let id = view
             .sync_draft

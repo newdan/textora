@@ -98,7 +98,17 @@ impl NotoraSettingsView {
         snapshot: &SyncView,
     ) -> Vec<FormSection> {
         match page {
-            CenterPage::Overview => vec![self.overview_section(snapshot)],
+            CenterPage::Overview => {
+                let mut sections = vec![self.overview_section(snapshot)];
+                if first_sync_available(snapshot)
+                    && snapshot.preview.is_some()
+                    && !snapshot.busy
+                    && !snapshot.legacy_candidates.is_empty()
+                {
+                    sections.push(self.legacy_section());
+                }
+                sections
+            }
             CenterPage::CurrentNote => {
                 vec![self.current_sync_note_section(snapshot).unwrap_or_else(|| {
                     self.schema().section("当前笔记", "这篇笔记没有同步记录。", vec![])
@@ -117,7 +127,7 @@ impl NotoraSettingsView {
         self.center.as_ref().is_some_and(|center| center.page != CenterPage::Overview)
     }
 
-    fn overview_section(&self, snapshot: &SyncView) -> FormSection {
+    fn overview_section(&mut self, snapshot: &SyncView) -> FormSection {
         let workspace = if snapshot.workspace_name.is_empty() {
             "当前工作区"
         } else {
@@ -129,8 +139,18 @@ impl NotoraSettingsView {
             mappings => format!("{} 个旧目录映射", mappings.len()),
         };
         let title = format!("{workspace}  ·  {target}");
-        let status = snapshot.short_status().unwrap_or_else(|| "尚未连接群晖".into());
-        let mut rows = vec![self.primary_row(snapshot, &status)];
+        let (action, label) = primary_action(snapshot);
+        let first_sync = first_sync_available(snapshot);
+        let mut rows = vec![self.primary_row(snapshot, action, label)];
+        if first_sync && snapshot.preview.is_some() && !snapshot.busy {
+            rows.push(self.sync_button(
+                PREVIEW_ID,
+                "群晖笔记",
+                "重新获取最新的笔记列表。",
+                "刷新预览",
+                true,
+            ));
+        }
         if let SyncPhase::Note { notebook_id, title, activity } = &snapshot.phase {
             let notebook = result_notebook_title(snapshot, notebook_id);
             rows.push(self.sync_detail_row(&format!("{notebook} · {title}"), &activity.label()));
@@ -138,33 +158,66 @@ impl NotoraSettingsView {
         if let Some(description) = queue_summary(&snapshot.outbox) {
             rows.push(self.sync_button(OUTBOX_ID, "待发送队列", &description, "查看队列", true));
         }
+        if snapshot.mappings_reviewed || !snapshot.connected {
+            for mapping in snapshot.mappings.iter() {
+                rows.push(self.local_preview_row(mapping));
+            }
+        }
+        if !first_sync || !snapshot.items.is_empty() {
+            rows.push(self.records_row(snapshot, first_sync));
+        }
+        if action != SETTINGS_ID {
+            let mode =
+                if snapshot.has_enabled_writeback() { "已启用写入" } else { "只读同步" };
+            rows.push(self.sync_button(SETTINGS_ID, "同步设置", mode, "设置", true));
+        }
+        let summary = if first_sync {
+            snapshot.message.as_str()
+        } else if action != PULL_ID {
+            ""
+        } else if snapshot.has_enabled_writeback() {
+            "先发送已授权的本地变更，再下载群晖更新。"
+        } else {
+            "仅从群晖下载笔记和附件，不上传本地更改。"
+        };
+        self.schema().section(&title, summary, rows)
+    }
+
+    fn records_row(&self, snapshot: &SyncView, first_sync: bool) -> FormRow {
         let abnormal = snapshot
             .items
             .iter()
             .any(|item| item.state.requires_attention() || snapshot.has_active_conflict(item));
-        let description = snapshot.full_pull_failure.as_deref().unwrap_or(&snapshot.message);
-        rows.push(self.sync_button(
+        let description = if first_sync {
+            "查看之前的同步记录。"
+        } else {
+            snapshot.full_pull_failure.as_deref().unwrap_or(&snapshot.message)
+        };
+        self.sync_button(
             RECORDS_ID,
             "同步记录",
             description,
             if abnormal { "查看问题" } else { "查看记录" },
             true,
-        ));
-        if primary_action(snapshot).0 != SETTINGS_ID {
-            let mode =
-                if snapshot.has_enabled_writeback() { "已启用写入" } else { "只读同步" };
-            rows.push(self.sync_button(SETTINGS_ID, "同步设置", mode, "设置", true));
-        }
-        FormSection::new(
-            Label::new(title, LabelStyle::form_section_title()),
-            None,
-            rows,
-            SettingsSectionSpec::standard_style(self.row_height_logical()),
         )
     }
 
-    fn primary_row(&self, snapshot: &SyncView, status: &str) -> FormRow {
-        let (id, label) = primary_action(snapshot);
+    fn primary_row(&self, snapshot: &SyncView, id: WidgetId, label: &str) -> FormRow {
+        let (status, description) = match id {
+            PREVIEW_ID => ("首次同步".to_owned(), "先预览群晖笔记，确认后再下载。".to_owned()),
+            PULL_ID if !snapshot.mappings_reviewed => {
+                let description = if snapshot.has_enabled_writeback() {
+                    "先发送已授权的变更，再下载群晖笔记。"
+                } else {
+                    "下载笔记和附件，不上传本地已有笔记。"
+                };
+                ("确认同步".to_owned(), description.to_owned())
+            }
+            _ => {
+                let status = snapshot.short_status().unwrap_or_else(|| "尚未连接群晖".into());
+                (status, last_success(snapshot))
+            }
+        };
         let theme = self.settings_theme.application;
         let mut button = SettingsActionButton::new(id, label, true).build(theme);
         button.set_style(ui::button::ButtonStyle {
@@ -175,14 +228,21 @@ impl NotoraSettingsView {
             border: theme.accent,
             ..ui::button::ButtonStyle::action(theme)
         });
-        settings_form_row(
-            status,
-            Some(&last_success(snapshot)),
-            Box::new(button),
-            self.schema().row_style(),
-        )
-        .with_column_control_width_logical(TEXT_BOX_WIDTH_LOGICAL)
+        settings_form_row(&status, Some(&description), Box::new(button), self.schema().row_style())
+            .with_column_control_width_logical(TEXT_BOX_WIDTH_LOGICAL)
     }
+}
+
+pub(super) fn first_sync_available(snapshot: &SyncView) -> bool {
+    snapshot.connected
+        && !snapshot.mappings_reviewed
+        && match snapshot.mappings.as_slice() {
+            [] => false,
+            [mapping] if mapping.directory.as_os_str().is_empty() => {
+                snapshot.notebook_is_available(&mapping.notebook_id)
+            }
+            _ => true,
+        }
 }
 
 fn primary_action(snapshot: &SyncView) -> (WidgetId, &'static str) {
@@ -198,10 +258,16 @@ fn primary_action(snapshot: &SyncView) -> (WidgetId, &'static str) {
         {
             (PAUSE_ID, "暂停")
         }
-        _ if !snapshot.connected || snapshot.mappings.is_empty() => (SETTINGS_ID, "同步设置"),
-        _ if !snapshot.mappings_reviewed => (SETTINGS_ID, "核对首次同步"),
+        _ if snapshot.busy || !snapshot.workspace_open => (SETTINGS_ID, "同步设置"),
+        _ if !snapshot.connected => (SETTINGS_ID, "登录群晖"),
+        _ if snapshot.mappings.is_empty() => (SETTINGS_ID, "选择笔记本"),
+        _ if first_sync_available(snapshot) => match snapshot.preview {
+            None => (PREVIEW_ID, "预览首次同步"),
+            Some(_) => (PULL_ID, "开始首次同步"),
+        },
+        _ if !snapshot.mappings_reviewed => (SETTINGS_ID, "重新选择笔记本"),
         SyncPhase::Paused => (PULL_ID, "继续同步"),
-        SyncPhase::Idle if !snapshot.busy => (PULL_ID, "立即同步"),
+        SyncPhase::Idle => (PULL_ID, "立即同步"),
         _ => (SETTINGS_ID, "同步设置"),
     }
 }
@@ -263,22 +329,90 @@ mod tests {
     }
 
     #[test]
-    fn sync_center_defers_first_confirmation_to_the_preview_in_settings() {
+    fn sync_center_previews_before_the_first_download_and_then_offers_manual_sync() {
         let mut input = configured();
         input.sync.mappings_reviewed = false;
-        input.sync.preview = Some(5);
+        let mut view = NotoraSettingsView::new(input.clone());
+        view.set_center_target(Some(SyncCenterTarget::Workspace));
         for phase in [SyncPhase::Idle, SyncPhase::Paused] {
             input.sync.phase = phase;
-            let mut view = NotoraSettingsView::new(input.clone());
-            view.set_center_target(Some(SyncCenterTarget::Workspace));
+            view.set_input(input.clone());
             let labels = painted_sync_form_labels(&mut view);
-            assert!(labels.iter().any(|s| s == "核对首次同步"), "{labels:?}");
-            assert!(!labels.iter().any(|s| matches!(s.as_str(), "立即同步" | "继续同步")));
+            assert!(labels.iter().any(|s| s == "预览首次同步"), "{labels:?}");
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "立即同步" | "开始首次同步" | "继续同步"))
+            );
             assert_eq!(
-                view.activate_sync_control(SETTINGS_ID),
-                Some(SettingsOverlayAction::OpenSyncSettings)
+                view.activate_sync_control(PREVIEW_ID),
+                Some(SettingsOverlayAction::NoteStation(SyncAction::Preview))
             );
         }
+        input.sync.preview = Some(2);
+        input.sync.message = "预览 · 新增 2 篇 · 已绑定 0 篇".into();
+        input.sync.phase = SyncPhase::Idle;
+        view.set_input(input.clone());
+        let labels = painted_sync_form_labels(&mut view);
+        assert_eq!(labels.iter().filter(|s| s.contains("新增 2 篇")).count(), 1, "{labels:?}");
+        assert!(labels.iter().any(|s| s == "开始首次同步"), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("不上传")), "{labels:?}");
+        assert_eq!(
+            view.activate_sync_control(PULL_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::Pull))
+        );
+        input.sync.mappings_reviewed = true;
+        input.sync.automatic = false;
+        view.set_input(input);
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|s| s == "立即同步"), "{labels:?}");
+        assert!(labels.iter().any(|s| s == "已有笔记"));
+        assert!(labels.iter().all(|s| s != "开始首次同步"));
+        assert_eq!(
+            view.activate_sync_control(PULL_ID),
+            Some(SettingsOverlayAction::NoteStation(SyncAction::Pull))
+        );
+    }
+
+    #[test]
+    fn first_sync_requires_an_accessible_target_and_an_idle_connection() {
+        let mut input = configured();
+        input.sync.mappings_reviewed = false;
+        input.sync.preview = Some(2);
+        for phase in [SyncPhase::WaitingLogin, SyncPhase::WaitingOtp, SyncPhase::Listing] {
+            input.sync.phase = phase;
+            assert_ne!(primary_action(&input.sync).0, PULL_ID);
+        }
+        input.sync.phase = SyncPhase::Idle;
+        input.sync.busy = true;
+        assert_ne!(primary_action(&input.sync).0, PULL_ID);
+        input.sync.busy = false;
+        input.sync.notebooks = Arc::default();
+        assert_eq!(primary_action(&input.sync).0, SETTINGS_ID);
+    }
+
+    #[test]
+    fn manual_sync_explains_the_direction_and_routes_missing_setup_to_settings() {
+        let mut input = configured();
+        let mut view = NotoraSettingsView::new(input.clone());
+        view.set_center_target(Some(SyncCenterTarget::Workspace));
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|s| s.contains("仅从群晖下载")), "{labels:?}");
+        input.sync.mapping_writeback = Arc::new(vec![crate::note_station::MappingWriteSetting {
+            source_id: uuid::Uuid::new_v4(),
+            mapping: input.sync.mappings[0].clone(),
+            preference: WritebackPreference::Enabled,
+            can_enable: true,
+            can_create: true,
+            can_create_with_attachments: false,
+        }]);
+        view.set_input(input.clone());
+        let labels = painted_sync_form_labels(&mut view);
+        assert!(labels.iter().any(|s| s.contains("先发送")), "{labels:?}");
+        input.sync.mappings = Arc::default();
+        assert_eq!(primary_action(&input.sync), (SETTINGS_ID, "选择笔记本"));
+        input.sync.connected = false;
+        assert_eq!(primary_action(&input.sync), (SETTINGS_ID, "登录群晖"));
     }
 
     #[test]
