@@ -3999,6 +3999,7 @@ fn format_overlap_offers_to_save_a_simplified_copy_offline() {
     let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
     let mut offline = DesktopSetup::open(&workspace, &profile, None);
     assert!(!offline.runtime.view().connected);
+    offline.click(MAINTENANCE_ID);
     let preview = local_review_control(
         &mut offline,
         |action| matches!(action, SyncAction::PreviewLocalChanges(book) if book == FIRST_NOTEBOOK),

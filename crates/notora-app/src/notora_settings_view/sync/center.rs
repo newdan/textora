@@ -251,8 +251,14 @@ mod tests {
         input.sync.server = "https://nas.example".into();
         input.sync.connected = true;
         input.sync.mappings_reviewed = true;
+        input.sync.notebooks = Arc::new(vec![Notebook {
+            object_id: "meeting-id".into(),
+            title: "周会".into(),
+            kind: NotebookKind::Standard,
+            access: NotebookAccess::ReadOnly,
+        }]);
         input.sync.mappings =
-            Arc::new(vec![Mapping { notebook_id: "周会".into(), directory: PathBuf::new() }]);
+            Arc::new(vec![Mapping { notebook_id: "meeting-id".into(), directory: PathBuf::new() }]);
         input
     }
 

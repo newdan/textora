@@ -10,19 +10,28 @@ impl ExistingNotes {
 impl NotoraSettingsView {
     pub(super) fn existing_notes_section(&mut self, mapping: &Mapping) -> FormSection {
         let snapshot = &self.input.sync;
-        let description = if snapshot.can_write_workspace(mapping) {
-            "已有笔记由你确认后发送。新保存的内容按写入设置同步。"
+        let description = if snapshot.write_review_required {
+            "请先完成一次同步，核对本机记录。待发送内容会保留。"
+        } else if snapshot.can_write_workspace(mapping) {
+            "新保存的内容按下方设置同步。已有笔记须确认后才上传。"
         } else {
             "当前只读。已有笔记保留在本机，预览不会上传。"
         };
-        let preview = self.sync_action_row(
+        let mut rows = Vec::new();
+        if !snapshot.write_review_required
+            && snapshot.mapping_write_setting(mapping).is_some_and(|setting| {
+                setting.can_enable || setting.preference == WritebackPreference::Enabled
+            })
+        {
+            rows.push(self.mapping_writeback_row(mapping));
+        }
+        rows.push(self.sync_action_row(
             SyncAction::PreviewLocalChanges(mapping.notebook_id.clone()),
             "已有笔记",
-            "查看可新增的笔记及需要单独核对的项目。",
+            "查看哪些笔记可以上传，哪些需要单独核对。",
             "查看预览",
-        );
-        let writeback = self.mapping_writeback_row(mapping);
-        self.schema().section("工作区写入", description, vec![preview, writeback])
+        ));
+        self.schema().section("本地笔记", description, rows)
     }
 
     pub(super) fn existing_notes_description(&self, mapping: &Mapping, may_queue: bool) -> String {
