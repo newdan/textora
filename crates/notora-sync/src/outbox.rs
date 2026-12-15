@@ -692,6 +692,48 @@ impl<'a> Outbox<'a> {
         Ok(())
     }
 
+    /// Called only after projecting the entire edit produced no remote changes.
+    pub(crate) fn settle_equivalent_edit(
+        &self,
+        source: &Source,
+        operation: &Operation,
+        baseline: &Baseline,
+    ) -> Result<bool, Error> {
+        let Some(base) = &operation.change.base else { return Ok(false) };
+        let revision = &operation.change.revision;
+        if operation.phase != Phase::Preparing
+            || operation.change.kind != ChangeKind::Edit
+            || !operation.uploaded_attachments.is_empty()
+            || !revision.attachments.is_empty()
+            || revision.title != baseline.expected_local_title()
+            || operation.edit_path.as_ref().is_some_and(|path| path != &baseline.relative_path)
+        {
+            return Ok(false);
+        }
+        let journal = Journal::begin(self.store, source, SourceScope::Active)?;
+        let pending = journal.pending_for_note(operation.note_id)?;
+        let epoch = self.store.writeback_state(source)?.map(|state| state.approval_epoch);
+        if pending.first() != Some(operation)
+            || operation.needs_approval_in_epoch(epoch)
+            || journal.binding(operation.note_id, base)?.as_ref() != Some(baseline)
+            || journal.has_conflict(&base.object_id)?
+        {
+            return Ok(false);
+        }
+        // Keep the remote version intact. A queued successor still targets the original baseline.
+        if pending.len() == 1 {
+            let mut equivalent = baseline.clone();
+            equivalent.local_markdown = (revision.markdown_digest != baseline.markdown)
+                .then(|| revision.markdown_digest.clone());
+            if !self.store.update_binding_metadata(source, &equivalent)? {
+                return Ok(false);
+            }
+        }
+        journal.withdraw_unsent(operation)?;
+        journal.commit()?;
+        Ok(true)
+    }
+
     /// Withdraw an edit restored to its baseline, if no part of the edit has been sent.
     pub(crate) fn withdraw_unsent_edit(
         &self,

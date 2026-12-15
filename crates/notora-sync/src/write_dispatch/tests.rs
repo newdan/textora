@@ -2623,3 +2623,74 @@ fn edit_before_catalog_rescan_uses_the_saved_file_modification_time() {
     fixture.assert_edit_advanced(edit);
     assert_eq!(fixture.remote().submitted_mtime, Some(SAVED_SECONDS));
 }
+
+fn queue_equivalent_edit(fixture: &Fixture) -> Uuid {
+    fixture.assert_edit_advanced(fixture.queued);
+    let mut markdown = fs::read_to_string(fixture.note_path()).expect("已同步的正文");
+    markdown.push_str("\n\n");
+    fs::write(fixture.note_path(), markdown).expect("只增加末尾空行");
+    fixture.approve_note(fixture.binding().note_id)
+}
+
+#[test]
+fn equivalent_edit_settles_locally_without_requeueing_on_restart() {
+    let fixture = Fixture::enabled();
+    queue_equivalent_edit(&fixture);
+    let previous = fixture.binding();
+    assert_eq!(fixture.run_with_grant().expect("核对等价修订"), WriteDispatchOutcome::Idle);
+    let store = fixture.reopen_store();
+    notora_core::scan::scan_workspace(store.workspace(), &fixture.catalog)
+        .expect("重新索引保存的文件");
+    let observed = [SavedObservation::Watcher(previous.relative_path.clone())];
+    let saves = capture_observed_in_mapping(
+        &store,
+        &fixture.catalog,
+        &fixture.source,
+        &fixture.mapping,
+        &observed,
+    )
+    .expect("启动核对");
+    assert!(saves.is_empty());
+    let operations = Outbox::open(&store).expect("队列").operations(&fixture.source).expect("读取");
+    assert!(operations.iter().all(|op| matches!(op.phase, Phase::Confirmed { .. })));
+    let binding = fixture.binding();
+    assert_eq!(binding.version, previous.version);
+    assert_eq!(
+        binding.expected_local_markdown(),
+        blake3::hash(&fs::read(fixture.note_path()).expect("本地正文")).to_hex().as_str()
+    );
+    assert_eq!(fixture.remote().submitted, 1);
+}
+
+#[test]
+fn preparing_equivalent_edit_releases_the_next_real_save_in_the_same_cycle() {
+    let fixture = Fixture::enabled();
+    let empty = queue_equivalent_edit(&fixture);
+    let queue = Outbox::open(&fixture.store).expect("队列");
+    assert_eq!(queue.claim(&fixture.source).expect("模拟旧版").expect("队首").id, empty);
+    let path = fixture.note_path();
+    let content = format!("{}新增的段落\n\n", fs::read_to_string(&path).expect("上次保存"));
+    fs::write(&path, &content).expect("保存下一段");
+    let bound = fixture.binding();
+    let observed = [SavedObservation::Editor {
+        note_id: bound.note_id,
+        relative_path: bound.relative_path,
+        digest: blake3::hash(content.as_bytes()).to_hex().to_string(),
+    }];
+    let successor = capture_observed_in_mapping(
+        &fixture.store,
+        &fixture.catalog,
+        &fixture.source,
+        &fixture.mapping,
+        &observed,
+    )
+    .expect("捕获连续保存")
+    .remove(0)
+    .operation
+    .expect("入队");
+    assert_ne!(empty, successor);
+    fixture.assert_edit_advanced(successor);
+    assert_eq!(fixture.remote().submitted, 2);
+    assert!(fixture.remote().html.contains("新增的段落"));
+    assert_eq!(fixture.run_with_grant().expect("再次同步"), WriteDispatchOutcome::Idle);
+}

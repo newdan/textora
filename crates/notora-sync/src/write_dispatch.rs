@@ -1083,7 +1083,14 @@ impl WriteDispatch<'_> {
         };
         let submission = match target.project(self.store, operation) {
             Ok(Some(submission)) => submission,
-            Ok(None) => return pending(LocalPendingReason::UnchangedContent),
+            Ok(None) => {
+                if let Destination::Bound { baseline, .. } = destination
+                    && queue.settle_equivalent_edit(self.source, operation, baseline)?
+                {
+                    return Ok(WriteDispatchOutcome::Idle);
+                }
+                return pending(LocalPendingReason::UnchangedContent);
+            }
             Err(error) => return pending(error.into()),
         };
         let expected = submission.expected.clone();

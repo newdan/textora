@@ -360,7 +360,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn update_binding_metadata(
+    pub(crate) fn update_binding_metadata(
         &self,
         source: &Source,
         baseline: &Baseline,
