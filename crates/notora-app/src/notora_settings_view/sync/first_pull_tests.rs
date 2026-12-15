@@ -73,6 +73,8 @@ struct BlockedNoteDetail {
 
 #[derive(Default)]
 struct DsmReplay {
+    writable: bool,
+    created: Option<Value>,
     request_count: usize,
     login_attempts: usize,
     successful_logins: usize,
@@ -177,6 +179,17 @@ impl DsmReplay {
                     "result": operations.iter().map(|call| self.read_page(call)).collect::<Vec<_>>()
                 }))
             }
+            (NOTE, "create") if self.writable => {
+                assert!(self.created.is_none());
+                assert_eq!(request.field("parent_id"), json!(FIRST_NOTEBOOK).to_string());
+                self.created = Some(json!({
+                    "object_id":"created","parent_id":FIRST_NOTEBOOK,"ver":1,
+                    "title":serde_json::from_str::<Value>(request.field("title")).expect("新标题"),
+                    "content":serde_json::from_str::<Value>(request.field("content")).expect("新正文"),
+                    "attachment":[]
+                }));
+                Response::success(json!({"object_id":"created","ver":1}))
+            }
             (NOTE, "get") => {
                 let object_id: String = serde_json::from_str(request.field("object_id"))
                     .expect("DSM 对象 ID 为 JSON 字符串");
@@ -203,6 +216,9 @@ impl DsmReplay {
                     self.expire_on_next_detail = None;
                     self.session_expired = true;
                     return Response::failure(119);
+                }
+                if object_id == "created" {
+                    return Response::success(self.created.clone().expect("读取新笔记"));
                 }
                 let mut detail = self.note_row(&object_id);
                 let body_revision = if object_id == SECOND_NOTE && self.second_note_moved {
@@ -286,7 +302,7 @@ impl DsmReplay {
                 let mut notebooks = Vec::new();
                 if self.first_notebook_listing != FirstNotebookListing::Unavailable {
                     notebooks.push(
-                        json!({"object_id": FIRST_NOTEBOOK, "title": "同名笔记本", "perm": "ro"}),
+                        json!({"object_id": FIRST_NOTEBOOK, "title": "同名笔记本", "perm": if self.writable {"rw"} else {"ro"}}),
                     );
                 }
                 notebooks.extend([
@@ -319,6 +335,7 @@ impl DsmReplay {
                     }
                     notes.push(first);
                 }
+                notes.extend(self.created.clone());
                 notes.extend([self.note_row(SECOND_NOTE), self.note_row(THIRD_NOTE)]);
                 json!({"total": notes.len(), "notes": notes})
             }
@@ -5546,4 +5563,69 @@ fn desktop_first_pull_accepts_otp_keeps_workspace_scope_and_never_writes_remote_
         dsm.methods(),
         BTreeSet::from(["query", "login", "request", "get", "download"].map(str::to_owned))
     );
+}
+
+#[test]
+fn desktop_first_upload_and_merge_require_preview_and_keep_same_titles_separate() {
+    for mode in [FIRST_UPLOAD_ID, FIRST_MERGE_ID] {
+        let replay = Arc::new(Mutex::new(DsmReplay { writable: true, ..Default::default() }));
+        let server = Arc::clone(&replay);
+        let dsm =
+            MockDsm::start_https(move |request| server.lock().expect("回环请求").respond(request));
+        let client = Client::from_loopback_test_root(&dsm.url(), dsm.root_der()).expect("回环证书");
+        let directory = tempfile::tempdir().expect("测试工作区");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("初始化");
+        let catalog =
+            Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3")).expect("索引");
+        for title in ["本地纪要", "周会"] {
+            std::fs::write(workspace.root().join(format!("{title}.md")), LOCAL_TEXT)
+                .expect("本地笔记");
+        }
+        notora_core::scan::scan_workspace(&workspace, &catalog).expect("扫描笔记");
+        let mut desktop =
+            DesktopSetup::open(&workspace, &directory.path().join("profile"), Some(client));
+        desktop.connect(&dsm.url(), ACCOUNT, PASSWORD);
+        desktop.verify_code(OTP);
+        desktop.runtime.send(SyncAction::SelectNotebook(FIRST_NOTEBOOK.into()));
+        desktop.await_snapshot();
+        desktop.control(ControlAction::Toggled { id: AUTOMATIC_ID, checked: true });
+        let labels = desktop.overview_labels();
+        assert!(labels.iter().any(|s| s == "双向合并"), "{labels:?}");
+        desktop.click(mode);
+        desktop.click(PREVIEW_ID);
+        let labels = desktop.overview_labels();
+        assert!(labels.iter().any(|s| s.contains("上传 1 篇")), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("同名 1 篇")), "{labels:?}");
+        assert!(replay.lock().expect("读取预览").created.is_none());
+        let switch =
+            *desktop.settings.sync_draft.local_selection_controls.keys().next().expect("同名开关");
+        desktop.control(ControlAction::Toggled { id: switch, checked: true });
+        assert!(desktop.overview_labels().iter().any(|text| text.contains("上传 2 篇")));
+        desktop.click(PREVIEW_ID);
+        let refreshed = desktop.overview_labels();
+        assert!(refreshed.iter().any(|text| text.contains("上传 1 篇")));
+        desktop.click(CONFIRM_FIRST_ID);
+        let view = desktop.runtime.view();
+        assert!(view.mappings_reviewed, "{}", view.message);
+        assert_eq!(
+            view.baselines.len(),
+            if mode == FIRST_UPLOAD_ID { 1 } else { 2 },
+            "{}",
+            view.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.root().join("周会.md")).expect("原文"),
+            LOCAL_TEXT
+        );
+        assert_eq!(
+            replay.lock().expect("读取结果").created.as_ref().expect("已创建")["title"],
+            "本地纪要"
+        );
+        if mode == FIRST_UPLOAD_ID {
+            assert!(!view.automatic);
+            let labels = desktop.overview_labels();
+            assert!(!labels.iter().any(|label| label.contains("尚未完成首次同步")), "{labels:?}");
+            assert_eq!(replay.lock().expect("检查下载").attachment_reads, 0);
+        }
+    }
 }

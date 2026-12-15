@@ -453,6 +453,32 @@ fn reviewed_entries<'a>(
         .collect()
 }
 
+pub(crate) fn stage_first_creates(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    review: &WritebackReview,
+    selected: &[NoteId],
+) -> Result<Vec<(NoteId, Change)>, Error> {
+    let inspector = Inspector::for_explicit_review(
+        store,
+        catalog,
+        source,
+        &review.mapping,
+        review.approval_epoch,
+    )?;
+    reviewed_entries(review, selected)?
+        .into_iter()
+        .map(|entry| {
+            if !entry.is_plain_create() {
+                return Err(Error::InvalidSelection(entry.note_id));
+            }
+            let saved = inspector.stage_reviewed_change(entry)?;
+            Ok((saved.note_id, saved.change))
+        })
+        .collect()
+}
+
 struct Inspector<'a> {
     store: &'a Store,
     catalog: &'a Catalog,

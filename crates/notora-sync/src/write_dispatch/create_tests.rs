@@ -1880,3 +1880,138 @@ fn returning_a_note_before_sync_withdraws_the_unsent_directory_change() {
     assert_eq!(fixture.dispatch_create().expect("无需写回路径"), WriteDispatchOutcome::Idle);
     assert_eq!(fixture.remote().notes[0]["tag"], json!(["普通标签"]));
 }
+
+impl Fixture {
+    fn first_upload_fixture() -> Self {
+        let fixture = Self::in_directory(SAVED_BODY, "", "pending.md");
+        let mapping = &fixture.store.mappings(&fixture.source).expect("读取映射")[0];
+        fixture.store.set_writeback_enabled(&fixture.source, mapping, false).expect("关闭日常写回");
+        let workspace = fixture.store.workspace();
+        fs::write(workspace.root().join("upload.md"), SAVED_BODY).expect("写入待上传笔记");
+        fs::write(workspace.root().join("image.md"), SAVED_IMAGE_BODY).expect("写入附件笔记");
+        scan_workspace(workspace, &fixture.catalog).expect("索引工作区");
+        fixture
+    }
+
+    fn first_job<'a>(&'a self, control: &'a PullControl) -> WriteDispatchJob<'a> {
+        WriteDispatchJob {
+            store: &self.store,
+            catalog: &self.catalog,
+            source: &self.source,
+            session: &self.session,
+            control,
+            observe: WriteObserver::Silent,
+        }
+    }
+}
+
+#[test]
+fn first_upload_only_creates_reviewed_plain_notes_without_enabling_background_writes() {
+    let fixture = Fixture::first_upload_fixture();
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
+    let plan = job.preview_first_upload(&inventory).expect("生成上传预览");
+    assert_eq!(plan.upload_count(), 1);
+    assert_eq!(fixture.remote().create_requests, 0);
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    job.first_upload_locked(&plan, &[], &lease).expect("仅上传已确认的新笔记");
+    assert_eq!(fixture.remote().creations, 1);
+    assert_eq!(job.store.baselines(job.source).expect("检查回读绑定").len(), 1);
+    assert!(matches!(fixture.phase(job.store), Phase::Queued));
+    assert!(!job.store.writeback_enabled(job.source, plan.mapping()).expect("检查日常写入"));
+    assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
+    assert_eq!(fixture.remote().create_requests, 1);
+}
+
+#[test]
+fn first_upload_rechecks_permissions_inventory_and_saved_revision() {
+    let fixture = Fixture::first_upload_fixture();
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let reader = SessionReader::new(job.session);
+    let plan = job.preview_first_upload(&reader.inventory().expect("读取远端")).expect("预览");
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    fixture.remote().can_write = false;
+    assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
+    fixture.remote().can_write = true;
+    fixture
+        .remote()
+        .notes
+        .push(json!({"object_id":"other","parent_id":NOTEBOOK,"ver":1,"title":"UPLOAD"}));
+    assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
+    let conflict =
+        job.preview_first_upload(&reader.inventory().expect("读取同名项")).expect("预览");
+    assert_eq!(conflict.upload_count(), 0);
+    assert_eq!(conflict.conflicts().len(), 1);
+    assert!(job.first_upload_locked(&conflict, &[], &lease).is_err());
+    fs::write(job.store.workspace().root().join("upload.md"), "已更改").expect("模拟预览后编辑");
+    assert!(
+        job.first_upload_locked(&conflict, &[conflict.conflicts()[0].note_id], &lease).is_err()
+    );
+    assert_eq!(fixture.remote().create_requests, 0);
+}
+
+#[test]
+fn first_upload_requires_explicit_copy_and_never_replays_an_uncertain_create() {
+    let fixture = Fixture::first_upload_fixture();
+    let profile = tempfile::tempdir().expect("设备配置目录");
+    let device = WriteDevice::new(profile.path().to_path_buf());
+    let WriteReview::Required(state) =
+        device.prepare_review(&fixture.store, &fixture.source).expect("检查设备")
+    else {
+        panic!("首次使用需要复核")
+    };
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    fixture
+        .remote()
+        .notes
+        .push(json!({"object_id":"other","parent_id":NOTEBOOK,"ver":1,"title":"upload"}));
+    let reader = SessionReader::new(job.session);
+    let plan = job.preview_first_upload(&reader.inventory().expect("读取同名笔记")).expect("预览");
+    let copy = plan.conflicts()[0].note_id;
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    assert!(job.first_upload_locked(&plan, &[fixture.note_id], &lease).is_err());
+    assert_eq!(fixture.remote().create_requests, 0);
+    fixture.remote().response = CreateResponse::Disconnected;
+    assert!(job.first_upload_locked(&plan, &[copy], &lease).is_err());
+    assert_eq!(fixture.remote().creations, 1);
+    let after =
+        job.preview_first_upload(&reader.inventory().expect("重新读取列表")).expect("重新预览");
+    assert!(after.conflicts().is_empty());
+    assert_eq!(after.upload_count(), 0);
+    assert!(job.first_upload_locked(&plan, &[copy], &lease).is_err());
+    assert_eq!(fixture.remote().create_requests, 1);
+    let created = fixture
+        .operations(job.store)
+        .into_iter()
+        .find(|op| op.note_id == copy)
+        .expect("保留回读线索");
+    assert!(!created.can_submit_in_epoch(state.approval_epoch));
+}
+
+#[test]
+fn first_upload_never_persists_background_approval() {
+    let fixture = Fixture::first_upload_fixture();
+    let profile = tempfile::tempdir().expect("设备配置目录");
+    let device = WriteDevice::new(profile.path().to_path_buf());
+    let WriteReview::Required(state) =
+        device.prepare_review(&fixture.store, &fixture.source).expect("检查设备")
+    else {
+        panic!("首次使用需要复核")
+    };
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
+    let plan = job.preview_first_upload(&inventory).expect("生成上传预览");
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    job.first_upload_locked(&plan, &[], &lease).expect("上传普通笔记");
+    let mut created = fixture
+        .operations(job.store)
+        .into_iter()
+        .find(|op| op.note_id != fixture.note_id)
+        .expect("创建操作");
+    created.phase = Phase::Queued;
+    assert!(!created.can_submit_in_epoch(state.approval_epoch));
+}

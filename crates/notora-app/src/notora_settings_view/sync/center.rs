@@ -141,12 +141,19 @@ impl NotoraSettingsView {
         let title = format!("{workspace}  ·  {target}");
         let (action, label) = primary_action(snapshot);
         let first_sync = first_sync_available(snapshot);
-        let mut rows = vec![self.primary_row(snapshot, action, label)];
+        let mut rows = if matches!(action, PREVIEW_ID | PULL_ID)
+            && first_sync
+            && matches!(snapshot.mappings.as_slice(), [mapping] if mapping.directory.as_os_str().is_empty())
+        {
+            self.first_sync_rows(snapshot, action, label)
+        } else {
+            vec![self.primary_row(snapshot, action, label)]
+        };
         if first_sync && snapshot.preview.is_some() && !snapshot.busy {
             rows.push(self.sync_button(
                 PREVIEW_ID,
-                "群晖笔记",
-                "重新获取最新的笔记列表。",
+                "笔记列表",
+                "重新核对本地及群晖笔记。",
                 "刷新预览",
                 true,
             ));
@@ -167,20 +174,93 @@ impl NotoraSettingsView {
             rows.push(self.records_row(snapshot, first_sync));
         }
         if action != SETTINGS_ID {
-            let mode =
-                if snapshot.has_enabled_writeback() { "已启用写入" } else { "只读同步" };
+            let mode = if snapshot.has_enabled_writeback() {
+                "已启用写入"
+            } else if first_sync {
+                "日常同步仅下载"
+            } else {
+                "只读同步"
+            };
             rows.push(self.sync_button(SETTINGS_ID, "同步设置", mode, "设置", true));
         }
-        let summary = if first_sync {
-            snapshot.message.as_str()
-        } else if action != PULL_ID {
-            ""
-        } else if snapshot.has_enabled_writeback() {
-            "先发送已授权的本地变更，再下载群晖更新。"
-        } else {
-            "仅从群晖下载笔记和附件，不上传本地更改。"
-        };
+        let summary =
+            if first_sync && self.sync_draft.first_transfer.is_some() && snapshot.preview.is_some()
+            {
+                ""
+            } else if first_sync {
+                snapshot.message.as_str()
+            } else if action != PULL_ID {
+                ""
+            } else if snapshot.has_enabled_writeback() {
+                "先发送已授权的本地变更，再下载群晖更新。"
+            } else {
+                "仅从群晖下载笔记和附件，不上传本地更改。"
+            };
         self.schema().section(&title, summary, rows)
+    }
+
+    fn first_sync_rows(
+        &mut self,
+        snapshot: &SyncView,
+        action: WidgetId,
+        label: &str,
+    ) -> Vec<FormRow> {
+        let (selected, description) = match self.sync_draft.first_transfer {
+            None => (FIRST_DOWNLOAD_ID, "从群晖下载，保留本地笔记。"),
+            Some(FirstTransfer::Upload) => {
+                (FIRST_UPLOAD_ID, "只新增，不下载。完成后关闭自动同步。")
+            }
+            Some(FirstTransfer::Merge) => (FIRST_MERGE_ID, "两端互补，同名笔记保留为独立副本。"),
+        };
+        let mut rows = vec![self.schema().field(SettingsFieldSpec::segmented(
+            "首次同步",
+            Some(description),
+            &[(FIRST_DOWNLOAD_ID, "下载"), (FIRST_UPLOAD_ID, "上传"), (FIRST_MERGE_ID, "双向合并")],
+            selected,
+        ))];
+        self.sync_draft.local_selection_controls.clear();
+        if action == PREVIEW_ID || selected == FIRST_DOWNLOAD_ID {
+            rows.push(self.primary_row(snapshot, action, label));
+            return rows;
+        }
+        let Some(preview) = &snapshot.first_upload else {
+            let reason = if snapshot.legacy_candidates.is_empty() {
+                "需要可写的群晖笔记本及 v3 新建接口。"
+            } else {
+                "请先处理旧笔记，再刷新预览。"
+            };
+            rows.push(self.sync_button(CONFIRM_FIRST_ID, "无法上传", reason, "确认上传", false));
+            return rows;
+        };
+        let plan = &preview.plan;
+        let uploads = plan.upload_count() + self.sync_draft.selected_local_notes.len();
+        let downloads = if selected == FIRST_MERGE_ID { preview.downloads } else { 0 };
+        let totals =
+            format!("下载 {downloads} 篇 · 上传 {uploads} 篇 · 同名 {} 篇", plan.conflicts().len());
+        let explanation = format!("仅上传根目录无附件笔记，跳过 {} 篇。", plan.skipped_count());
+        let confirm = if selected == FIRST_MERGE_ID { "确认合并" } else { "确认上传" };
+        if selected == FIRST_MERGE_ID && uploads == 0 && downloads > 0 {
+            rows.push(self.sync_button(PULL_ID, &totals, &explanation, "仅下载", true));
+        } else {
+            rows.push(self.sync_button(
+                CONFIRM_FIRST_ID,
+                &totals,
+                &explanation,
+                confirm,
+                uploads > 0,
+            ));
+        }
+        for entry in plan.conflicts() {
+            let id = self.add_result_action(None);
+            self.sync_draft.local_selection_controls.insert(id, entry.note_id);
+            rows.push(self.switch_row(
+                id,
+                &format!("同名 · {}", entry.title),
+                "另建一篇上传，不覆盖群晖原件。",
+                self.sync_draft.selected_local_notes.contains(&entry.note_id),
+            ));
+        }
+        rows
     }
 
     fn records_row(&self, snapshot: &SyncView, first_sync: bool) -> FormRow {
@@ -204,13 +284,9 @@ impl NotoraSettingsView {
 
     fn primary_row(&self, snapshot: &SyncView, id: WidgetId, label: &str) -> FormRow {
         let (status, description) = match id {
-            PREVIEW_ID => ("首次同步".to_owned(), "先预览群晖笔记，确认后再下载。".to_owned()),
+            PREVIEW_ID => ("同步预览".to_owned(), "核对笔记数量，确认后再同步。".to_owned()),
             PULL_ID if !snapshot.mappings_reviewed => {
-                let description = if snapshot.has_enabled_writeback() {
-                    "先发送已授权的变更，再下载群晖笔记。"
-                } else {
-                    "下载笔记和附件，不上传本地已有笔记。"
-                };
+                let description = "下载笔记和附件，不上传本地已有笔记。";
                 ("确认同步".to_owned(), description.to_owned())
             }
             _ => {
@@ -289,7 +365,14 @@ fn queue_summary(outbox: &OutboxView) -> Option<String> {
 }
 
 fn last_success(snapshot: &SyncView) -> String {
-    let Some(success) = snapshot.last_success else { return "尚未完成首次同步".into() };
+    let Some(success) = snapshot.last_success else {
+        return if snapshot.mappings_reviewed {
+            "尚未完整下载群晖笔记"
+        } else {
+            "尚未完成首次同步"
+        }
+        .into();
+    };
     let elapsed = success.elapsed().unwrap_or_default();
     const SECONDS_PER_MINUTE: u64 = 60;
     const MINUTES_PER_HOUR: u64 = 60;

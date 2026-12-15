@@ -4,6 +4,8 @@ mod capability_view;
 mod checkpoint;
 mod create_checkpoint;
 mod deployments;
+mod first_upload;
+pub use first_upload::FirstUpload;
 mod move_checkpoint;
 mod transport;
 mod upload_progress;
@@ -318,6 +320,12 @@ impl WriteDispatchOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
+    Review(#[from] crate::writeback_review::Error),
+    #[error("首次上传需要可写的普通笔记本及 Note Station v3 新建接口")]
+    FirstUploadUnavailable,
+    #[error("上传未全部完成，请检查同步记录后重新预览")]
+    FirstUploadInterrupted,
+    #[error(transparent)]
     Store(#[from] store::Error),
     #[error(transparent)]
     Queue(#[from] crate::outbox::Error),
@@ -612,6 +620,11 @@ impl<'a> DispatchAuthority<'a> {
 
 #[derive(Clone, Copy)]
 enum WritePermit<'a> {
+    FirstCreate {
+        operation_id: Uuid,
+        activation: &'a store::SourceActivation,
+        lease: &'a WriterLease,
+    },
     Device {
         device: &'a WriteDevice,
         epoch: Uuid,
@@ -624,6 +637,11 @@ enum WritePermit<'a> {
 impl WritePermit<'_> {
     fn permits_operation(self, operation: &Operation) -> bool {
         match self {
+            Self::FirstCreate { operation_id, .. } => {
+                operation.id == operation_id
+                    && operation.change.kind == ChangeKind::Create
+                    && operation.change.revision.attachments.is_empty()
+            }
             Self::Device { epoch, .. } => operation.can_submit_in_epoch(epoch),
             #[cfg(test)]
             Self::Fixture => true,
@@ -632,6 +650,12 @@ impl WritePermit<'_> {
 
     fn authorize_submission(self, store: &Store, source: &Source) -> bool {
         match self {
+            Self::FirstCreate { activation, lease, .. } => {
+                &activation.source == source
+                    && store.require_writer_lease(lease).is_ok()
+                    && store.require_activation(activation).is_ok()
+                    && matches!(store.mappings_reviewed(source), Ok(false))
+            }
             Self::Device { device, epoch, lease } => {
                 device.authorize_submission(store, source, epoch, lease).unwrap_or(false)
             }

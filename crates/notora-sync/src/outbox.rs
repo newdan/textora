@@ -318,6 +318,7 @@ impl Operation {
 
 #[derive(Clone, Copy)]
 pub(crate) enum MappingApproval<'a> {
+    FirstCreate(&'a Mapping),
     Review(&'a Mapping),
     Observed(&'a Mapping),
 }
@@ -325,7 +326,7 @@ pub(crate) enum MappingApproval<'a> {
 impl<'a> MappingApproval<'a> {
     fn mapping(self) -> &'a Mapping {
         match self {
-            Self::Review(mapping) | Self::Observed(mapping) => mapping,
+            Self::FirstCreate(mapping) | Self::Review(mapping) | Self::Observed(mapping) => mapping,
         }
     }
 }
@@ -514,8 +515,18 @@ impl<'a> Outbox<'a> {
         }
         let journal = Journal::begin(self.store, source, SourceScope::Active)?;
         let mapping = approval.map(MappingApproval::mapping);
-        let reviewed_epoch = self.approval_epoch(source, mapping, &change.notebook_id)?;
+        let mut reviewed_epoch = self.approval_epoch(source, mapping, &change.notebook_id)?;
         let (mut latest, previous) = journal.latest_operations(note_id)?;
+        if let Some(MappingApproval::FirstCreate(_)) = approval {
+            if latest.is_some()
+                || change.kind != ChangeKind::Create
+                || !change.revision.attachments.is_empty()
+            {
+                return Err(Error::InvalidChange);
+            }
+            // The single-use permit lives only in the submitting worker.
+            reviewed_epoch = None;
+        }
         transition::normalize_new_change(latest.as_ref(), &mut change)?;
         review_moved_content(&journal, note_id, latest.as_ref(), &change, approval)?;
         let create_directory = mapping

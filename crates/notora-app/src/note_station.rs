@@ -27,7 +27,7 @@ use notora_sync::legacy_import::{LegacyPreview, ManualLegacyCandidate};
 use notora_sync::outbox::ChangeKind;
 use notora_sync::store::{LegacyDecision, Mapping};
 use notora_sync::synology::{Notebook, NotebookAccess, NotebookKind};
-use notora_sync::write_dispatch::{LocalPendingReason, WriteProgress, WriteStage};
+use notora_sync::write_dispatch::{FirstUpload, LocalPendingReason, WriteProgress, WriteStage};
 use notora_sync::write_settings::WritebackPreference;
 use notora_sync::writeback_lifecycle::{DetachIntent, MoveIntent, RecycleReviewEntry};
 use notora_sync::writeback_review::{ReviewEntry, ReviewState, SavedObservation, WritebackReview};
@@ -42,6 +42,19 @@ const SAVED_SYNC_DELAY: Duration = Duration::from_secs(2);
 const DISCONNECTING_MESSAGE: &str = "正在断开连接，等待同步任务结束。";
 pub(crate) const MOVE_LOCAL_CHANGES_REVIEW: &str =
     "未发送的正文和附件会保留。移动完成后，请到目标映射的「本地变更」另行审批。";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstUploadPreview {
+    pub id: uuid::Uuid,
+    pub plan: FirstUpload,
+    pub downloads: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstTransfer {
+    Upload,
+    Merge,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyncAction {
@@ -66,6 +79,11 @@ pub enum SyncAction {
     },
     SetAutomatic(bool),
     Preview,
+    ConfirmFirst {
+        transfer: FirstTransfer,
+        preview_id: uuid::Uuid,
+        copies: Vec<NoteId>,
+    },
     Adopt(LegacyCandidate),
     InspectLegacy {
         object_id: String,
@@ -307,6 +325,7 @@ pub struct SyncView {
     pub(crate) detached_note_publications: Arc<HashMap<NoteId, PublishedDetachedNote>>,
     pub attachment_issues: Arc<HashMap<PathBuf, AttachmentIssue>>,
     pub preview: Option<usize>,
+    pub first_upload: Option<Arc<FirstUploadPreview>>,
     pub mappings_reviewed: bool,
     pub write_review_required: bool,
     pub legacy_candidates: Arc<Vec<LegacyCandidate>>,
@@ -1063,6 +1082,7 @@ impl SyncRuntime {
         let resumes_sync = matches!(
             action,
             SyncAction::Pull
+                | SyncAction::ConfirmFirst { .. }
                 | SyncAction::PullAutomatically
                 | SyncAction::Retry(_)
                 | SyncAction::RetryFailed
@@ -1072,12 +1092,16 @@ impl SyncRuntime {
         if resumes_sync {
             active.control.resume();
         }
-        let pulling = matches!(action, SyncAction::Pull | SyncAction::PullAutomatically);
+        let pulling = matches!(
+            action,
+            SyncAction::Pull | SyncAction::PullAutomatically | SyncAction::ConfirmFirst { .. }
+        );
         let scheduled_pull =
             matches!(action, SyncAction::PullAutomatically | SyncAction::ResumeScopedPull);
         let phase = match action {
             SyncAction::Connect { .. } => SyncPhase::Authenticating,
             SyncAction::Preview
+            | SyncAction::ConfirmFirst { .. }
             | SyncAction::ReviewMove(_)
             | SyncAction::Pull
             | SyncAction::PullAutomatically
@@ -1492,6 +1516,7 @@ fn requires_server(action: &SyncAction) -> bool {
             | SyncAction::SetWritebackEnabled { enabled: true, .. }
             | SyncAction::QueueExistingNotes { .. }
             | SyncAction::Preview
+            | SyncAction::ConfirmFirst { .. }
             | SyncAction::Adopt(_)
             | SyncAction::AdoptManual(_)
             | SyncAction::Pull

@@ -25,7 +25,7 @@ use ui::settings_schema::{
 };
 
 use crate::note_station::{
-    AttachmentIssue, ConflictDocumentKind, ConflictReview, CreateReadback,
+    AttachmentIssue, ConflictDocumentKind, ConflictReview, CreateReadback, FirstTransfer,
     MOVE_LOCAL_CHANGES_REVIEW, MoveReadback, MoveReadbackMappings, MoveReview, OutboxView,
     QueuedNote, QueuedNoteState, RememberLogin, SyncAction, SyncPhase, SyncView,
 };
@@ -65,6 +65,10 @@ const MANAGE_CONNECTION_ID: WidgetId = WidgetId(0x6e73_796e_0000_0016);
 const MAINTENANCE_ID: WidgetId = WidgetId(0x6e73_796e_0000_0017);
 const SETTINGS_BACK_ID: WidgetId = WidgetId(0x6e73_796e_0000_0018);
 const OPEN_CENTER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0019);
+const FIRST_DOWNLOAD_ID: WidgetId = WidgetId(0x6e73_796e_0000_001a);
+const FIRST_UPLOAD_ID: WidgetId = WidgetId(0x6e73_796e_0000_001b);
+const FIRST_MERGE_ID: WidgetId = WidgetId(0x6e73_796e_0000_001c);
+const CONFIRM_FIRST_ID: WidgetId = WidgetId(0x6e73_796e_0000_001d);
 const RESULT_ID_START: u64 = 0x6e73_796e_0200_0000;
 const RESULTS_PAGE_SIZE: usize = 20;
 const PICKER_TITLE_CHARS: usize = 11;
@@ -75,6 +79,7 @@ const LEGACY_ID_START: u64 = 0x6e73_796e_0300_0000;
 
 #[derive(Default)]
 pub(super) struct SyncDraft {
+    first_transfer: Option<FirstTransfer>,
     review: Option<review_navigation::ReviewPage>,
     password: Option<SensitiveText>,
     otp: Option<SensitiveText>,
@@ -1391,7 +1396,27 @@ impl NotoraSettingsView {
                 self.clear_sync_credentials();
                 SyncAction::Disconnect
             }
-            PREVIEW_ID => SyncAction::Preview,
+            FIRST_DOWNLOAD_ID | FIRST_UPLOAD_ID | FIRST_MERGE_ID => {
+                self.sync_draft.first_transfer = match id {
+                    FIRST_UPLOAD_ID => Some(FirstTransfer::Upload),
+                    FIRST_MERGE_ID => Some(FirstTransfer::Merge),
+                    _ => None,
+                };
+                self.clear_local_selection();
+                self.form_needs_layout = true;
+                return Some(SettingsOverlayAction::ViewChanged);
+            }
+            CONFIRM_FIRST_ID => {
+                let transfer = self.sync_draft.first_transfer?;
+                let preview_id = self.input.sync.first_upload.as_ref()?.id;
+                let copies = self.sync_draft.selected_local_notes.iter().copied().collect();
+                self.clear_local_selection();
+                SyncAction::ConfirmFirst { transfer, preview_id, copies }
+            }
+            PREVIEW_ID => {
+                self.clear_local_selection();
+                SyncAction::Preview
+            }
             DIAGNOSTICS_ID => SyncAction::ExportDiagnostics,
             PULL_ID => SyncAction::Pull,
             RETRY_FAILED_ID => SyncAction::RetryFailed,

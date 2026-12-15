@@ -39,7 +39,7 @@ use crate::product::{NotoraProductEvent, NotoraProductEventSender};
 
 use super::credential_vault::CredentialVault;
 use super::{
-    AttachmentIssue, CreateReadback, LegacyCandidate, MOVE_LOCAL_CHANGES_REVIEW,
+    AttachmentIssue, CreateReadback, FirstTransfer, LegacyCandidate, MOVE_LOCAL_CHANGES_REVIEW,
     ManualLegacySelection, MappingWriteSetting, MoveReadback, MoveReadbackMappings, MoveReview,
     ObservedSaves, OutboxView, PublishedDetachedNote, PullItemCounts, QueuedNote, QueuedNoteState,
     ReconnectAction, RememberLogin, SkippedNotes, SyncAction, SyncPhase, SyncView, WorkerCommand,
@@ -512,6 +512,22 @@ impl Worker {
                 }
             }
             SyncAction::Preview => self.preview()?,
+            SyncAction::ConfirmFirst { transfer, preview_id, copies } => {
+                let preview = self
+                    .view
+                    .first_upload
+                    .clone()
+                    .filter(|preview| preview.id == preview_id)
+                    .ok_or("首次同步预览已过期，请重新预览")?;
+                let result = self.run_sync_cycle(
+                    emit,
+                    &PullRequest::regular(PullScope::Full),
+                    Some((transfer, &preview.plan, copies.as_slice())),
+                );
+                self.clear_mapping_preview();
+                self.refresh()?;
+                result?;
+            }
             SyncAction::Adopt(candidate) => self.adopt_legacy(candidate, None)?,
             SyncAction::InspectLegacy { object_id, path } => {
                 self.inspect_legacy(&object_id, &path)?
@@ -1473,6 +1489,7 @@ impl Worker {
         if source_changed {
             self.preview_mappings = None;
             self.view.preview = None;
+            self.view.first_upload = None;
             self.view.last_success = None;
             self.view.full_pull_failure = None;
             self.view.items = Arc::default();
@@ -1640,6 +1657,7 @@ impl Worker {
     fn clear_mapping_preview(&mut self) {
         self.preview_mappings = None;
         self.view.preview = None;
+        self.view.first_upload = None;
         self.view.legacy_candidates = Arc::default();
         self.view.manual_legacy_selection = None;
     }
@@ -1660,6 +1678,27 @@ impl Worker {
         let detached = store.detached_ids(&source)?;
         let reader = SessionReader::new(session);
         let inventory = reader.inventory()?;
+        let first_upload = if matches!(mappings.as_slice(), [mapping] if mapping.directory.as_os_str().is_empty())
+            && !store.mappings_reviewed(&source)?
+        {
+            let catalog =
+                Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
+            let job = WriteDispatchJob {
+                store,
+                catalog: &catalog,
+                source: &source,
+                session,
+                control: &self.control,
+                observe: WriteObserver::Silent,
+            };
+            match job.preview_first_upload(&inventory) {
+                Ok(plan) => Some(plan),
+                Err(write_dispatch::Error::FirstUploadUnavailable) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
         let legacy = LegacyIndex::open(&self.workspace, &source)?;
         let mut new = 0;
         let mut skipped = SkippedNotes::default();
@@ -1709,6 +1748,9 @@ impl Worker {
         }
         self.preview_mappings = Some(mappings);
         self.view.preview = Some(new + existing + exact);
+        self.view.first_upload = first_upload.filter(|_| candidates.is_empty()).map(|plan| {
+            Arc::new(super::FirstUploadPreview { id: uuid::Uuid::new_v4(), plan, downloads: new })
+        });
         self.view.legacy_candidates = Arc::new(candidates);
         self.view.phase = SyncPhase::Idle;
         let skipped = skipped.summary();
@@ -1898,7 +1940,7 @@ impl Worker {
         emit: &impl Fn(WorkerUpdate),
         request: &PullRequest,
     ) -> Result<(), Failure> {
-        let result = self.run_sync_cycle(emit, request);
+        let result = self.run_sync_cycle(emit, request, None);
         if !self.control.is_paused()
             && let Err(error) = &result
             && !workspace_writer_busy(&**error)
@@ -1926,6 +1968,7 @@ impl Worker {
         &mut self,
         emit: &impl Fn(WorkerUpdate),
         request: &PullRequest,
+        first: Option<(FirstTransfer, &write_dispatch::FirstUpload, &[NoteId])>,
     ) -> Result<(), Failure> {
         let scope = &request.scope;
         let (connected_source, session) = self.session.as_ref().ok_or("请先登录 DSM")?;
@@ -1941,15 +1984,8 @@ impl Worker {
             return Err("请先选择同步笔记本".into());
         }
         self.view.mappings_reviewed = store.mappings_reviewed(source)?;
-        if !self.view.mappings_reviewed {
-            let expected =
-                self.preview_mappings.as_deref().ok_or("首次同步或修改映射后请先预览笔记本")?;
-            store.confirm_mappings_locked(source, expected, &lease)?;
-            self.view.mappings_reviewed = true;
-        }
+        let first_sync = !self.view.mappings_reviewed;
         let catalog = Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
-        let write_review = self.write_device.prepare_review_locked(store, source, &lease);
-        let mode = write_dispatch_mode(scope, &write_review, &self.write_device);
         let write_job = WriteDispatchJob {
             store,
             catalog: &catalog,
@@ -1957,6 +1993,36 @@ impl Worker {
             session,
             control: &self.control,
             observe: self.write_observer.clone(),
+        };
+        if let Some((transfer, plan, copies)) = first {
+            write_job.first_upload_locked(plan, copies, &lease)?;
+            if transfer == FirstTransfer::Upload {
+                store.confirm_upload_only_locked(
+                    source,
+                    std::slice::from_ref(plan.mapping()),
+                    &lease,
+                )?;
+                self.view.message = format!(
+                    "已上传 {} 篇，未下载群晖笔记。自动同步已关闭。",
+                    plan.upload_count() + copies.len()
+                );
+                self.view.phase = SyncPhase::Idle;
+                self.interrupted_pull = None;
+                return Ok(());
+            }
+        }
+        if first_sync {
+            let expected =
+                self.preview_mappings.as_deref().ok_or("首次同步或修改映射后请先预览笔记本")?;
+            store.confirm_mappings_locked(source, expected, &lease)?;
+            self.view.mappings_reviewed = true;
+            self.view.first_upload = None;
+        }
+        let write_review = self.write_device.prepare_review_locked(store, source, &lease);
+        let mode = if first_sync {
+            WriteDispatchMode::RecoverOnly
+        } else {
+            write_dispatch_mode(scope, &write_review, &self.write_device)
         };
         let write_status = dispatch_pending_write(&write_job, scope, mode, &lease)?;
         let job = engine::PullJob {
@@ -1987,6 +2053,10 @@ impl Worker {
         );
         self.view.write_review_required = write_review_required;
         self.view.message = sync_summary(&report, write_status, review_message);
+        if let Some((_, plan, copies)) = first {
+            self.view.message =
+                format!("已上传 {} 篇 · {}", plan.upload_count() + copies.len(), self.view.message);
+        }
         self.finish_sync_cycle(request, report, emit)
     }
 

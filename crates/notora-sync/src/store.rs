@@ -460,6 +460,26 @@ impl Store {
         expected: &[Mapping],
         lease: &WriterLease,
     ) -> Result<(), Error> {
+        self.confirm_first_sync(source, expected, lease, None)
+    }
+
+    /// Upload-only confirmation must not schedule an immediate background download.
+    pub fn confirm_upload_only_locked(
+        &self,
+        source: &Source,
+        expected: &[Mapping],
+        lease: &WriterLease,
+    ) -> Result<(), Error> {
+        self.confirm_first_sync(source, expected, lease, Some(false))
+    }
+
+    fn confirm_first_sync(
+        &self,
+        source: &Source,
+        expected: &[Mapping],
+        lease: &WriterLease,
+        automatic: Option<bool>,
+    ) -> Result<(), Error> {
         self.require_writer_lease(lease)?;
         self.require_active(source)?;
         if self.mappings(source)? != expected {
@@ -469,6 +489,12 @@ impl Store {
         let inserted = transaction
             .execute("INSERT OR IGNORE INTO mapping_review VALUES (?1)", [source.id.to_string()])?;
         if inserted > 0 {
+            if let Some(automatic) = automatic {
+                transaction.execute(
+                    "UPDATE sources SET automatic = ?1 WHERE id = ?2",
+                    params![automatic, source.id.to_string()],
+                )?;
+            }
             clear_last_success(&transaction, source)?;
         }
         transaction.commit()?;
