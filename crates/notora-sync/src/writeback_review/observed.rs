@@ -479,6 +479,17 @@ pub fn enable_observed_writeback(
     mapping: &Mapping,
 ) -> Result<WritebackReview, Error> {
     let lease = store.acquire_writer()?;
+    enable_observed_writeback_locked(store, catalog, source, mapping, &lease)
+}
+
+pub(crate) fn enable_observed_writeback_locked(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    mapping: &Mapping,
+    lease: &store::WriterLease,
+) -> Result<WritebackReview, Error> {
+    store.require_writer_lease(lease)?;
     let enabled = store.writeback_enabled(source, mapping)?;
     let review = preview(store, catalog, source, &mapping.notebook_id)?;
     if enabled {
@@ -491,7 +502,7 @@ pub fn enable_observed_writeback(
             existing.push((entry.note_id, fingerprint(entry, change, latest.get(&entry.note_id))?));
         }
     }
-    store.enable_writeback_with_existing_locked(source, mapping, &existing, &lease)?;
+    store.enable_writeback_with_existing_locked(source, mapping, &existing, lease)?;
     Ok(review)
 }
 

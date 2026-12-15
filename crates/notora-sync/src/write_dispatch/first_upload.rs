@@ -204,6 +204,38 @@ impl WriteDispatchJob<'_> {
         }
     }
 
+    /// Merge remains bidirectional even if the initial preview has nothing to upload.
+    pub fn first_merge_locked(
+        &self,
+        plan: &FirstUpload,
+        copies: &[NoteId],
+        lease: &WriterLease,
+    ) -> Result<(), Error> {
+        if plan.creates.is_empty() && copies.is_empty() {
+            self.validate_first_plan(plan, lease)?;
+        } else {
+            self.first_upload_locked(plan, copies, lease)?;
+        }
+        writeback_review::enable_observed_writeback_locked(
+            self.store,
+            self.catalog,
+            self.source,
+            plan.mapping(),
+            lease,
+        )?;
+        Ok(())
+    }
+
+    fn validate_first_plan(&self, plan: &FirstUpload, lease: &WriterLease) -> Result<(), Error> {
+        self.store.require_writer_lease(lease)?;
+        self.store.require_activation(&plan.activation)?;
+        let inventory = SessionReader::new(self.session).inventory()?;
+        if &self.preview_first_upload(&inventory)? != plan {
+            return Err(writeback_review::Error::StaleReview.into());
+        }
+        Ok(())
+    }
+
     /// Never resume an uncertain submission. The fresh review must match before reusing a
     /// single unsubmitted operation for the exact same saved revision.
     pub fn first_upload_locked(
@@ -212,13 +244,8 @@ impl WriteDispatchJob<'_> {
         copies: &[NoteId],
         lease: &WriterLease,
     ) -> Result<(), Error> {
-        self.store.require_writer_lease(lease)?;
-        self.store.require_activation(&plan.activation)?;
         let selected = plan.selected(copies)?;
-        let inventory = SessionReader::new(self.session).inventory()?;
-        if &self.preview_first_upload(&inventory)? != plan {
-            return Err(writeback_review::Error::StaleReview.into());
-        }
+        self.validate_first_plan(plan, lease)?;
         let changes = writeback_review::stage_first_creates(
             self.store,
             self.catalog,

@@ -1225,7 +1225,14 @@ fn verified_build_evidence_is_bound_to_the_exact_authenticated_deployment() {
 
     let mut edits = manifest.clone();
     edits["deployments"][0]["scope"] = "version_checked_edits_and_multipart_create".into();
-    let parsed_edits = parse_deployments(Some(&edits.to_string()));
+    let profile = tempfile::tempdir().expect("独立设备配置");
+    let file = profile.path().join("local-verified-write-deployments.json");
+    fs::write(&file, edits.to_string()).expect("保存本机验收结果");
+    let parsed_edits = deployments::load_deployments(None, profile.path());
+    assert_eq!(parsed_edits.len(), 1);
+    assert!(deployments::load_deployments(Some("broken"), profile.path()).is_empty());
+    fs::write(&file, "broken").expect("模拟损坏的验收记录");
+    assert!(deployments::load_deployments(None, profile.path()).is_empty());
     let edit_grants = grants_for_deployments(source, session, &parsed_edits, read_release);
     assert_eq!(edit_grants.len(), 1);
     assert!(edit_grants[0].allows_edit());
@@ -2566,6 +2573,36 @@ fn path_tag_readback_mismatch_keeps_the_original_binding_until_verified() {
     );
     assert_eq!(fixture.binding().version, "2");
     assert_eq!(fixture.remote().submitted, 1);
+}
+
+#[test]
+fn saved_bound_edit_dispatches_once_without_manual_selection() {
+    let fixture = Fixture::enabled();
+    fixture.assert_edit_advanced(fixture.queued);
+    let bound = fixture.binding();
+    let mapping = fixture.store.mappings(&fixture.source).expect("已配置的映射").remove(0);
+    let body = "编辑器保存后自动上传";
+    fs::write(fixture.note_path(), body).expect("保存修改");
+    let capture = |event| {
+        capture_observed_in_mapping(
+            &fixture.store,
+            &fixture.catalog,
+            &fixture.source,
+            &mapping,
+            &[event],
+        )
+        .expect("观察本地保存")
+    };
+    let mut queued = capture(SavedObservation::Editor {
+        note_id: bound.note_id,
+        relative_path: bound.relative_path.clone(),
+        digest: blake3::hash(body.as_bytes()).to_hex().to_string(),
+    });
+    assert_eq!(queued.len(), 1);
+    fixture.assert_edit_advanced(queued.remove(0).operation.expect("自动排队"));
+    assert!(fixture.remote().html.contains(body));
+    assert!(capture(SavedObservation::Watcher(bound.relative_path)).is_empty());
+    assert_eq!(fixture.remote().submitted, 2);
 }
 
 #[test]

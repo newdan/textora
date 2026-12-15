@@ -174,28 +174,39 @@ impl NotoraSettingsView {
             rows.push(self.records_row(snapshot, first_sync));
         }
         if action != SETTINGS_ID {
-            let mode = if snapshot.has_enabled_writeback() {
-                "已启用写入"
-            } else if first_sync {
-                "日常同步仅下载"
+            let mode = if first_sync {
+                match self.sync_draft.first_choice.transfer(snapshot) {
+                    Some(FirstTransfer::Merge) => "双向同步",
+                    Some(FirstTransfer::Upload) => "仅本次上传",
+                    None => "仅下载",
+                }
+            } else if snapshot.has_enabled_writeback() {
+                "双向同步"
+            } else if snapshot
+                .mapping_writeback
+                .iter()
+                .any(|setting| setting.preference == WritebackPreference::Enabled)
+            {
+                "双向同步 · 上传暂不可用"
             } else {
-                "只读同步"
+                "仅下载"
             };
             rows.push(self.sync_button(SETTINGS_ID, "同步设置", mode, "设置", true));
         }
-        let summary =
-            if first_sync && self.sync_draft.first_transfer.is_some() && snapshot.preview.is_some()
-            {
-                ""
-            } else if first_sync {
-                snapshot.message.as_str()
-            } else if action != PULL_ID {
-                ""
-            } else if snapshot.has_enabled_writeback() {
-                "先发送已授权的本地变更，再下载群晖更新。"
-            } else {
-                "仅从群晖下载笔记和附件，不上传本地更改。"
-            };
+        let summary = if first_sync
+            && self.sync_draft.first_choice.transfer(snapshot).is_some()
+            && snapshot.preview.is_some()
+        {
+            ""
+        } else if first_sync {
+            snapshot.message.as_str()
+        } else if action != PULL_ID {
+            ""
+        } else if snapshot.has_enabled_writeback() {
+            "先发送已授权的本地变更，再下载群晖更新。"
+        } else {
+            "仅从群晖下载笔记和附件，不上传本地更改。"
+        };
         self.schema().section(&title, summary, rows)
     }
 
@@ -205,12 +216,25 @@ impl NotoraSettingsView {
         action: WidgetId,
         label: &str,
     ) -> Vec<FormRow> {
-        let (selected, description) = match self.sync_draft.first_transfer {
+        let (selected, description) = match self.sync_draft.first_choice.transfer(snapshot) {
             None => (FIRST_DOWNLOAD_ID, "从群晖下载，保留本地笔记。"),
             Some(FirstTransfer::Upload) => {
                 (FIRST_UPLOAD_ID, "只新增，不下载。完成后关闭自动同步。")
             }
-            Some(FirstTransfer::Merge) => (FIRST_MERGE_ID, "两端互补，同名笔记保留为独立副本。"),
+            Some(FirstTransfer::Merge) => {
+                let verified = snapshot.mapping_writeback.iter().any(|setting| {
+                    setting.can_create
+                        && snapshot.editable_notebooks.contains(&setting.mapping.notebook_id)
+                });
+                let description = if !verified {
+                    "本次合并会上传预览中的笔记。后续自动上传需通过写入验证。"
+                } else if snapshot.automatic {
+                    "合并后自动上传新建和修改的笔记。两端同时修改时保留冲突。"
+                } else {
+                    "合并后新建和修改会加入队列，点击「立即同步」后上传。"
+                };
+                (FIRST_MERGE_ID, description)
+            }
         };
         let mut rows = vec![self.schema().field(SettingsFieldSpec::segmented(
             "首次同步",
@@ -239,17 +263,13 @@ impl NotoraSettingsView {
             format!("下载 {downloads} 篇 · 上传 {uploads} 篇 · 同名 {} 篇", plan.conflicts().len());
         let explanation = format!("仅上传根目录无附件笔记，跳过 {} 篇。", plan.skipped_count());
         let confirm = if selected == FIRST_MERGE_ID { "确认合并" } else { "确认上传" };
-        if selected == FIRST_MERGE_ID && uploads == 0 && downloads > 0 {
-            rows.push(self.sync_button(PULL_ID, &totals, &explanation, "仅下载", true));
-        } else {
-            rows.push(self.sync_button(
-                CONFIRM_FIRST_ID,
-                &totals,
-                &explanation,
-                confirm,
-                uploads > 0,
-            ));
-        }
+        rows.push(self.sync_button(
+            CONFIRM_FIRST_ID,
+            &totals,
+            &explanation,
+            confirm,
+            selected == FIRST_MERGE_ID || uploads > 0,
+        ));
         for (title, reason) in plan.format_issues() {
             rows.push(self.sync_detail_row(&format!("仅本地 · {title}"), &reason.to_string()));
         }

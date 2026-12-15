@@ -4,6 +4,7 @@ mod conflict_write;
 pub use conflict_write::{ConflictWrite, enqueue_conflict_write};
 pub(crate) mod files;
 mod observed;
+pub(crate) use observed::enable_observed_writeback_locked;
 mod simplified_copy;
 
 pub use observed::{

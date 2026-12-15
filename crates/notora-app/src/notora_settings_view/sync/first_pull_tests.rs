@@ -5593,7 +5593,9 @@ fn desktop_first_upload_and_merge_require_preview_and_keep_same_titles_separate(
         desktop.control(ControlAction::Toggled { id: AUTOMATIC_ID, checked: true });
         let labels = desktop.overview_labels();
         assert!(labels.iter().any(|s| s == "双向合并"), "{labels:?}");
-        desktop.click(mode);
+        if mode == FIRST_UPLOAD_ID {
+            desktop.click(mode);
+        }
         desktop.click(PREVIEW_ID);
         let labels = desktop.overview_labels();
         assert!(labels.iter().any(|s| s.contains("上传 1 篇")), "{labels:?}");
@@ -5624,11 +5626,72 @@ fn desktop_first_upload_and_merge_require_preview_and_keep_same_titles_separate(
             replay.lock().expect("读取结果").created.as_ref().expect("已创建")["title"],
             "本地纪要"
         );
+        let store = Store::open(&workspace).expect("重开同步库");
+        let source = store.active_source().expect("连接").expect("已连接");
+        let mapping = &store.mappings(&source).expect("映射")[0];
+        assert_eq!(
+            store.writeback_enabled(&source, mapping).expect("日常模式"),
+            mode == FIRST_MERGE_ID
+        );
         if mode == FIRST_UPLOAD_ID {
             assert!(!view.automatic);
             let labels = desktop.overview_labels();
             assert!(!labels.iter().any(|label| label.contains("尚未完成首次同步")), "{labels:?}");
             assert_eq!(replay.lock().expect("检查下载").attachment_reads, 0);
         }
+    }
+}
+
+#[test]
+fn empty_workspace_defaults_to_merge_and_captures_new_saves_but_download_does_not() {
+    use notora_sync::writeback_review::{SavedObservation, capture_observed};
+    for download_only in [false, true] {
+        let replay = Mutex::new(DsmReplay { writable: true, ..Default::default() });
+        let dsm =
+            MockDsm::start_https(move |request| replay.lock().expect("回环请求").respond(request));
+        let client = Client::from_loopback_test_root(&dsm.url(), dsm.root_der()).expect("回环证书");
+        let directory = tempfile::tempdir().expect("测试工作区");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("初始化");
+        let catalog =
+            Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3")).expect("索引");
+        let profile = tempfile::tempdir().expect("独立设备目录");
+        let mut desktop = DesktopSetup::open(&workspace, profile.path(), Some(client));
+        desktop.connect(&dsm.url(), ACCOUNT, PASSWORD);
+        desktop.verify_code(OTP);
+        desktop.runtime.send(SyncAction::SelectNotebook(FIRST_NOTEBOOK.into()));
+        desktop.await_snapshot();
+        desktop.overview_labels();
+        if download_only {
+            desktop.click(FIRST_DOWNLOAD_ID);
+        }
+        desktop.click(PREVIEW_ID);
+        let labels = desktop.overview_labels();
+        if !download_only {
+            assert!(labels.iter().any(|s| s == "确认合并"), "{labels:?}");
+        }
+        desktop.click(if download_only { PULL_ID } else { CONFIRM_FIRST_ID });
+        let store = Store::open(&workspace).expect("重新打开工作区");
+        let source = store.active_source().expect("读取来源").expect("配置的来源");
+        assert!(store.mappings_reviewed(&source).expect("已确认首次同步"));
+        assert!(store.automatic(&source).expect("默认自动同步"));
+        let bound = store.baselines(&source).expect("拉取的笔记").remove(0);
+        let new_path = PathBuf::from("新笔记.md");
+        for path in [&new_path, &bound.relative_path] {
+            std::fs::write(workspace.root().join(path), "保存新正文").expect("模拟保存");
+        }
+        notora_core::scan::scan_workspace(&workspace, &catalog).expect("索引保存");
+        let observed =
+            [SavedObservation::Watcher(new_path), SavedObservation::Watcher(bound.relative_path)];
+        let captured = capture_observed(&store, &catalog, &source, &observed).expect("保存通知");
+        assert_eq!(captured.len(), if download_only { 0 } else { 2 });
+        assert!(captured.iter().all(|item| item.operation.is_ok()));
+        drop(desktop);
+        let offline = PathBuf::from("关闭应用后新增.md");
+        std::fs::write(workspace.root().join(&offline), "离线新增").expect("离线创建");
+        notora_core::scan::scan_workspace(&workspace, &catalog).expect("启动索引");
+        let _reopened = DesktopSetup::open(&workspace, profile.path(), None);
+        let queue = notora_sync::outbox::Outbox::open(&store).expect("读取队列");
+        let operations = queue.operations(&source).expect("启动后应补齐遗漏的保存");
+        assert_eq!(operations.len(), if download_only { 0 } else { 3 });
     }
 }

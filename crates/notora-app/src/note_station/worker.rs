@@ -431,6 +431,40 @@ impl Worker {
         }
     }
 
+    fn capture_startup_changes(
+        &self,
+        store: &Store,
+        activation: &SourceActivation,
+    ) -> Result<(), Failure> {
+        let source = &activation.source;
+        if self.view.write_review_required || !store.mappings_reviewed(source)? {
+            return Ok(());
+        }
+        let mappings = store.mappings(source)?;
+        let [mapping] = mappings.as_slice() else { return Ok(()) };
+        if !mapping.directory.as_os_str().is_empty() || !store.writeback_enabled(source, mapping)? {
+            return Ok(());
+        }
+        let catalog = Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
+        let observations = catalog
+            .active_notes()?
+            .into_iter()
+            .filter(|note| note.kind == DocumentKind::Markdown)
+            .map(|note| writeback_review::SavedObservation::Watcher(note.relative_path))
+            .collect::<Vec<_>>();
+        let queued = writeback_review::capture_observed_for_activation(
+            store,
+            &catalog,
+            activation,
+            mapping,
+            &observations,
+        )?;
+        for item in queued {
+            item.operation?;
+        }
+        Ok(())
+    }
+
     fn restore(&mut self, emit: &impl Fn(WorkerUpdate)) -> Result<(), Failure> {
         if !Store::exists(&self.workspace) {
             return Ok(());
@@ -443,12 +477,17 @@ impl Worker {
                 Ok(WriteReview::Verified)
             )
         });
+        let capture =
+            activation.as_ref().map(|active| self.capture_startup_changes(&store, active));
         self.store = Some(store);
         self.configured.clone_from(&activation);
         self.refresh()?;
         let Some(activation) = activation else { return Ok(()) };
         self.view.phase = SyncPhase::WaitingLogin;
-        self.view.message = "请登录以继续同步".to_owned();
+        self.view.message = match capture {
+            Some(Err(error)) => format!("启动时未能核对本地变更，请在同步中心查看预览。{error}"),
+            _ => "请登录以继续同步".to_owned(),
+        };
         emit(WorkerUpdate::View(self.view.clone()));
         if self.view.automatic && self.view.mappings_reviewed && !self.control.is_paused() {
             self.remember_interrupted_pull(
@@ -1995,8 +2034,8 @@ impl Worker {
             observe: self.write_observer.clone(),
         };
         if let Some((transfer, plan, copies)) = first {
-            write_job.first_upload_locked(plan, copies, &lease)?;
             if transfer == FirstTransfer::Upload {
+                write_job.first_upload_locked(plan, copies, &lease)?;
                 store.confirm_upload_only_locked(
                     source,
                     std::slice::from_ref(plan.mapping()),
@@ -2010,6 +2049,7 @@ impl Worker {
                 self.interrupted_pull = None;
                 return Ok(());
             }
+            write_job.first_merge_locked(plan, copies, &lease)?;
         }
         if first_sync {
             let expected =

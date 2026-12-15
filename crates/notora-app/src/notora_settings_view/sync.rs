@@ -6,9 +6,7 @@ use notora_core::NoteId;
 use notora_sync::engine::{Baseline, ConflictRemoteState, Disposition, Item, ItemState, Resource};
 use notora_sync::legacy_import::{LegacyPreview, ReviewReason};
 use notora_sync::store::{LegacyDecision, Mapping};
-#[cfg(test)]
-use notora_sync::synology::NotebookAccess;
-use notora_sync::synology::{Notebook, NotebookKind};
+use notora_sync::synology::{Notebook, NotebookAccess, NotebookKind};
 use notora_sync::write_settings::WritebackPreference;
 use notora_sync::writeback_lifecycle::{
     DeferredReason, DetachIntent, RecycleReviewEntry, RecycleReviewState,
@@ -77,9 +75,39 @@ pub(super) const NOTEBOOK_PICKER_ID: WidgetId = WidgetId(0x6e73_796e_0000_0013);
 const LEGACY_PATH_ID_START: u64 = 0x6e73_796e_0400_0000;
 const LEGACY_ID_START: u64 = 0x6e73_796e_0300_0000;
 
+#[derive(Clone, Copy, Default)]
+enum FirstSyncChoice {
+    #[default]
+    Automatic,
+    Download,
+    Transfer(FirstTransfer),
+}
+
+impl FirstSyncChoice {
+    fn transfer(self, snapshot: &SyncView) -> Option<FirstTransfer> {
+        match self {
+            Self::Transfer(transfer) => Some(transfer),
+            Self::Download => None,
+            Self::Automatic if snapshot.preview.is_some() => {
+                snapshot.first_upload.as_ref().map(|_| FirstTransfer::Merge)
+            }
+            Self::Automatic => {
+                let [mapping] = snapshot.mappings.as_slice() else { return None };
+                (mapping.directory.as_os_str().is_empty()
+                    && snapshot.notebooks.iter().any(|book| {
+                        book.object_id == mapping.notebook_id
+                            && book.kind == NotebookKind::Standard
+                            && book.access == NotebookAccess::ReadWrite
+                    }))
+                .then_some(FirstTransfer::Merge)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SyncDraft {
-    first_transfer: Option<FirstTransfer>,
+    first_choice: FirstSyncChoice,
     review: Option<review_navigation::ReviewPage>,
     password: Option<SensitiveText>,
     otp: Option<SensitiveText>,
@@ -1397,17 +1425,17 @@ impl NotoraSettingsView {
                 SyncAction::Disconnect
             }
             FIRST_DOWNLOAD_ID | FIRST_UPLOAD_ID | FIRST_MERGE_ID => {
-                self.sync_draft.first_transfer = match id {
-                    FIRST_UPLOAD_ID => Some(FirstTransfer::Upload),
-                    FIRST_MERGE_ID => Some(FirstTransfer::Merge),
-                    _ => None,
+                self.sync_draft.first_choice = match id {
+                    FIRST_UPLOAD_ID => FirstSyncChoice::Transfer(FirstTransfer::Upload),
+                    FIRST_MERGE_ID => FirstSyncChoice::Transfer(FirstTransfer::Merge),
+                    _ => FirstSyncChoice::Download,
                 };
                 self.clear_local_selection();
                 self.form_needs_layout = true;
                 return Some(SettingsOverlayAction::ViewChanged);
             }
             CONFIRM_FIRST_ID => {
-                let transfer = self.sync_draft.first_transfer?;
+                let transfer = self.sync_draft.first_choice.transfer(&self.input.sync)?;
                 let preview_id = self.input.sync.first_upload.as_ref()?.id;
                 let copies = self.sync_draft.selected_local_notes.iter().copied().collect();
                 self.clear_local_selection();

@@ -9,6 +9,18 @@ use notora_core::{DocumentIdentity, NoteEditorMetadata, NoteId, TagSummary};
 use super::NotoraRuntime;
 use super::metadata_mutation_note_id;
 
+fn observes_note_path(result: &notora_core::note_command::NoteCommandResult) -> bool {
+    use notora_core::{CreatedNoteAccess, DocumentKind, NoteCommandOutcome};
+    match result.outcome {
+        NoteCommandOutcome::Created => {
+            result.note.kind == DocumentKind::Markdown
+                && matches!(result.created_access, Some(CreatedNoteAccess::Unencrypted))
+        }
+        NoteCommandOutcome::Moved => result.previous_relative_path.is_some(),
+        NoteCommandOutcome::TitleUpdated => false,
+    }
+}
+
 impl NotoraRuntime {
     pub(super) fn apply_workspace_completion(&mut self, event: WorkspaceCompletionEnvelope) {
         let Some(workspace) = self.workspace_controller.active_workspace() else { return };
@@ -24,8 +36,7 @@ impl NotoraRuntime {
             },
             WorkspaceCompletion::NoteCommandCompleted { result, title_save } => {
                 self.synchronize_open_note_path(&result);
-                if result.outcome == notora_core::NoteCommandOutcome::Moved
-                    && result.previous_relative_path.is_some()
+                if observes_note_path(&result)
                     && self
                         .note_station
                         .view()
@@ -269,6 +280,28 @@ mod tests {
         WorkspaceCompletionEnvelope, WorkspaceEventScope, WorkspaceNoteRelocation,
     };
     use crate::runtime::tests::{app, install_registered_note};
+
+    #[test]
+    fn new_markdown_is_observed_without_waiting_for_a_file_notification() {
+        use notora_core::{
+            Catalog, ConfiguredCreateNoteRequest, CreateNoteStorage, DocumentKind, NoteCommand,
+            Workspace, execute_note_command,
+        };
+
+        let directory = tempfile::tempdir().expect("创建测试目录");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+        let catalog =
+            Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3")).expect("索引");
+        for kind in [DocumentKind::Markdown, DocumentKind::Text] {
+            let command = NoteCommand::CreateConfigured(ConfiguredCreateNoteRequest {
+                kind,
+                target_directory: None,
+                storage: CreateNoteStorage::Unencrypted,
+            });
+            let result = execute_note_command(&workspace, &catalog, command).expect("应用内新建");
+            assert_eq!(observes_note_path(&result), kind == DocumentKind::Markdown);
+        }
+    }
 
     #[test]
     fn watcher_completion_rechecks_the_workspace_scope_before_relocating_a_note() {

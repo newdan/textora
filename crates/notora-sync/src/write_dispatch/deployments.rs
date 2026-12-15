@@ -1,6 +1,7 @@
-//! Build-time release evidence for a verified NAS deployment and notebook.
+//! Build or device-local release evidence for a verified NAS deployment and notebook.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -10,6 +11,7 @@ use crate::synology::{Error, ReleaseEvidence, Session};
 
 pub(super) const FORMAT: u8 = 2;
 const FINGERPRINT_CONTEXT: &str = "Textora Notora Note Station write deployment v1";
+const LOCAL_MANIFEST: &str = "local-verified-write-deployments.json";
 const MANIFEST: Option<&str> = option_env!("NOTORA_VERIFIED_WRITE_DEPLOYMENTS");
 
 #[derive(Deserialize)]
@@ -39,7 +41,24 @@ enum VerifiedScope {
 
 pub(super) fn release_deployments() -> &'static [VerifiedDeployment] {
     static DEPLOYMENTS: OnceLock<Vec<VerifiedDeployment>> = OnceLock::new();
-    DEPLOYMENTS.get_or_init(|| parse_deployments(MANIFEST))
+    DEPLOYMENTS.get_or_init(|| {
+        let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) else {
+            return parse_deployments(MANIFEST);
+        };
+        load_deployments(MANIFEST, &home.join(".config/notora"))
+    })
+}
+
+pub(super) fn load_deployments(encoded: Option<&str>, profile: &Path) -> Vec<VerifiedDeployment> {
+    // An explicit build restriction always takes precedence, even if malformed.
+    if encoded.is_some() {
+        return parse_deployments(encoded);
+    }
+    let path = profile.join(LOCAL_MANIFEST);
+    if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Vec::new();
+    }
+    parse_deployments(std::fs::read_to_string(path).ok().as_deref())
 }
 
 pub(super) fn parse_deployments(encoded: Option<&str>) -> Vec<VerifiedDeployment> {
