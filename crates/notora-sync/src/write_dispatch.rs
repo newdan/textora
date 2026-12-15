@@ -325,6 +325,8 @@ pub enum Error {
     FirstUploadUnavailable,
     #[error("上传未全部完成，请检查同步记录后重新预览")]
     FirstUploadInterrupted,
+    #[error("已上传 {completed} 篇。「{title}」未发送，{reason}。请重新预览。")]
+    FirstUploadPending { completed: usize, title: String, reason: LocalPendingReason },
     #[error(transparent)]
     Store(#[from] store::Error),
     #[error(transparent)]

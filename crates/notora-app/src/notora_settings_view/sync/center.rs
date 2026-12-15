@@ -250,6 +250,9 @@ impl NotoraSettingsView {
                 uploads > 0,
             ));
         }
+        for (title, reason) in plan.format_issues() {
+            rows.push(self.sync_detail_row(&format!("仅本地 · {title}"), &reason.to_string()));
+        }
         for entry in plan.conflicts() {
             let id = self.add_result_action(None);
             self.sync_draft.local_selection_controls.insert(id, entry.note_id);

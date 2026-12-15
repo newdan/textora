@@ -227,3 +227,20 @@ fn refuses_to_copy_an_active_original_image_address_into_a_rebuilt_block() {
         Err(WritebackError::FormatOverlap(_))
     ));
 }
+
+#[test]
+fn first_upload_preserves_runs_of_spaces_in_paragraphs_and_emphasis() {
+    let markdown = "甲  乙   丙\n\n**丁  戊**\n";
+    let refs = BTreeMap::new();
+    let html = rebuild_html("", &project_html("", &refs), markdown, &refs).expect("保留连续空格");
+    let roundtrip = project_html(&html, &refs);
+    assert_eq!(roundtrip.markdown.trim_end(), markdown.trim_end());
+}
+
+#[test]
+fn first_upload_preserves_indented_code_and_inner_spaces() {
+    let markdown = "正文\n\n    alpha  beta\n\n    gamma\n\n结尾\n";
+    let refs = BTreeMap::new();
+    let html = rebuild_html("", &project_html("", &refs), markdown, &refs).expect("保留代码缩进");
+    assert!(html.contains("<pre><code>alpha  beta\n\ngamma\n</code></pre>"), "{html}");
+}

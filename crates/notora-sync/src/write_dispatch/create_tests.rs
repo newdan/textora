@@ -2015,3 +2015,72 @@ fn first_upload_never_persists_background_approval() {
     created.phase = Phase::Queued;
     assert!(!created.can_submit_in_epoch(state.approval_epoch));
 }
+
+#[test]
+fn first_upload_excludes_unconvertible_markdown_before_queueing_and_finishes_other_notes() {
+    let fixture = Fixture::first_upload_fixture();
+    let workspace = fixture.store.workspace();
+    fs::write(workspace.root().join("blocked.md"), "<script>alert(1)</script>\n")
+        .expect("写入无法安全转换的本地笔记");
+    scan_workspace(workspace, &fixture.catalog).expect("索引笔记");
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
+    let plan = job.preview_first_upload(&inventory).expect("预览");
+    assert_eq!(plan.upload_count(), 1);
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    job.first_upload_locked(&plan, &[], &lease).expect("完成其余笔记");
+    assert_eq!(fixture.remote().creations, 1);
+    assert_eq!(fixture.operations(job.store).len(), 2);
+}
+
+#[test]
+fn first_upload_recovers_the_same_preparing_revision_after_preview_without_replaying_the_queue() {
+    let fixture = Fixture::first_upload_fixture();
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let reader = SessionReader::new(job.session);
+    let inventory = reader.inventory().expect("读取远端");
+    let review = preview(job.store, job.catalog, job.source, NOTEBOOK).expect("旧版预览");
+    let note = review.entries().iter().find(|entry| entry.title == "upload").expect("本地笔记");
+    let queue = Outbox::open(job.store).expect("队列");
+    let mut changes = crate::writeback_review::stage_first_creates(
+        job.store,
+        job.catalog,
+        job.source,
+        &review,
+        &[note.note_id],
+    )
+    .expect("待发修订");
+    let (id, change) = changes.pop().expect("一篇笔记");
+    let pending = queue
+        .enqueue_approved(
+            job.source,
+            id,
+            change,
+            Some(crate::outbox::MappingApproval::FirstCreate(review.mapping())),
+            None,
+        )
+        .expect("旧版入队");
+    queue
+        .claim_matching(job.source, |op| op.id == pending.id)
+        .expect("旧版停在转换前")
+        .expect("已领取");
+    let plan = job.preview_first_upload(&inventory).expect("重新预览");
+    assert_eq!(plan.upload_count(), 1);
+    assert!(plan.conflicts().is_empty());
+    assert_eq!(fixture.remote().create_requests, 0);
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    job.first_upload_locked(&plan, &[], &lease).expect("确认后继续同一操作");
+    fixture.assert_queued(job.store, fixture.queued);
+    assert_eq!(fixture.remote().create_requests, 1);
+    let operations = fixture.operations(job.store);
+    assert_eq!(operations.len(), 2);
+    assert!(
+        operations
+            .iter()
+            .any(|op| op.id == pending.id && matches!(op.phase, Phase::Confirmed { .. }))
+    );
+    assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
+    assert_eq!(fixture.remote().create_requests, 1);
+}

@@ -5581,6 +5581,8 @@ fn desktop_first_upload_and_merge_require_preview_and_keep_same_titles_separate(
             std::fs::write(workspace.root().join(format!("{title}.md")), LOCAL_TEXT)
                 .expect("本地笔记");
         }
+        std::fs::write(workspace.root().join("格式示例.md"), "<script>demo()</script>\n")
+            .expect("不可安全转换的笔记");
         notora_core::scan::scan_workspace(&workspace, &catalog).expect("扫描笔记");
         let mut desktop =
             DesktopSetup::open(&workspace, &directory.path().join("profile"), Some(client));
@@ -5596,6 +5598,7 @@ fn desktop_first_upload_and_merge_require_preview_and_keep_same_titles_separate(
         let labels = desktop.overview_labels();
         assert!(labels.iter().any(|s| s.contains("上传 1 篇")), "{labels:?}");
         assert!(labels.iter().any(|s| s.contains("同名 1 篇")), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("仅本地 · 格式示例")), "{labels:?}");
         assert!(replay.lock().expect("读取预览").created.is_none());
         let switch =
             *desktop.settings.sync_draft.local_selection_controls.keys().next().expect("同名开关");

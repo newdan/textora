@@ -674,6 +674,10 @@ pub(crate) fn copy_attachment_intents(
         .collect()
 }
 
+pub(crate) fn plain_create_html(markdown: &str) -> Result<String, WritebackError> {
+    rebuild_html("", &Projection::default(), markdown, &BTreeMap::new())
+}
+
 /// Builds a candidate for a new note from the approved, immutable local save.
 pub fn prepare_create(
     store: &Store,
@@ -685,7 +689,7 @@ pub fn prepare_create(
         return Err(Error::UnverifiedAttachment);
     }
     let markdown = load_text(store, &change.revision.markdown_digest)?;
-    let html = rebuild_html("", &Projection::default(), &markdown, &BTreeMap::new())?;
+    let html = plain_create_html(&markdown)?;
     let request = write_contract::create(&change.notebook_id, &change.revision.title, &html)?;
     Ok(PreparedSubmission {
         request,

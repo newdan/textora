@@ -18,6 +18,7 @@ use style::{InlineBuffer, InlineStyle, escape_text};
 
 pub const CONVERTER_VERSION: u32 = 1;
 
+const PRESERVED_SPACES_STYLE: &str = "white-space: pre-wrap";
 const MAX_RENDER_DEPTH: usize = 64;
 const MAX_ORDERED_LIST_NUMBER: u32 = 999_999_999;
 const MIN_CODE_FENCE_LENGTH: usize = 3;
@@ -309,6 +310,19 @@ impl Renderer<'_> {
             return;
         }
         let Some(element) = ElementRef::wrap(node) else { return };
+        if element.value().name() == "span"
+            && element
+                .attr("style")
+                .is_some_and(|css| css.trim_end_matches([';', ' ']) == PRESERVED_SPACES_STYLE)
+            && element.value().attrs().count() == 1
+            && element.child_elements().next().is_none()
+            && let Some(spaces) = element.text().next()
+            && spaces.bytes().all(|byte| byte == b' ')
+            && element.children().count() == 1
+        {
+            buffer.atom(spaces.to_owned(), inherited);
+            return;
+        }
         let Some(style) = self.formatting(element, inherited, depth) else { return };
         match element.value().name() {
             "br" => buffer.line_break(),

@@ -302,6 +302,16 @@ impl Operation {
         uploads.next().is_none().then_some(upload)
     }
 
+    pub(crate) fn is_preparing_first_create(&self, mapping: &Mapping) -> bool {
+        self.phase == Phase::Preparing
+            && self.reviewed_epoch.is_none()
+            && self.matches_create_mapping(mapping)
+            && self.change.base.is_none()
+            && self.change.revision.attachments.is_empty()
+            && self.uploaded_attachments.is_empty()
+            && self.confirmed_atomic_uploads.is_empty()
+    }
+
     /// Only an unsent operation approved in the active recovery epoch may start a write.
     pub fn can_submit_in_epoch(&self, approval_epoch: Uuid) -> bool {
         self.is_unsent() && self.reviewed_epoch == Some(approval_epoch)

@@ -99,6 +99,13 @@ impl ReviewEntry {
                 && change.format_limitations == 0)
     }
 
+    pub(crate) fn matches_plain_create(&self, operation: &Operation) -> bool {
+        self.note_id == operation.note_id
+            && self.title == operation.change.revision.title
+            && self.is_plain_create()
+            && matches!(&self.state, ReviewState::Changed(change) if change.markdown_digest == operation.change.revision.markdown_digest)
+    }
+
     pub fn can_save_as_new_note(&self) -> bool {
         self.copy_change().is_some()
     }
@@ -232,6 +239,16 @@ pub fn preview(
     source: &Source,
     notebook_id: &str,
 ) -> Result<WritebackReview, Error> {
+    preview_with_saved_text(store, catalog, source, notebook_id, |_, _| {})
+}
+
+pub(crate) fn preview_with_saved_text(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    notebook_id: &str,
+    mut inspect: impl FnMut(&ReviewEntry, &str),
+) -> Result<WritebackReview, Error> {
     store.require_active(source)?;
     let approval_epoch = store.writeback_state(source)?.map(|state| state.approval_epoch);
     let mapping = resolve_mapping(store, source, notebook_id)?;
@@ -245,6 +262,9 @@ pub fn preview(
         .filter(|note| is_mapped_note(&mapping, &note.relative_path))
     {
         let inspected = inspector.inspect(note)?;
+        if let Some(markdown) = &inspected.markdown {
+            inspect(&inspected.entry, markdown);
+        }
         if inspector.copy_requires_attachments(&inspected) {
             copies_with_attachments.insert(inspected.entry.note_id);
         }

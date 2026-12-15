@@ -7,7 +7,7 @@ use pulldown_cmark::{
     TextMergeStream,
 };
 
-use super::super::{UrlKind, external_url};
+use super::super::{PRESERVED_SPACES_STYLE, UrlKind, external_url};
 use super::{NOTE_STATION_IMAGE_PLACEHOLDER, SourceDocument, WritebackError, reusable_image};
 
 pub(super) struct MarkdownBlock<'a> {
@@ -25,16 +25,27 @@ pub(super) fn markdown_blocks(markdown: &str) -> Result<Vec<MarkdownBlock<'_>>, 
     let mut start = 0;
     for (event, range) in parser.into_offset_iter() {
         match event {
-            Event::Start(_) => {
+            Event::Start(tag) => {
                 if depth == 0 {
-                    start = range.start;
+                    // The parser excludes the first line's indentation from the code block range.
+                    start = if matches!(tag, Tag::CodeBlock(CodeBlockKind::Indented)) {
+                        markdown[..range.start].rfind(['\n', '\r']).map_or(0, |offset| offset + 1)
+                    } else {
+                        range.start
+                    };
                 }
                 depth += 1;
             }
-            Event::End(_) => {
+            Event::End(tag) => {
                 depth = depth.checked_sub(1).ok_or(WritebackError::UnsupportedMarkdown)?;
                 if depth == 0 {
-                    blocks.push(markdown_block(markdown, start..range.end));
+                    let range = start..range.end;
+                    let block = if tag == TagEnd::CodeBlock {
+                        MarkdownBlock { text: &markdown[range.clone()], range }
+                    } else {
+                        markdown_block(markdown, range)
+                    };
+                    blocks.push(block);
                 }
             }
             Event::Rule if depth == 0 => blocks.push(markdown_block(markdown, range)),
@@ -85,8 +96,18 @@ impl HtmlWriter<'_, '_> {
             Parser::new_ext(markdown, markdown_options()),
             self.source.file_links,
         );
+        let mut in_code_block = false;
         while let Some(event) = events.next() {
             match event {
+                Event::Start(tag @ Tag::CodeBlock(_)) => {
+                    in_code_block = true;
+                    self.start(tag)?;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    in_code_block = false;
+                    self.end(TagEnd::CodeBlock)?;
+                }
+                Event::Text(text) if !in_code_block => escape_prose(self.html, &text),
                 Event::Start(Tag::Image { dest_url, title, .. }) => {
                     let alt = image_alt(&mut events)?;
                     self.image(&dest_url, &alt, &title)?;
@@ -263,6 +284,17 @@ fn optional_title(html: &mut String, title: &str) {
     if !title.is_empty() {
         attribute(html, "title", title);
     }
+}
+
+fn escape_prose(html: &mut String, mut text: &str) {
+    while let Some(start) = text.find("  ") {
+        escape_html(html, &text[..start]);
+        let remaining = &text[start..];
+        text = remaining.trim_start_matches(' ');
+        let spaces = &remaining[..remaining.len() - text.len()];
+        let _ = write!(html, r#"<span style="{PRESERVED_SPACES_STYLE}">{spaces}</span>"#);
+    }
+    escape_html(html, text);
 }
 
 fn escape_html(html: &mut String, text: &str) {
