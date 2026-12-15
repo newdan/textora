@@ -14,7 +14,7 @@ use crate::send_engine::Submission;
 use crate::store::Source;
 use crate::write_dispatch::WriteGrant;
 
-use super::super::write_contract::{CandidateRequest, TAG_FIELD, valid_revision};
+use super::super::write_contract::{CandidateRequest, MTIME_FIELD, TAG_FIELD, valid_revision};
 use super::super::{Call, Error, ErrorKind, decode_envelope, decode_json, parse_server};
 use super::{NOTE_API, Session, SidFormat};
 
@@ -47,6 +47,7 @@ const EDIT_FIELDS: &[&str] = &[
     "content",
     "attachment",
     TAG_FIELD,
+    MTIME_FIELD,
 ];
 
 pub(crate) struct WriteAttachment {
@@ -573,7 +574,11 @@ fn check_create_candidate(
         || candidate.version() != NOTE_WRITE_VERSION
         || candidate.files().len() != file_count
         || !valid_attachments
-        || fields.len() != CREATE_FIELD_COUNT + usize::from(file_count > 0)
+        || !valid_modification_time(fields)
+        || fields.len()
+            != CREATE_FIELD_COUNT
+                + usize::from(file_count > 0)
+                + usize::from(fields.contains_key(MTIME_FIELD))
         || fields.get("parent_id").and_then(Value::as_str) != Some(notebook_id)
         || !fields.get("title").is_some_and(Value::is_string)
         || !fields.get("content").is_some_and(Value::is_string)
@@ -610,10 +615,15 @@ fn request_base_path(server: &Url) -> &str {
     server.path().strip_suffix('/').unwrap_or(server.path())
 }
 
+fn valid_modification_time(fields: &serde_json::Map<String, Value>) -> bool {
+    fields.get(MTIME_FIELD).is_none_or(|value| value.as_u64().is_some_and(|seconds| seconds > 0))
+}
+
 fn check_edit_candidate(candidate: &CandidateRequest<'_>, file_count: usize) -> Result<(), Error> {
     let fields = candidate.parameters();
     let has_attachments = !candidate.files().is_empty();
     if !has_conditional_identity(candidate)
+        || !valid_modification_time(fields)
         || fields.keys().any(|key| !EDIT_FIELDS.contains(&key.as_str()))
         || !(fields.contains_key("title")
             || fields.contains_key("content")

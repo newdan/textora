@@ -149,6 +149,7 @@ pub struct ReviewedChange {
     pub format_limitations: usize,
     pub attachments: Vec<ReviewedAttachment>,
     markdown_digest: String,
+    modified_seconds: Option<u64>,
     title_revision: u64,
     baseline_digest: Option<String>,
     remote: Option<RemoteRevision>,
@@ -377,9 +378,10 @@ enum SelectionOrigin {
     ObservedSave,
 }
 
-struct StagedSave {
-    note_id: NoteId,
-    change: Change,
+pub(crate) struct StagedSave {
+    pub(crate) note_id: NoteId,
+    pub(crate) change: Change,
+    pub(crate) modified_seconds: Option<u64>,
     edit_path: Option<PathBuf>,
 }
 
@@ -394,7 +396,7 @@ fn queue_changes(
 ) -> Vec<QueuedSelection> {
     changes
         .into_iter()
-        .filter_map(|StagedSave { note_id, change, edit_path }| {
+        .filter_map(|StagedSave { note_id, change, edit_path, modified_seconds }| {
             let previous = latest.get(&note_id);
             let needs_create_review = change.kind == ChangeKind::Create
                 && previous.is_some_and(|previous| {
@@ -429,7 +431,14 @@ fn queue_changes(
                     SelectionOrigin::ObservedSave => outbox::MappingApproval::Observed(mapping),
                 };
                 outbox
-                    .enqueue_approved(source, note_id, change, Some(approval), edit_path)
+                    .enqueue_approved(
+                        source,
+                        note_id,
+                        change,
+                        Some(approval),
+                        edit_path,
+                        modified_seconds,
+                    )
                     .map(|queued| queued.id)
             });
             if matches!(origin, SelectionOrigin::ObservedSave)
@@ -479,7 +488,7 @@ pub(crate) fn stage_first_creates(
     source: &Source,
     review: &WritebackReview,
     selected: &[NoteId],
-) -> Result<Vec<(NoteId, Change)>, Error> {
+) -> Result<Vec<StagedSave>, Error> {
     let inspector = Inspector::for_explicit_review(
         store,
         catalog,
@@ -493,8 +502,7 @@ pub(crate) fn stage_first_creates(
             if !entry.is_plain_create() {
                 return Err(Error::InvalidSelection(entry.note_id));
             }
-            let saved = inspector.stage_reviewed_change(entry)?;
-            Ok((saved.note_id, saved.change))
+            inspector.stage_reviewed_change(entry)
         })
         .collect()
 }
@@ -626,15 +634,16 @@ impl<'a> Inspector<'a> {
         if metadata.encryption == NoteEncryption::Encrypted {
             return skipped(SkipReason::Encrypted);
         }
-        let markdown = match files::read_markdown(self.store.workspace(), &note.relative_path) {
-            Ok(markdown) => markdown,
-            Err(reason) => return skipped(reason),
-        };
+        let snapshot =
+            match files::read_markdown_snapshot(self.store.workspace(), &note.relative_path) {
+                Ok(snapshot) => snapshot,
+                Err(reason) => return skipped(reason),
+            };
         if let Some(approval) = copy_reapproval {
             return self.inspect_copy_reapproval(
                 &note,
                 metadata.title_revision,
-                markdown,
+                snapshot,
                 approval,
             );
         }
@@ -649,7 +658,7 @@ impl<'a> Inspector<'a> {
             baseline,
             &restored,
             metadata.title_revision,
-            markdown,
+            snapshot,
         )
     }
 
@@ -657,9 +666,10 @@ impl<'a> Inspector<'a> {
         &self,
         note: &CatalogNote,
         title_revision: u64,
-        markdown: String,
+        snapshot: files::MarkdownSnapshot,
         approval: &CopyApproval<Box<Operation>>,
     ) -> Result<InspectedNote, Error> {
+        let files::MarkdownSnapshot { markdown, modified_at } = snapshot;
         let copy =
             ConflictCopy { note_id: note.note_id, relative_path: note.relative_path.clone() };
         let changed = || {
@@ -681,8 +691,9 @@ impl<'a> Inspector<'a> {
             Err(ConflictCopyError::LocalChanged) => return changed(),
             Err(error) => return Err(error.into()),
         };
+        let digest = blake3::hash(markdown.as_bytes());
         if matches!(approval, CopyApproval::Expired(operation) if revision.saved != operation.change.revision)
-            || blake3::hash(markdown.as_bytes()).to_hex().as_str() != revision.saved.markdown_digest
+            || digest.to_hex().as_str() != revision.saved.markdown_digest
         {
             return changed();
         }
@@ -694,6 +705,7 @@ impl<'a> Inspector<'a> {
             kind: ReviewChange::Create,
             format_limitations: 0,
             attachments,
+            modified_seconds: revision_modified_seconds(note, digest, modified_at),
             markdown_digest: revision.saved.markdown_digest,
             title_revision,
             baseline_digest: None,
@@ -763,6 +775,7 @@ impl<'a> Inspector<'a> {
             .map(|_| expected.relative_path.clone());
         Ok(StagedSave {
             note_id: expected.note_id,
+            modified_seconds: change.modified_seconds,
             edit_path,
             change: Change {
                 kind: change.kind.into(),
@@ -870,6 +883,18 @@ fn moved_within_workspace(mapped: &Path, baseline: &Baseline, path: &Path) -> bo
     mapped.as_os_str().is_empty() && baseline.relative_path.parent() != path.parent()
 }
 
+fn revision_modified_seconds(
+    note: &CatalogNote,
+    digest: blake3::Hash,
+    file_modified_at: Option<std::time::SystemTime>,
+) -> Option<u64> {
+    // External edits can reach review before the workspace scanner updates the catalog.
+    let modified =
+        if note.content_hash == digest.as_bytes() { note.modified_at } else { file_modified_at? };
+    let seconds = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    (seconds > 0).then_some(seconds)
+}
+
 fn classify(
     store: &Store,
     mapped_directory: &Path,
@@ -877,9 +902,11 @@ fn classify(
     baseline: Option<&Baseline>,
     restored: &[Resource],
     title_revision: u64,
-    markdown: String,
+    snapshot: files::MarkdownSnapshot,
 ) -> Result<InspectedNote, Error> {
-    let markdown_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
+    let files::MarkdownSnapshot { markdown, modified_at } = snapshot;
+    let digest = blake3::hash(markdown.as_bytes());
+    let markdown_digest = digest.to_hex().to_string();
     let markdown_changed =
         baseline.is_none_or(|baseline| baseline.expected_local_markdown() != markdown_digest);
     let attachments = match files::inspect_attachments(
@@ -929,6 +956,7 @@ fn classify(
         kind,
         format_limitations: baseline.map_or(0, |baseline| baseline.format_limitations),
         attachments,
+        modified_seconds: revision_modified_seconds(&note, digest, modified_at),
         markdown_digest,
         title_revision,
         baseline_digest,

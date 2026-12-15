@@ -69,6 +69,7 @@ struct Remote {
     can_write: bool,
     lose_reply: bool,
     submitted: usize,
+    submitted_mtime: Option<u64>,
     encrypt_during_get: Option<PathBuf>,
     attachments: Vec<RemoteAttachment>,
     reject_attachment_write: bool,
@@ -156,6 +157,7 @@ impl Remote {
                 assert_eq!(fields["check_conflict"], "true");
                 assert_eq!(fields["object_id"], json!(OBJECT).to_string());
                 self.submitted += 1;
+                self.submitted_mtime = fields.get("mtime").and_then(|seconds| seconds.parse().ok());
                 if !self.can_write
                     || (fields.contains_key("parent_id") && !self.destination_writable)
                 {
@@ -568,6 +570,7 @@ impl Fixture {
             can_write: true,
             lose_reply: false,
             submitted: 0,
+            submitted_mtime: None,
             encrypt_during_get: None,
             attachments,
             reject_attachment_write: false,
@@ -2563,4 +2566,23 @@ fn path_tag_readback_mismatch_keeps_the_original_binding_until_verified() {
     );
     assert_eq!(fixture.binding().version, "2");
     assert_eq!(fixture.remote().submitted, 1);
+}
+
+#[test]
+fn edit_before_catalog_rescan_uses_the_saved_file_modification_time() {
+    use std::time::{Duration, UNIX_EPOCH};
+    const SAVED_SECONDS: u64 = 1_650_000_123;
+    let fixture = Fixture::enabled();
+    fixture.assert_edit_advanced(fixture.queued);
+    let path = fixture.note_path();
+    fs::write(&path, "上次离线保存的内容").expect("模拟尚未索引的外部编辑");
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("打开笔记")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(SAVED_SECONDS))
+        .expect("保留原保存时间");
+    let edit = fixture.approve_note(fixture.binding().note_id);
+    fixture.assert_edit_advanced(edit);
+    assert_eq!(fixture.remote().submitted_mtime, Some(SAVED_SECONDS));
 }

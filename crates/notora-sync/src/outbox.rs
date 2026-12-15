@@ -244,6 +244,9 @@ pub struct Operation {
     pub recycle_approval: Option<RecycleApproval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reviewed_epoch: Option<Uuid>,
+    /// Unix seconds of the approved local revision. Legacy queue entries have no timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) modified_seconds: Option<u64>,
 }
 
 impl Operation {
@@ -458,6 +461,7 @@ impl<'a> Outbox<'a> {
             move_approval: Some(approval),
             recycle_approval: None,
             reviewed_epoch,
+            modified_seconds: None,
         };
         archive_move_predecessors(&journal, &operation)?;
         if replacing.is_some() {
@@ -476,7 +480,14 @@ impl<'a> Outbox<'a> {
         change: Change,
         mapping: &Mapping,
     ) -> Result<Operation, Error> {
-        self.enqueue_approved(source, note_id, change, Some(MappingApproval::Review(mapping)), None)
+        self.enqueue_approved(
+            source,
+            note_id,
+            change,
+            Some(MappingApproval::Review(mapping)),
+            None,
+            None,
+        )
     }
 
     pub(crate) fn enqueue_observed_for_mapping(
@@ -492,6 +503,7 @@ impl<'a> Outbox<'a> {
             change,
             Some(MappingApproval::Observed(mapping)),
             None,
+            None,
         )
     }
 
@@ -502,7 +514,7 @@ impl<'a> Outbox<'a> {
         note_id: NoteId,
         change: Change,
     ) -> Result<Operation, Error> {
-        self.enqueue_approved(source, note_id, change, None, None)
+        self.enqueue_approved(source, note_id, change, None, None, None)
     }
 
     pub(crate) fn enqueue_approved(
@@ -512,6 +524,7 @@ impl<'a> Outbox<'a> {
         mut change: Change,
         approval: Option<MappingApproval<'_>>,
         edit_path: Option<PathBuf>,
+        modified_seconds: Option<u64>,
     ) -> Result<Operation, Error> {
         change.validate()?;
         if let Some(path) = &edit_path
@@ -553,6 +566,7 @@ impl<'a> Outbox<'a> {
             )?
         {
             refreshed.edit_path = edit_path;
+            refreshed.modified_seconds = modified_seconds;
             return journal.update_and_commit(refreshed);
         }
         if let Some(latest) = &mut latest {
@@ -560,6 +574,7 @@ impl<'a> Outbox<'a> {
             if transition::can_merge(latest, &change, create_directory.as_deref()) {
                 transition::merge(latest, change, create_directory);
                 latest.edit_path = edit_path;
+                latest.modified_seconds = modified_seconds;
                 latest.reviewed_epoch = reviewed_epoch;
                 return journal.update_and_commit(latest.clone());
             }
@@ -576,6 +591,7 @@ impl<'a> Outbox<'a> {
             move_approval: None,
             recycle_approval: None,
             reviewed_epoch,
+            modified_seconds,
         };
         journal.insert(&operation)?;
         journal.commit()?;
@@ -633,6 +649,7 @@ impl<'a> Outbox<'a> {
             move_approval: None,
             recycle_approval: None,
             reviewed_epoch: creation.reviewed_epoch,
+            modified_seconds: creation.modified_seconds,
         };
         Journal::insert_in(transaction, &source_id, &edit)
     }

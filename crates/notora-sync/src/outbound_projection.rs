@@ -165,7 +165,8 @@ fn prepare_bound_edit_with_tags<'a>(
         NoteEdit { title: title_update, html: content, parent_id: None },
         &uploads.parts(),
         tags,
-    )?;
+    )?
+    .with_modification_time(operation.modified_seconds);
     let remote_body = content.unwrap_or(&original.html);
     let expected = ExpectedReadBack {
         notebook_id: baseline.notebook_id.clone(),
@@ -690,7 +691,8 @@ pub fn prepare_create(
     }
     let markdown = load_text(store, &change.revision.markdown_digest)?;
     let html = plain_create_html(&markdown)?;
-    let request = write_contract::create(&change.notebook_id, &change.revision.title, &html)?;
+    let request = write_contract::create(&change.notebook_id, &change.revision.title, &html)?
+        .with_modification_time(operation.modified_seconds);
     Ok(PreparedSubmission {
         request,
         expected: expected_create(operation, &html),
@@ -733,7 +735,8 @@ pub fn prepare_multipart_create<'a>(
         &change.revision.title,
         &html,
         &uploads.parts(),
-    )?;
+    )?
+    .with_modification_time(operation.modified_seconds);
     Ok(PreparedSubmission {
         request,
         expected: expected_create(operation, &html),

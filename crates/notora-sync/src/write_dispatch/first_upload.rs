@@ -40,21 +40,23 @@ impl FirstUpload {
     fn operation_for(
         &self,
         queue: &Outbox<'_>,
-        note_id: NoteId,
-        change: crate::outbox::Change,
+        saved: writeback_review::StagedSave,
     ) -> Result<Operation, Error> {
-        if let Some(previous) = self.preparing.get(&note_id) {
-            if previous.change != change {
+        if let Some(previous) = self.preparing.get(&saved.note_id) {
+            if previous.change != saved.change {
                 return Err(writeback_review::Error::StaleReview.into());
             }
-            return Ok(previous.clone());
+            let mut resumed = previous.clone();
+            resumed.modified_seconds = resumed.modified_seconds.or(saved.modified_seconds);
+            return Ok(resumed);
         }
         Ok(queue.enqueue_approved(
             &self.activation.source,
-            note_id,
-            change,
+            saved.note_id,
+            saved.change,
             Some(MappingApproval::FirstCreate(self.mapping())),
             None,
+            saved.modified_seconds,
         )?)
     }
 
@@ -232,11 +234,11 @@ impl WriteDispatchJob<'_> {
             grant: &grant,
             access: MappingAccess::Writable,
         }];
-        for (completed, (note_id, change)) in changes.into_iter().enumerate() {
+        for (completed, saved) in changes.into_iter().enumerate() {
             if self.control.is_paused() {
                 return Err(Error::FirstUploadInterrupted);
             }
-            let operation = plan.operation_for(&queue, note_id, change)?;
+            let operation = plan.operation_for(&queue, saved)?;
             let dispatch = WriteDispatch {
                 store: self.store,
                 catalog: self.catalog,

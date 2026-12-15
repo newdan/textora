@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 const NOTE_API: &str = "SYNO.NoteStation.Note";
 const NOTE_WRITE_VERSION: u16 = 3;
+pub(crate) const MTIME_FIELD: &str = "mtime";
 pub(crate) const TAG_FIELD: &str = "tag";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -79,6 +80,13 @@ impl<'a> CandidateRequest<'a> {
 
     pub fn parameters(&self) -> &Map<String, Value> {
         &self.parameters
+    }
+
+    pub(crate) fn with_modification_time(mut self, seconds: Option<u64>) -> Self {
+        if let Some(seconds) = seconds {
+            self.parameters.insert(MTIME_FIELD.into(), json!(seconds));
+        }
+        self
     }
 
     pub fn files(&self) -> &[UploadPart<'a>] {

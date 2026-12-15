@@ -28,6 +28,18 @@ impl ReviewedAttachment {
 }
 
 pub(crate) fn read_markdown(workspace: &Workspace, relative: &Path) -> Result<String, SkipReason> {
+    Ok(read_markdown_snapshot(workspace, relative)?.markdown)
+}
+
+pub(super) struct MarkdownSnapshot {
+    pub markdown: String,
+    pub modified_at: Option<std::time::SystemTime>,
+}
+
+pub(super) fn read_markdown_snapshot(
+    workspace: &Workspace,
+    relative: &Path,
+) -> Result<MarkdownSnapshot, SkipReason> {
     let (mut file, before) = open_workspace_file(workspace, relative)?;
     if before.len() > MAX_REVIEW_MARKDOWN_BYTES {
         return Err(SkipReason::TooLarge);
@@ -42,7 +54,8 @@ pub(crate) fn read_markdown(workspace: &Workspace, relative: &Path) -> Result<St
     }
     verify_snapshot(workspace, relative, &file, &before, bytes.len() as u64)?;
     ensure_unencrypted(&bytes)?;
-    String::from_utf8(bytes).map_err(|_| SkipReason::UnreadableFile)
+    let markdown = String::from_utf8(bytes).map_err(|_| SkipReason::UnreadableFile)?;
+    Ok(MarkdownSnapshot { markdown, modified_at: before.modified().ok() })
 }
 
 pub(super) fn inspect_attachments(

@@ -121,6 +121,7 @@ impl Remote {
                     "object_id": object, "parent_id": NOTEBOOK, "ver": 1,
                     "title": serde_json::from_str::<Value>(&fields["title"]).expect("读取标题"),
                     "content": serde_json::from_str::<Value>(&fields["content"]).expect("读取正文"),
+                    "mtime": fields.get("mtime").and_then(|value|value.parse::<u64>().ok()),
                     "attachment": attachments,
                     "tag": ["普通标签"],
                 }));
@@ -168,6 +169,8 @@ impl Remote {
                     assert_eq!(fields["ver"], self.notes[0]["ver"].to_string());
                     assert!(!fields.contains_key("content") && !fields.contains_key("title"));
                     assert!(!fields.contains_key("attachment"));
+                    self.notes[0]["mtime"] =
+                        json!(fields.get("mtime").and_then(|value| value.parse::<u64>().ok()));
                     self.notes[0]["tag"] = serde_json::from_str(tags).expect("读取标签");
                     self.notes[0]["ver"] =
                         json!(self.notes[0]["ver"].as_u64().expect("数字版本") + 1);
@@ -1881,13 +1884,24 @@ fn returning_a_note_before_sync_withdraws_the_unsent_directory_change() {
     assert_eq!(fixture.remote().notes[0]["tag"], json!(["普通标签"]));
 }
 
+const HISTORICAL_SECONDS: u64 = 1_600_123_456;
+
 impl Fixture {
     fn first_upload_fixture() -> Self {
         let fixture = Self::in_directory(SAVED_BODY, "", "pending.md");
         let mapping = &fixture.store.mappings(&fixture.source).expect("读取映射")[0];
         fixture.store.set_writeback_enabled(&fixture.source, mapping, false).expect("关闭日常写回");
         let workspace = fixture.store.workspace();
-        fs::write(workspace.root().join("upload.md"), SAVED_BODY).expect("写入待上传笔记");
+        let upload = workspace.root().join("upload.md");
+        fs::write(&upload, SAVED_BODY).expect("写入待上传笔记");
+        fs::File::options()
+            .write(true)
+            .open(upload)
+            .expect("打开历史笔记")
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::new(HISTORICAL_SECONDS, 870_000_000),
+            )
+            .expect("模拟首次索引前的本地修改时间");
         fs::write(workspace.root().join("image.md"), SAVED_IMAGE_BODY).expect("写入附件笔记");
         scan_workspace(workspace, &fixture.catalog).expect("索引工作区");
         fixture
@@ -2052,13 +2066,14 @@ fn first_upload_recovers_the_same_preparing_revision_after_preview_without_repla
         &[note.note_id],
     )
     .expect("待发修订");
-    let (id, change) = changes.pop().expect("一篇笔记");
+    let saved = changes.pop().expect("一篇笔记");
     let pending = queue
         .enqueue_approved(
             job.source,
-            id,
-            change,
+            saved.note_id,
+            saved.change,
             Some(crate::outbox::MappingApproval::FirstCreate(review.mapping())),
+            None,
             None,
         )
         .expect("旧版入队");
@@ -2074,6 +2089,7 @@ fn first_upload_recovers_the_same_preparing_revision_after_preview_without_repla
     job.first_upload_locked(&plan, &[], &lease).expect("确认后继续同一操作");
     fixture.assert_queued(job.store, fixture.queued);
     assert_eq!(fixture.remote().create_requests, 1);
+    assert_eq!(fixture.remote().notes[0]["mtime"], HISTORICAL_SECONDS);
     let operations = fixture.operations(job.store);
     assert_eq!(operations.len(), 2);
     assert!(
@@ -2083,4 +2099,81 @@ fn first_upload_recovers_the_same_preparing_revision_after_preview_without_repla
     );
     assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
     assert_eq!(fixture.remote().create_requests, 1);
+}
+
+#[test]
+fn first_upload_uses_local_modification_time_in_unix_seconds() {
+    let fixture = Fixture::first_upload_fixture();
+    let control = PullControl::default();
+    let job = fixture.first_job(&control);
+    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
+    let plan = job.preview_first_upload(&inventory).expect("生成预览");
+    let lease = job.store.acquire_writer().expect("锁定工作区");
+    job.first_upload_locked(&plan, &[], &lease).expect("上传本地历史笔记");
+    assert_eq!(fixture.remote().notes[0]["mtime"], HISTORICAL_SECONDS);
+}
+
+#[test]
+fn queued_create_and_path_tag_keep_the_original_modification_time_across_restart() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let fixture = Fixture::in_directory(SAVED_BODY, "", NOTE_PATH);
+    let path = fixture.store.workspace().root().join(NOTE_PATH);
+    let original = path
+        .metadata()
+        .expect("读取原始时间")
+        .modified()
+        .expect("修改时间")
+        .duration_since(UNIX_EPOCH)
+        .expect("有效时间")
+        .as_secs();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("打开笔记")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(original - 3600))
+        .expect("模拟入队后文件时间变化");
+    scan_workspace(fixture.store.workspace(), &fixture.catalog).expect("重新扫描");
+    let reopened = fixture.reopen_store();
+    fixture.assert_advanced(&reopened, fixture.queued);
+    assert_eq!(fixture.remote().notes[0]["mtime"], original);
+    let follow_up = fixture.operations(&reopened)[1].id;
+    fixture.assert_advanced(&reopened, follow_up);
+    assert_eq!(fixture.remote().notes[0]["mtime"], original);
+}
+
+#[test]
+fn observed_save_replaces_queued_modification_time_for_multipart_create() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let fixture = Fixture::new(SAVED_BODY);
+    let path = fixture.note_path();
+    fs::write(&path, SAVED_IMAGE_BODY).expect("保存含附件的修订");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("打开笔记")
+        .set_modified(UNIX_EPOCH + Duration::from_secs(HISTORICAL_SECONDS))
+        .expect("模拟离线保存时间");
+    let mapping = fixture.store.mappings(&fixture.source).expect("读取映射").remove(0);
+    let observed = SavedObservation::Editor {
+        note_id: fixture.note_id,
+        relative_path: NOTE_PATH.into(),
+        digest: blake3::hash(SAVED_IMAGE_BODY.as_bytes()).to_hex().to_string(),
+    };
+    capture_observed_in_mapping(
+        &fixture.store,
+        &fixture.catalog,
+        &fixture.source,
+        &mapping,
+        &[observed],
+    )
+    .expect("观察编辑器保存");
+    assert_eq!(
+        fixture
+            .dispatch_multipart(&PullControl::default(), WriteObserver::Silent)
+            .expect("发送含附件的笔记"),
+        WriteDispatchOutcome::Advanced(fixture.queued)
+    );
+    let remote = fixture.remote();
+    assert_eq!(remote.notes[0]["mtime"], HISTORICAL_SECONDS);
+    assert_eq!(remote.notes[0]["attachment"].as_array().expect("附件列表").len(), 1);
 }

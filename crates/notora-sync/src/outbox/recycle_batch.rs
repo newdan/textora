@@ -89,6 +89,7 @@ fn record_recycle(journal: &Journal<'_>, entry: RecycleQueueEntry) -> Result<Ope
                 move_approval: None,
                 recycle_approval: Some(entry.approval),
                 reviewed_epoch: entry.approval_epoch,
+                modified_seconds: None,
             };
             journal.insert(&operation)?;
             Ok(operation)
