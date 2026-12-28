@@ -285,6 +285,18 @@ pub enum LocalPendingReason {
     UnchangedContent,
     #[error("当前修订不能安全转换为远端格式")]
     UnsupportedFormat,
+    #[error(transparent)]
+    Writeback(WritebackError),
+    #[error("发送修订与现有笔记绑定不一致")]
+    BaseMismatch,
+    #[error("远端基线快照无法验证")]
+    InvalidSnapshot,
+    #[error("新增附件缺少已验证的提交形状")]
+    UnverifiedAttachment,
+    #[error("旧导入正文与远端投影不同，需要先确认差异")]
+    LegacyProjection,
+    #[error("候选写回请求不满足群晖接口约束")]
+    InvalidWriteRequest,
     #[error("{0}与无法安全重建的远端区块重叠")]
     FormatOverlap(FormatBlock),
     #[error("无法读取当前修订或远端基线对象")]
@@ -303,10 +315,16 @@ impl From<outbound_projection::Error> for LocalPendingReason {
     fn from(error: outbound_projection::Error) -> Self {
         match error {
             outbound_projection::Error::Storage(_) => Self::ObjectUnavailable,
+            outbound_projection::Error::BaseMismatch => Self::BaseMismatch,
+            outbound_projection::Error::InvalidSnapshot => Self::InvalidSnapshot,
+            outbound_projection::Error::UnverifiedAttachment => Self::UnverifiedAttachment,
+            outbound_projection::Error::UnsupportedChange => Self::UnsupportedFormat,
+            outbound_projection::Error::LegacyProjection => Self::LegacyProjection,
             outbound_projection::Error::Writeback(WritebackError::FormatOverlap(block)) => {
                 Self::FormatOverlap(block)
             }
-            _ => Self::UnsupportedFormat,
+            outbound_projection::Error::Writeback(reason) => Self::Writeback(reason),
+            outbound_projection::Error::Protocol(_) => Self::InvalidWriteRequest,
         }
     }
 }
@@ -1444,4 +1462,65 @@ fn bound_edit_baseline<'a>(
             && baseline.notebook_id == base.notebook_id
             && baseline.object_id == base.object_id
     })
+}
+
+/// Checks whether an unsent operation already fails local projection or format validation.
+pub fn projection_blocking_reason(
+    store: &Store,
+    source: &Source,
+    baselines: &[Baseline],
+    mappings: &[Mapping],
+    operation: &Operation,
+) -> Option<LocalPendingReason> {
+    if !matches!(operation.phase, Phase::Queued | Phase::Preparing) {
+        return None;
+    }
+    match operation.change.kind {
+        ChangeKind::Create => {
+            let mapping =
+                mappings.iter().find(|mapping| operation.matches_create_mapping(mapping))?;
+            if operation.change.revision.attachments.is_empty() {
+                return outbound_projection::prepare_create(store, operation)
+                    .err()
+                    .map(LocalPendingReason::from);
+            }
+            let catalog_path = store.workspace().metadata_directory().join("catalog.sqlite3");
+            let catalog = catalog_path.is_file().then(|| Catalog::open(&catalog_path).ok())??;
+            let path = create_candidate_path(store, &catalog, source, operation.note_id, mapping)
+                .ok()??;
+            outbound_projection::prepare_multipart_create(store, operation, &path)
+                .err()
+                .map(LocalPendingReason::from)
+        }
+        ChangeKind::Edit | ChangeKind::Rename => {
+            let baseline = mapped_edit_baseline(operation, baselines, mappings)?;
+            if operation
+                .change
+                .base
+                .as_ref()
+                .is_none_or(|revision| revision.version != baseline.version)
+            {
+                return Some(LocalPendingReason::RemoteBaseChanged);
+            }
+            let mapping = mappings.iter().find(|mapping| {
+                mapping.notebook_id == baseline.notebook_id
+                    && mapping.contains_note_path(&baseline.relative_path)
+            })?;
+            outbound_projection::prepare_mapped_edit(store, baseline, operation, mapping)
+                .err()
+                .map(LocalPendingReason::from)
+        }
+        ChangeKind::Move => {
+            let base = operation.change.base.as_ref()?;
+            let baseline = baselines.iter().find(|baseline| {
+                baseline.note_id == operation.note_id
+                    && baseline.notebook_id == base.notebook_id
+                    && baseline.object_id == base.object_id
+            })?;
+            outbound_projection::prepare_move(store, baseline, operation)
+                .err()
+                .map(LocalPendingReason::from)
+        }
+        ChangeKind::Recycle => None,
+    }
 }

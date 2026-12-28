@@ -22,17 +22,33 @@ const NOTE_STATION_IMAGE_PLACEHOLDER: &str = "webman/3rdparty/NoteStation/images
 pub enum WritebackError {
     #[error("原始 HTML 和 Markdown 基线无法对应")]
     InvalidBaseline,
-    #[error("编辑区块无法唯一对应到原始 HTML")]
+    #[error("编辑区块无法唯一对应到原始 HTML（如移动或重复了相同段落）")]
     AmbiguousAlignment,
     #[error("改动与无法等价表达的原始格式重叠")]
     UnsupportedFormat,
     #[error("{0}与无法安全重建的远端区块重叠")]
     FormatOverlap(FormatBlock),
-    #[error("此 Markdown 改动无法安全转换为远端 HTML")]
+    #[error("此 Markdown 改动包含暂不支持转换的内嵌 HTML 或语法")]
     UnsupportedMarkdown,
+    #[error("暂不支持写回引用式链接定义（[标签]: 地址）")]
+    ReferenceDefinition,
+    #[error("暂不支持写回任务列表（- [ ] / - [x]）")]
+    TaskList,
+    #[error("暂不支持写回带列对齐语法的表格（:--- / ---:）")]
+    AlignedTable,
+    #[error("暂不支持写回带属性标记的标题")]
+    HeadingAttributes,
+    #[error("代码块语言标识包含暂不支持的字符")]
+    CodeBlockLanguage,
+    #[error("暂不支持写回 YAML 前置元数据块（Frontmatter）")]
+    MetadataBlock,
+    #[error("暂不支持在图片说明中使用富文本格式")]
+    FormattedImageAlt,
+    #[error("转换后的远端 HTML 往返校验与本地 Markdown 不一致")]
+    RoundTripMismatch,
     #[error("图片引用无法唯一对应到已确认的远端附件")]
     UnresolvedImage,
-    #[error("链接使用了无法安全写回的地址")]
+    #[error("链接使用了无法安全写回的地址（仅支持 http/https/mailto 或页内锚点）")]
     UnsafeReference,
 }
 
@@ -142,21 +158,24 @@ pub(crate) fn rebuild_html_with_attachments(
     let anchors = align_blocks(&original_blocks, &edited_blocks, &images.edited_urls, file_links)?;
 
     let dom = Html::parse_fragment(original_html);
+    let ranges = SourceRanges::new(&dom, original_html);
+    let parsed_source = ParsedSource { html: original_html, dom: &dom, ranges: &ranges };
+    let fallback_ranges =
+        certified_inline_container_ranges(&parsed_source, comparable, &images.original_refs);
     let source = SourceDocument::new(
-        original_html,
+        &parsed_source,
         baseline,
-        &dom,
         attachment_refs,
         retained_images,
         inline_images,
         file_links,
     );
-    let original_blocks = map_original_blocks(comparable, &original_blocks)?;
+    let original_blocks = map_original_blocks(comparable, &original_blocks, &fallback_ranges)?;
     let revisions = MarkdownRevisions { baseline: &comparable.markdown, saved: edited_markdown };
     let edits = source.edits(&original_blocks, &edited_blocks, revisions, &anchors)?;
     let rebuilt = apply_edits(original_html, edits)?;
     if !images.round_trips(edited_markdown, &rebuilt, inline_images, file_links)? {
-        return Err(WritebackError::UnsupportedMarkdown);
+        return Err(WritebackError::RoundTripMismatch);
     }
     Ok(rebuilt)
 }
@@ -251,6 +270,7 @@ struct OriginalBlock {
 fn map_original_blocks(
     baseline: &Projection,
     parsed: &[MarkdownBlock<'_>],
+    fallback_ranges: &[Option<Range<usize>>],
 ) -> Result<Vec<OriginalBlock>, WritebackError> {
     let mut source_index = 0;
     parsed
@@ -275,13 +295,157 @@ fn map_original_blocks(
                 && parsed
                     .get(index + 1)
                     .is_none_or(|next| next.range.end > source.markdown_range.end);
+            let range = source
+                .html_range
+                .clone()
+                .or_else(|| fallback_ranges.get(source_index).cloned().flatten());
             Ok(OriginalBlock {
-                range: source.html_range.clone(),
+                range,
                 markdown_range: source.markdown_range.clone(),
                 separately_editable,
             })
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+struct ParsedSource<'a> {
+    html: &'a str,
+    dom: &'a Html,
+    ranges: &'a SourceRanges,
+}
+
+fn certified_inline_container_ranges(
+    source: &ParsedSource<'_>,
+    comparable: &Projection,
+    refs: &BTreeMap<String, String>,
+) -> Vec<Option<Range<usize>>> {
+    if !comparable.blocks.iter().any(|block| block.html_range.is_none()) {
+        return Vec::new();
+    }
+    let mut matcher = ContainerRangeMatcher {
+        html: source.html,
+        ranges: source.ranges,
+        comparable,
+        refs,
+        cursor: 0,
+        resolved: vec![None; comparable.blocks.len()],
+    };
+    if matcher.visit_children(source.dom.root_element()).is_some()
+        && matcher.cursor == comparable.blocks.len()
+    {
+        matcher.resolved
+    } else {
+        Vec::new()
+    }
+}
+
+struct ContainerRangeMatcher<'a> {
+    html: &'a str,
+    ranges: &'a SourceRanges,
+    comparable: &'a Projection,
+    refs: &'a BTreeMap<String, String>,
+    cursor: usize,
+    resolved: Vec<Option<Range<usize>>>,
+}
+
+impl ContainerRangeMatcher<'_> {
+    fn visit_children(&mut self, parent: ElementRef<'_>) -> Option<()> {
+        let mut bare_inline = false;
+        for child in parent.children() {
+            if let Some(element) =
+                ElementRef::wrap(child).filter(|el| super::block_element(el.value().name()))
+            {
+                self.flush_bare_inline(&mut bare_inline)?;
+                self.visit_block(element)?;
+            } else if node_has_inline_content(child) {
+                bare_inline = true;
+            }
+        }
+        self.flush_bare_inline(&mut bare_inline)
+    }
+
+    fn flush_bare_inline(&mut self, bare_inline: &mut bool) -> Option<()> {
+        if !std::mem::replace(bare_inline, false) {
+            return Some(());
+        }
+        let block = self.comparable.blocks.get(self.cursor)?;
+        if block.html_range.is_none() {
+            self.cursor += 1;
+            return Some(());
+        }
+        None
+    }
+
+    fn visit_block(&mut self, element: ElementRef<'_>) -> Option<()> {
+        let tag = element.value().name();
+        let range = self.ranges.get(element)?;
+        if is_direct_projected_block(tag) {
+            if self.comparable.blocks.get(self.cursor).and_then(|b| b.html_range.as_ref())
+                == Some(&range)
+            {
+                self.cursor += 1;
+            }
+            return Some(());
+        }
+        let has_block_child = element
+            .children()
+            .filter_map(ElementRef::wrap)
+            .any(|child| super::block_element(child.value().name()));
+        if has_block_child {
+            return self.visit_children(element);
+        }
+        let projected = project_html(self.html.get(range.clone())?, self.refs);
+        if projected.blocks.is_empty() {
+            return Some(());
+        }
+        if projected.blocks.len() != 1 {
+            return None;
+        }
+        let target = self.comparable.blocks.get(self.cursor)?;
+        if target.html_range.is_some() {
+            return None;
+        }
+        if is_plain_wrapper_tag(tag)
+            && projected.limitations.is_empty()
+            && projected.markdown.trim_end_matches('\n')
+                == &self.comparable.markdown[target.markdown_range.clone()]
+        {
+            self.resolved[self.cursor] = Some(range);
+        }
+        self.cursor += 1;
+        Some(())
+    }
+}
+
+fn is_direct_projected_block(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "blockquote"
+            | "ul"
+            | "ol"
+            | "table"
+            | "hr"
+    )
+}
+
+fn is_plain_wrapper_tag(tag: &str) -> bool {
+    matches!(tag, "div" | "section" | "article" | "main" | "aside" | "header" | "footer")
+}
+
+fn node_has_inline_content(node: ego_tree::NodeRef<'_, scraper::Node>) -> bool {
+    match node.value() {
+        scraper::Node::Text(text) => !text.chars().all(char::is_whitespace),
+        scraper::Node::Element(element) => element.name() != "br" && element.name() != "wbr",
+        _ => false,
+    }
 }
 
 struct Edit {
@@ -296,6 +460,7 @@ struct MarkdownRevisions<'a> {
 }
 
 struct SourceDocument<'a> {
+    html: &'a str,
     baseline: &'a Projection,
     elements: HashMap<(usize, usize), ElementRef<'a>>,
     images: HashMap<String, Vec<SourceImage<'a>>>,
@@ -308,30 +473,29 @@ struct SourceDocument<'a> {
 
 impl<'a> SourceDocument<'a> {
     fn new(
-        html: &'a str,
+        parsed: &ParsedSource<'a>,
         baseline: &'a Projection,
-        dom: &'a Html,
         refs: &'a BTreeMap<String, String>,
         retained_images: &'a BTreeMap<String, String>,
         inline_images: &'a BTreeMap<String, String>,
         file_links: &'a BTreeSet<String>,
     ) -> Self {
-        let ranges = SourceRanges::new(dom, html);
         let mut elements = HashMap::new();
         let mut images: HashMap<_, Vec<SourceImage<'a>>> = HashMap::new();
-        for element in dom.tree.root().descendants().filter_map(ElementRef::wrap) {
-            let Some(range) = ranges.get(element) else { continue };
+        for element in parsed.dom.tree.root().descendants().filter_map(ElementRef::wrap) {
+            let Some(range) = parsed.ranges.get(element) else { continue };
             elements.insert((range.start, range.end), element);
             if let Some(url) = source_image_url(element, refs) {
                 images.entry(url).or_default().push(SourceImage {
-                    html: &html[range.clone()],
+                    html: &parsed.html[range.clone()],
                     range,
                     element,
                 });
             }
         }
-        let empty_insertion = empty_insertion_point(html, dom, &ranges);
+        let empty_insertion = empty_insertion_point(parsed.html, parsed.dom, parsed.ranges);
         Self {
+            html: parsed.html,
             baseline,
             elements,
             images,
@@ -394,15 +558,17 @@ impl<'a> SourceDocument<'a> {
             }
             return Ok(());
         }
-        if old.len() > 1 && !new.is_empty() && old.len() != new.len() {
-            return Err(WritebackError::AmbiguousAlignment);
-        }
         if old.len() > 1 && !new.is_empty() {
             let parent = self.parent(self.block_source(&old[0])?)?;
             for block in &old[1..] {
                 if self.parent(self.block_source(block)?)? != parent {
                     return Err(WritebackError::AmbiguousAlignment);
                 }
+            }
+            if old.len() != new.len() {
+                let edit = self.plan_merged_region(old, new, revisions)?;
+                output.push(edit);
+                return Ok(());
             }
         }
         for (index, block) in old.iter().enumerate() {
@@ -497,6 +663,68 @@ impl<'a> SourceDocument<'a> {
             return Err(WritebackError::UnsupportedFormat);
         }
         Ok(())
+    }
+
+    fn plan_merged_region(
+        &self,
+        old: &[OriginalBlock],
+        new: &[MarkdownBlock<'_>],
+        revisions: MarkdownRevisions<'_>,
+    ) -> Result<Edit, WritebackError> {
+        let mut previous_end: Option<usize> = None;
+        for block in old {
+            let locate = || {
+                FormatBlock::new(
+                    MarkdownRevision::Baseline,
+                    revisions.baseline,
+                    block.markdown_range.clone(),
+                )
+            };
+            if !block.separately_editable {
+                return Err(WritebackError::FormatOverlap(locate()));
+            }
+            let range = self.block_source(block)?;
+            self.check_editable(range).map_err(|error| error.with_format_block(locate))?;
+            if let Some(end) = previous_end
+                && !self.is_ignorable_gap(end..range.start)?
+            {
+                return Err(WritebackError::AmbiguousAlignment);
+            }
+            previous_end = Some(range.end);
+        }
+        let first = self.block_source(&old[0])?;
+        let last = self.block_source(old.last().expect("old region has multiple blocks"))?;
+        let span = first.start..last.end;
+        let html = render_blocks(self, new, Some(&span))?;
+        Ok(Edit { range: span, html })
+    }
+
+    fn is_ignorable_gap(&self, gap: Range<usize>) -> Result<bool, WritebackError> {
+        if gap.start > gap.end {
+            return Ok(false);
+        }
+        if self.check_limitations(&gap).is_err() {
+            return Ok(false);
+        }
+        let slice = self.html.get(gap).ok_or(WritebackError::InvalidBaseline)?;
+        if slice.bytes().all(|byte| byte.is_ascii_whitespace()) {
+            return Ok(true);
+        }
+        if slice.contains("<!--") {
+            return Ok(false);
+        }
+        let projected = project_html(slice, self.attachment_refs);
+        if !projected.blocks.is_empty() || !projected.limitations.is_empty() {
+            return Ok(false);
+        }
+        let fragment = Html::parse_fragment(slice);
+        Ok(fragment
+            .tree
+            .root()
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .filter(|element| !matches!(element.value().name(), "html" | "head" | "body"))
+            .all(ordinary_markup))
     }
 }
 

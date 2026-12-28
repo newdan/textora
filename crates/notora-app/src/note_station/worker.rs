@@ -2544,11 +2544,38 @@ fn dispatch_pending_write(
         WriteDispatchOutcome::AwaitingReadBack(_) => "提交结果仍待回读核对",
         WriteDispatchOutcome::Advanced(_) => "已回读确认一项写入",
         WriteDispatchOutcome::RemoteChanged(_) => "待发送笔记的远端版本已变化",
-        WriteDispatchOutcome::LocalPending { reason, .. } => {
-            return Ok(Some(reason.to_string()));
+        WriteDispatchOutcome::LocalPending { operation_id, reason } => {
+            return Ok(Some(format_local_pending_message(
+                job.store,
+                job.source,
+                operation_id,
+                reason,
+            )));
         }
     };
     Ok(Some(status.to_owned()))
+}
+
+fn format_local_pending_message(
+    store: &Store,
+    source: &Source,
+    operation_id: uuid::Uuid,
+    reason: write_dispatch::LocalPendingReason,
+) -> String {
+    let title = Outbox::open(store)
+        .and_then(|queue| queue.operations(source))
+        .ok()
+        .and_then(|operations| {
+            operations
+                .into_iter()
+                .find(|operation| operation.id == operation_id)
+                .map(|operation| operation.change.revision.title)
+        })
+        .filter(|title| !title.trim().is_empty());
+    match title {
+        Some(title) => format!("「{title}」{reason}"),
+        None => reason.to_string(),
+    }
 }
 
 fn workspace_writer_busy(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -2803,7 +2830,8 @@ fn read_outbox(
         other_source_bindings,
     ) {
         (Ok(operations), Ok(state), Ok(other_source_bindings)) => {
-            OutboxView::Ready(Arc::new(queued_notes(
+            OutboxView::Ready(Arc::new(queued_notes_with_store(
+                Some((store, source)),
                 &operations,
                 baselines,
                 mappings,
@@ -2850,7 +2878,28 @@ fn readback_uses_mapping(row: &QueuedNote, mapping: &Mapping) -> bool {
     }
 }
 
+#[cfg(test)]
 fn queued_notes(
+    operations: &[Operation],
+    baselines: &[engine::Baseline],
+    mappings: &[Mapping],
+    other_source_bindings: &HashSet<NoteId>,
+    approval_epoch: Option<uuid::Uuid>,
+    capabilities: Option<&VerifiedWriteCapabilities>,
+) -> Vec<QueuedNote> {
+    queued_notes_with_store(
+        None,
+        operations,
+        baselines,
+        mappings,
+        other_source_bindings,
+        approval_epoch,
+        capabilities,
+    )
+}
+
+fn queued_notes_with_store(
+    projection_context: Option<(&Store, &Source)>,
     operations: &[Operation],
     baselines: &[engine::Baseline],
     mappings: &[Mapping],
@@ -2912,7 +2961,14 @@ fn queued_notes(
                 {
                     Some(write_dispatch::LocalPendingReason::MoveMappingChanged)
                 }
-                _ => capabilities.and_then(|policy| policy.blocking_reason(operation)),
+                _ => capabilities.and_then(|policy| policy.blocking_reason(operation)).or_else(
+                    || {
+                        let (store, source) = projection_context?;
+                        write_dispatch::projection_blocking_reason(
+                            store, source, baselines, mappings, operation,
+                        )
+                    },
+                ),
             };
             if let Some(reason) = reason {
                 row.state = QueuedNoteState::Blocked(reason);
@@ -3215,6 +3271,66 @@ mod tests {
             .expect("按现有目录重新逐项审批");
         assert_eq!(approved_again.id, original.id);
         assert_eq!(snapshot(&revised).state, QueuedNoteState::Waiting);
+    }
+
+    #[test]
+    fn read_outbox_reports_subdivided_writeback_reason_per_queued_note() {
+        use notora_sync::conversion::writeback::WritebackError;
+        use notora_sync::outbox::{Change, SavedRevision};
+        use notora_sync::write_dispatch::LocalPendingReason;
+
+        let directory = tempfile::tempdir().expect("创建测试工作区");
+        let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
+        let store = Store::open(&workspace).expect("打开同步库");
+        let source = store.select_source("https://nas.example", "fixture").expect("保存来源");
+        let mapping = Mapping { notebook_id: "tips".into(), directory: PathBuf::new() };
+        store.save_mapping(&source, &mapping).expect("保存根目录映射");
+        let queue = Outbox::open(&store).expect("打开队列");
+
+        let enqueue_plain = |title: &str, body: &[u8]| {
+            let change = Change {
+                kind: ChangeKind::Create,
+                notebook_id: mapping.notebook_id.clone(),
+                base: None,
+                revision: SavedRevision {
+                    title: title.into(),
+                    markdown_digest: store.put_object(body).expect("保存正文"),
+                    attachments: Vec::new(),
+                },
+            };
+            queue
+                .enqueue_for_mapping(&source, NoteId::generate(), change, &mapping)
+                .expect("入队新建笔记")
+        };
+
+        let task_note = enqueue_plain("待办清单", "- [ ] 检查配置\n".as_bytes());
+        let plain_note = enqueue_plain("普通笔记", "PATH=$HOME/bin:$PATH\n".as_bytes());
+
+        let OutboxView::Ready(rows) =
+            read_outbox(&store, &source, &[], std::slice::from_ref(&mapping), None)
+        else {
+            panic!("队列应可读取");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().find(|row| row.operation_id == task_note.id).map(|row| &row.state),
+            Some(&QueuedNoteState::Blocked(LocalPendingReason::Writeback(
+                WritebackError::TaskList
+            )))
+        );
+        assert_eq!(
+            rows.iter().find(|row| row.operation_id == plain_note.id).map(|row| &row.state),
+            Some(&QueuedNoteState::Waiting)
+        );
+        assert_eq!(
+            format_local_pending_message(
+                &store,
+                &source,
+                task_note.id,
+                LocalPendingReason::Writeback(WritebackError::TaskList),
+            ),
+            "「待办清单」暂不支持写回任务列表（- [ ] / - [x]）"
+        );
     }
 
     #[test]

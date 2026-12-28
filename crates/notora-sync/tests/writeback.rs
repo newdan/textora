@@ -244,3 +244,108 @@ fn first_upload_preserves_indented_code_and_inner_spaces() {
     let html = rebuild_html("", &project_html("", &refs), markdown, &refs).expect("保留代码缩进");
     assert!(html.contains("<pre><code>alpha  beta\n\ngamma\n</code></pre>"), "{html}");
 }
+
+#[test]
+fn edits_inserts_and_merges_note_station_div_paragraphs() {
+    let html = "<div><div>第一行</div><div><br></div><div>第二行</div><div>保留末尾</div></div>";
+    let attachments = BTreeMap::new();
+    let baseline = project_html(html, &attachments);
+    assert_eq!(baseline.markdown, "第一行\n\n第二行\n\n保留末尾\n");
+
+    let single_edit = "改后第一行\n\n第二行\n\n保留末尾\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, single_edit, &attachments).expect("支持修改原生 div 段落");
+    assert!(rebuilt.ends_with("<div>第二行</div><div>保留末尾</div></div>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, single_edit);
+
+    let inserted = "第一行\n\n插入段\n\n第二行\n\n保留末尾\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, inserted, &attachments).expect("支持在 div 段落间插入");
+    assert!(rebuilt.ends_with("<div>保留末尾</div></div>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, inserted);
+
+    let expanded = "甲\n\n乙\n\n丙\n\n保留末尾\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, expanded, &attachments).expect("支持相邻 div 多段增删");
+    assert!(rebuilt.ends_with("<div>保留末尾</div></div>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, expanded);
+
+    let merged = "合并一段\n\n保留末尾\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, merged, &attachments).expect("支持相邻 div 多段合并");
+    assert!(rebuilt.ends_with("<div>保留末尾</div></div>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, merged);
+}
+
+#[test]
+fn replaces_contiguous_sibling_blocks_when_paragraph_count_changes() {
+    let html =
+        "<section CLASS='custom'><p>段一</p>\n<p>段二</p>\n<!--保留注释--><p>段三</p></section>";
+    let attachments = BTreeMap::new();
+    let baseline = project_html(html, &attachments);
+
+    let expanded = "## 新标题\n\n新段一\n\n新段二\n\n段三\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, expanded, &attachments).expect("同容器相邻多段可扩展");
+    assert!(rebuilt.starts_with("<section CLASS='custom'>"), "{rebuilt}");
+    assert!(rebuilt.ends_with("<!--保留注释--><p>段三</p></section>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, expanded);
+
+    let merged = "合并成一段\n\n段三\n";
+    let rebuilt =
+        rebuild_html(html, &baseline, merged, &attachments).expect("同容器相邻多段可合并");
+    assert!(rebuilt.ends_with("<!--保留注释--><p>段三</p></section>"), "{rebuilt}");
+    assert_eq!(project_html(&rebuilt, &attachments).markdown, merged);
+
+    let with_inner_comment = "<section><p>段一</p><!--夹在中间--><p>段二</p></section>";
+    let comment_baseline = project_html(with_inner_comment, &attachments);
+    assert_eq!(
+        rebuild_html(with_inner_comment, &comment_baseline, "甲\n\n乙\n\n丙\n", &attachments),
+        Err(WritebackError::AmbiguousAlignment)
+    );
+}
+
+#[test]
+fn preserves_literal_dollar_signs_in_prose_without_math_rejection() {
+    let html = "<p>环境变量说明</p>";
+    let attachments = BTreeMap::new();
+    let baseline = project_html(html, &attachments);
+    let edited = "配置 PATH=$HOME/bin:$PATH 或连接 $USER@$HOST，预算 $10 到 $20。\n";
+
+    let rebuilt =
+        rebuild_html(html, &baseline, edited, &attachments).expect("普通美元符号不应误判为公式");
+    assert!(rebuilt.contains("PATH=$HOME/bin:$PATH"), "{rebuilt}");
+    assert!(rebuilt.contains("$USER@$HOST"), "{rebuilt}");
+}
+
+#[test]
+fn reports_subdivided_writeback_errors_for_unsupported_markdown_constructs() {
+    let html = "<p>首段</p>";
+    let attachments = BTreeMap::new();
+    let baseline = project_html(html, &attachments);
+
+    assert_eq!(
+        rebuild_html(html, &baseline, "- [ ] 待办事项\n", &attachments),
+        Err(WritebackError::TaskList)
+    );
+    assert_eq!(
+        rebuild_html(html, &baseline, "| 列 |\n| :---: |\n| 值 |\n", &attachments),
+        Err(WritebackError::AlignedTable)
+    );
+    assert_eq!(
+        rebuild_html(html, &baseline, "[链接][ref]\n\n[ref]: https://example.test\n", &attachments),
+        Err(WritebackError::ReferenceDefinition)
+    );
+    assert_eq!(
+        rebuild_html(html, &baseline, "# 标题 {#custom}\n", &attachments),
+        Err(WritebackError::HeadingAttributes)
+    );
+    assert_eq!(
+        rebuild_html(html, &baseline, "```rust,ignore\nlet x = 1;\n```\n", &attachments),
+        Err(WritebackError::CodeBlockLanguage)
+    );
+    assert_eq!(
+        rebuild_html(html, &baseline, "---\ntitle: note\n---\n\n正文\n", &attachments),
+        Err(WritebackError::MetadataBlock)
+    );
+}

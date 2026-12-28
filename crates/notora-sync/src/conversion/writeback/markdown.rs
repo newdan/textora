@@ -18,7 +18,7 @@ pub(super) struct MarkdownBlock<'a> {
 pub(super) fn markdown_blocks(markdown: &str) -> Result<Vec<MarkdownBlock<'_>>, WritebackError> {
     let parser = Parser::new_ext(markdown, markdown_options());
     if parser.reference_definitions().iter().next().is_some() {
-        return Err(WritebackError::UnsupportedMarkdown);
+        return Err(WritebackError::ReferenceDefinition);
     }
     let mut blocks = Vec::new();
     let mut depth: usize = 0;
@@ -67,7 +67,6 @@ pub(crate) fn markdown_options() -> Options {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_HEADING_ATTRIBUTES
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_MATH
 }
 
 pub(super) fn render_blocks(
@@ -123,6 +122,7 @@ impl HtmlWriter<'_, '_> {
                 Event::SoftBreak => self.html.push(' '),
                 Event::HardBreak => self.html.push_str("<br>"),
                 Event::InlineHtml(html) if line_break(&html) => self.html.push_str("<br>"),
+                Event::TaskListMarker(_) => return Err(WritebackError::TaskList),
                 Event::Rule => self.html.push_str("<hr>"),
                 _ => return Err(WritebackError::UnsupportedMarkdown),
             }
@@ -139,12 +139,16 @@ impl HtmlWriter<'_, '_> {
                 let _ = write!(self.html, "<{level}>");
                 return Ok(());
             }
+            Tag::Heading { .. } => return Err(WritebackError::HeadingAttributes),
             Tag::BlockQuote(None) => "<blockquote>",
             Tag::CodeBlock(CodeBlockKind::Indented) => "<pre><code>",
             Tag::CodeBlock(CodeBlockKind::Fenced(language)) if language.is_empty() => "<pre><code>",
             Tag::CodeBlock(CodeBlockKind::Fenced(language)) if code_language(&language) => {
                 let _ = write!(self.html, "<pre><code class=\"language-{language}\">");
                 return Ok(());
+            }
+            Tag::CodeBlock(CodeBlockKind::Fenced(_)) => {
+                return Err(WritebackError::CodeBlockLanguage);
             }
             Tag::List(None) => "<ul>",
             Tag::List(Some(1)) => "<ol>",
@@ -158,6 +162,8 @@ impl HtmlWriter<'_, '_> {
             {
                 "<table>"
             }
+            Tag::Table(_) => return Err(WritebackError::AlignedTable),
+            Tag::MetadataBlock(_) => return Err(WritebackError::MetadataBlock),
             Tag::TableHead => {
                 self.table_head = true;
                 "<thead><tr>"
@@ -266,10 +272,10 @@ fn image_alt<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> Result<String,
         match event {
             Event::End(TagEnd::Image) => return Ok(alt),
             Event::Text(text) => alt.push_str(&text),
-            _ => return Err(WritebackError::UnsupportedMarkdown),
+            _ => return Err(WritebackError::FormattedImageAlt),
         }
     }
-    Err(WritebackError::UnsupportedMarkdown)
+    Err(WritebackError::FormattedImageAlt)
 }
 
 fn attribute(html: &mut String, name: &str, value: &str) {
