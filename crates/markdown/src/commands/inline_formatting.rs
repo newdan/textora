@@ -4,7 +4,7 @@ use std::ops::Range;
 use crate::parser::{MarkdownEvent, MarkdownTag, MarkdownTagEnd};
 use ui::plugin::SemanticEditPlan;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InlineFormat {
     Bold,
     Italic,
@@ -20,23 +20,29 @@ impl InlineFormat {
         }
     }
 
-    fn matches(self, event: &MarkdownEvent) -> bool {
-        matches!(
-            (self, event),
-            (Self::Bold, MarkdownEvent::Start(MarkdownTag::Strong))
-                | (Self::Italic, MarkdownEvent::Start(MarkdownTag::Emphasis))
-                | (Self::Strikethrough, MarkdownEvent::Start(MarkdownTag::Strikethrough))
-        )
+    fn from_event(event: &MarkdownEvent) -> Option<Self> {
+        match event {
+            MarkdownEvent::Start(MarkdownTag::Strong) => Some(Self::Bold),
+            MarkdownEvent::Start(MarkdownTag::Emphasis) => Some(Self::Italic),
+            MarkdownEvent::Start(MarkdownTag::Strikethrough) => Some(Self::Strikethrough),
+            _ => None,
+        }
     }
 
-    fn span(self, source: &str, range: Range<usize>) -> FormatSpan {
+    fn span(self, source: &str, range: Range<usize>, wrappers: &[FormatSpan]) -> FormatSpan {
         let marker_length = match self {
             Self::Bold | Self::Italic => self.marker().len(),
             Self::Strikethrough => {
                 source[range.clone()].bytes().take_while(|byte| *byte == b'~').count()
             }
         };
+        // An outer style with exactly the same content must travel with this span.
+        let extent = wrappers
+            .last()
+            .filter(|outer| outer.opening.end == range.start && outer.closing.start == range.end)
+            .map_or_else(|| range.clone(), |outer| outer.extent.clone());
         FormatSpan {
+            extent,
             opening: range.start..range.start + marker_length,
             closing: range.end - marker_length..range.end,
             range,
@@ -45,15 +51,52 @@ impl InlineFormat {
 }
 
 struct FormatSpan {
+    extent: Range<usize>,
     range: Range<usize>,
     opening: Range<usize>,
     closing: Range<usize>,
 }
 
+#[derive(Default)]
 struct InlineRanges {
     blocks: Vec<Range<usize>>,
     styles: Vec<FormatSpan>,
+    wrappers: Vec<FormatSpan>,
     visible_content: Vec<Range<usize>>,
+}
+
+struct InlineEdit {
+    range: Range<usize>,
+    text: String,
+    caret_offset: usize,
+}
+
+impl InlineEdit {
+    fn at_end(range: Range<usize>, text: String) -> Self {
+        Self { range, caret_offset: text.len(), text }
+    }
+
+    // Only widen the transaction as far as the outermost changed delimiter.
+    fn trim_context(&mut self, source: &str, target: &Range<usize>) {
+        let prefix = source[self.range.start..target.start]
+            .chars()
+            .zip(self.text[..self.caret_offset].chars())
+            .take_while(|(old, new)| old == new)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let suffix = source[target.end..self.range.end]
+            .chars()
+            .rev()
+            .zip(self.text[self.caret_offset..].chars().rev())
+            .take_while(|(old, new)| old == new)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        self.range.start += prefix;
+        self.range.end -= suffix;
+        self.text.truncate(self.text.len() - suffix);
+        self.text.drain(..prefix);
+        self.caret_offset -= prefix;
+    }
 }
 
 enum ContentBlock {
@@ -86,11 +129,15 @@ pub(super) fn plan_toggle(
     let targets: Vec<_> = inline
         .blocks
         .iter()
-        .filter_map(|block| selected_content(source, block.clone(), &selection, &inline.styles))
+        .filter_map(|block| selected_content(source, block.clone(), &selection, &inline))
         .collect();
     let remove = targets.iter().all(|target| fully_formatted(source, target, &inline));
     plan_targets(source, source_generation, &targets, |target| {
-        format_target(source, target, &inline.styles, format.marker(), remove)
+        if remove {
+            remove_style(source, target, &inline.styles, format)
+        } else {
+            add_style(source, target, &inline, format)
+        }
     })
 }
 
@@ -101,10 +148,11 @@ pub(super) fn selected_blocks(
     if !source[selection.clone()].contains('\n') {
         return vec![selection.clone()];
     }
-    inline_ranges(source, None)
+    let inline = inline_ranges(source, None);
+    inline
         .blocks
-        .into_iter()
-        .filter_map(|block| selected_content(source, block, selection, &[]))
+        .iter()
+        .filter_map(|block| selected_content(source, block.clone(), selection, &inline))
         .collect()
 }
 
@@ -114,36 +162,38 @@ pub(super) fn plan_block_transform(
     targets: &[Range<usize>],
     transform: impl Fn(&str) -> String,
 ) -> SemanticEditPlan {
-    plan_targets(source, source_generation, targets, |target| transform(&source[target.clone()]))
+    plan_targets(source, source_generation, targets, |target| {
+        InlineEdit::at_end(target.clone(), transform(&source[target.clone()]))
+    })
 }
 
 fn plan_targets(
     source: &str,
     source_generation: u32,
     targets: &[Range<usize>],
-    transform: impl Fn(&Range<usize>) -> String,
+    transform: impl Fn(&Range<usize>) -> InlineEdit,
 ) -> SemanticEditPlan {
-    if targets.is_empty() {
+    let mut edits = targets.iter().map(transform);
+    let Some(first) = edits.next() else {
+        return SemanticEditPlan::NoChange;
+    };
+    let InlineEdit { mut range, mut text, caret_offset } = first;
+    let mut cursor_after = range.start + caret_offset;
+    for edit in edits {
+        text.push_str(&source[range.end..edit.range.start]);
+        cursor_after = range.start + text.len() + edit.caret_offset;
+        text.push_str(&edit.text);
+        range.end = edit.range.end;
+    }
+    if text == source[range.clone()] {
         return SemanticEditPlan::NoChange;
     }
-    let start = targets.first().expect("nonempty targets checked above").start;
-    let end = targets.last().expect("nonempty targets checked above").end;
-    let mut replacement = source[start..end].to_owned();
-    for target in targets.iter().rev() {
-        let formatted = transform(target);
-        replacement.replace_range(target.start - start..target.end - start, &formatted);
-    }
-    if replacement == source[start..end] {
-        return SemanticEditPlan::NoChange;
-    }
-    let cursor_after = start + replacement.len();
-    super::apply_transaction(source_generation, start..end, replacement, cursor_after)
+    super::apply_transaction(source_generation, range, text, cursor_after)
 }
 
 fn inline_ranges(source: &MarkdownSource<'_>, format: Option<InlineFormat>) -> InlineRanges {
     let parsed = source.parsed();
-    let mut inline =
-        InlineRanges { blocks: Vec::new(), styles: Vec::new(), visible_content: Vec::new() };
+    let mut inline = InlineRanges::default();
     let mut containers = Vec::new();
     for (event, range) in parsed.events.iter().zip(&parsed.event_ranges) {
         match event {
@@ -192,8 +242,13 @@ fn record_inline_event(
     if !is_inline_content(event) {
         return;
     }
-    if let Some(format) = format.filter(|format| format.matches(event)) {
-        inline.styles.push(format.span(source, range.clone()));
+    if let (Some(requested), Some(style)) = (format, InlineFormat::from_event(event)) {
+        let span = style.span(source, range.clone(), &inline.wrappers);
+        if style == requested {
+            inline.styles.push(span);
+        } else {
+            inline.wrappers.push(span);
+        }
     }
     if matches!(
         event,
@@ -257,10 +312,22 @@ fn selected_content(
     source: &str,
     block: Range<usize>,
     selection: &Range<usize>,
-    styles: &[FormatSpan],
+    inline: &InlineRanges,
 ) -> Option<Range<usize>> {
     let mut target = block.start.max(selection.start)..block.end.min(selection.end);
     if target.start >= target.end {
+        return None;
+    }
+    // Hidden markers at the selection edges do not select the adjacent text.
+    for span in &inline.styles {
+        if span.closing.contains(&target.start) {
+            target.start = span.closing.end;
+        }
+        if span.opening.contains(&target.end) || target.end == span.opening.end {
+            target.end = span.opening.start;
+        }
+    }
+    if target.is_empty() {
         return None;
     }
     let selected = &source[target.clone()];
@@ -269,7 +336,8 @@ fn selected_content(
     if target.start >= target.end {
         return None;
     }
-    for span in styles {
+    target = include_complete_wrappers(target, &inline.wrappers);
+    for span in &inline.styles {
         if target.start >= span.opening.start && target.start <= span.opening.end {
             target.start = span.range.start;
         }
@@ -284,49 +352,133 @@ fn enclosing_style<'a>(target: &Range<usize>, styles: &'a [FormatSpan]) -> Optio
     styles.iter().find(|span| span.range.start <= target.start && span.range.end >= target.end)
 }
 
-fn format_target(
+// A fully selected nested style moves with its text, including both delimiters.
+fn include_complete_wrappers(mut range: Range<usize>, wrappers: &[FormatSpan]) -> Range<usize> {
+    for wrapper in wrappers.iter().rev() {
+        if range.start <= wrapper.opening.end && range.end >= wrapper.closing.start {
+            range.start = range.start.min(wrapper.range.start);
+            range.end = range.end.max(wrapper.range.end);
+        }
+    }
+    range
+}
+
+fn add_style(
+    source: &str,
+    target: &Range<usize>,
+    inline: &InlineRanges,
+    format: InlineFormat,
+) -> InlineEdit {
+    if enclosing_style(target, &inline.styles).is_some() {
+        return InlineEdit::at_end(target.clone(), source[target.clone()].to_owned());
+    }
+
+    let mut merged = target.clone();
+    let mut marker = None;
+    for span in &inline.styles {
+        let extent = &span.extent;
+        if extent.end < target.start || extent.start > target.end {
+            continue;
+        }
+        merged.start = merged.start.min(extent.start);
+        merged.end = merged.end.max(extent.end);
+        let spelling = &source[span.opening.clone()];
+        marker = Some(match marker {
+            Some(previous) if previous != spelling => format.marker(),
+            _ => spelling,
+        });
+    }
+
+    let mut edit = strip_markers(source, merged, target.end, &inline.styles);
+    let marker = merged_marker(source, &edit, format, marker);
+    let at_end = edit.caret_offset == edit.text.len();
+    edit.text = format!("{marker}{}{marker}", edit.text);
+    edit.caret_offset = if at_end { edit.text.len() } else { marker.len() + edit.caret_offset };
+    edit.trim_context(source, target);
+    edit
+}
+
+fn merged_marker<'a>(
+    source: &str,
+    edit: &InlineEdit,
+    format: InlineFormat,
+    existing: Option<&'a str>,
+) -> &'a str {
+    // Underscores and single tildes cannot delimit a style inside a word.
+    if source[..edit.range.start].ends_with(char::is_alphanumeric)
+        || source[edit.range.end..].starts_with(char::is_alphanumeric)
+    {
+        return format.marker();
+    }
+    // Separate outer emphasis from the two inner runs of asterisks.
+    if existing.is_some() && edit.text.starts_with('*') && edit.text.ends_with('*') {
+        return match format {
+            InlineFormat::Bold => "__",
+            InlineFormat::Italic => "_",
+            InlineFormat::Strikethrough => format.marker(),
+        };
+    }
+    existing.unwrap_or_else(|| format.marker())
+}
+
+fn remove_style(
     source: &str,
     target: &Range<usize>,
     styles: &[FormatSpan],
-    marker: &str,
-    remove: bool,
-) -> String {
-    let enclosing = enclosing_style(target, styles);
-    if !remove && enclosing.is_some() {
-        return source[target.clone()].to_owned();
+    format: InlineFormat,
+) -> InlineEdit {
+    let mut edit = strip_markers(source, target.clone(), target.end, styles);
+    let marker = format.marker();
+    // Re-emit the two surviving intervals independently. Whitespace at a split
+    // belongs outside the delimiters, and the new boundaries may be inside a word.
+    if let Some(left) = style_at_boundary(target.start, styles) {
+        let before = &source[left.opening.end..target.start];
+        let content = before.trim_end();
+        let space = &before[content.len()..];
+        let prefix = format!("{marker}{content}{marker}{space}");
+        edit.range.start = left.range.start;
+        edit.caret_offset += prefix.len();
+        edit.text.insert_str(0, &prefix);
     }
-    let content = without_style_markers(source, target, styles);
-    if remove {
-        let opening = boundary_marker(source, target.start, styles);
-        let closing = boundary_marker(source, target.end, styles);
-        return format!("{opening}{content}{closing}");
+    if let Some(right) = style_at_boundary(target.end, styles) {
+        let after = &source[target.end..right.closing.start];
+        let content = after.trim_start();
+        let space = &after[..after.len() - content.len()];
+        edit.range.end = right.range.end;
+        edit.text.push_str(space);
+        edit.text.push_str(marker);
+        edit.text.push_str(content);
+        edit.text.push_str(marker);
     }
-    let opening =
-        if boundary_marker(source, target.start, styles).is_empty() { marker } else { "" };
-    let closing = if boundary_marker(source, target.end, styles).is_empty() { marker } else { "" };
-    format!("{opening}{content}{closing}")
+    edit.trim_context(source, target);
+    edit
 }
 
-fn boundary_marker<'a>(source: &'a str, boundary: usize, styles: &[FormatSpan]) -> &'a str {
-    styles
+fn style_at_boundary(boundary: usize, styles: &[FormatSpan]) -> Option<&FormatSpan> {
+    styles.iter().find(|span| span.opening.end < boundary && boundary < span.closing.start)
+}
+
+fn strip_markers(
+    source: &str,
+    range: Range<usize>,
+    caret: usize,
+    styles: &[FormatSpan],
+) -> InlineEdit {
+    let mut delimiters: Vec<_> = styles
         .iter()
-        .find(|span| span.range.start < boundary && boundary < span.range.end)
-        .map_or("", |span| &source[span.opening.clone()])
-}
+        .flat_map(|span| [&span.opening, &span.closing])
+        .filter(|marker| marker.start >= range.start && marker.end <= range.end)
+        .collect();
+    delimiters.sort_unstable_by_key(|marker| marker.start);
 
-fn without_style_markers(source: &str, target: &Range<usize>, styles: &[FormatSpan]) -> String {
-    let mut content = source[target.clone()].to_owned();
-    let mut delimiters = Vec::new();
-    for span in styles {
-        for marker in [span.opening.clone(), span.closing.clone()] {
-            if marker.start >= target.start && marker.end <= target.end {
-                delimiters.push(marker);
-            }
-        }
+    let mut text = String::with_capacity(range.len());
+    let mut caret_offset = caret - range.start;
+    let mut position = range.start;
+    for marker in delimiters {
+        text.push_str(&source[position..marker.start]);
+        caret_offset -= marker.end.min(caret).saturating_sub(marker.start);
+        position = marker.end;
     }
-    delimiters.sort_by_key(|range| range.start);
-    for marker in delimiters.into_iter().rev() {
-        content.replace_range(marker.start - target.start..marker.end - target.start, "");
-    }
-    content
+    text.push_str(&source[position..range.end]);
+    InlineEdit { range, text, caret_offset }
 }

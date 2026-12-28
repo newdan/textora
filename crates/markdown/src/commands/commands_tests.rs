@@ -487,6 +487,189 @@ fn toggle_bold_wraps_a_single_line_selection() {
     assert_eq!(result, "**中文**文本");
 }
 
+fn toggle_selected(source: &str, selected: &str, command: SemanticEditCommand) -> String {
+    let start = source.find(selected).expect("selection must be present in the fixture");
+    let end = start + selected.len();
+    applied_text(source, command, end, Some(start..end)).0
+}
+
+#[test]
+fn adjacent_inline_styles_merge_and_split_without_changing_text() {
+    use crate::parser::{MarkdownEvent, MarkdownTag, parse_markdown};
+    for (command, marker, tag) in [
+        (SemanticEditCommand::ToggleBold, "**", MarkdownTag::Strong),
+        (SemanticEditCommand::ToggleItalic, "*", MarkdownTag::Emphasis),
+        (SemanticEditCommand::ToggleStrikethrough, "~~", MarkdownTag::Strikethrough),
+    ] {
+        for (original, plain) in [("@AAA@B", "AAAB"), ("B@AAA@", "BAAA"), ("@AAA@B@尾@", "AAAB尾")]
+        {
+            let source = original.replace('@', marker);
+            let formatted = toggle_selected(&source, "B", command.clone());
+            let parsed = parse_markdown(&formatted);
+            assert!(
+                matches!(
+                    parsed.events.as_slice(),
+                    [
+                        MarkdownEvent::Start(MarkdownTag::Paragraph),
+                        MarkdownEvent::Start(style),
+                        MarkdownEvent::Text(text),
+                        MarkdownEvent::End(_),
+                        MarkdownEvent::End(_),
+                    ] if *style == tag && text == plain
+                ),
+                "{source} -> {formatted}: {:?}",
+                parsed.events
+            );
+            assert_eq!(toggle_selected(&formatted, "B", command.clone()), source);
+        }
+    }
+}
+
+#[test]
+fn adjacent_inline_styles_respect_visible_selection_and_keep_caret_after_it() {
+    for (command, marker) in [
+        (SemanticEditCommand::ToggleBold, "**"),
+        (SemanticEditCommand::ToggleItalic, "*"),
+        (SemanticEditCommand::ToggleStrikethrough, "~~"),
+    ] {
+        let source = format!("{marker}甲{marker}B{marker}乙{marker}");
+        let start = source.find('B').expect("fixture contains B");
+        let end = start + "B".len();
+        for left in start - marker.len()..=start {
+            for right in end..=end + marker.len() {
+                let (formatted, caret) =
+                    applied_text(&source, command.clone(), right, Some(left..right));
+                assert_eq!(formatted, format!("{marker}甲B乙{marker}"));
+                assert_eq!(caret, ui::plugin::EditSelection::Caret(format!("{marker}甲B").len()));
+            }
+        }
+        for (source, expected) in [
+            ("@A@BC", "@AB@C"),
+            ("@A@ B", "@A@ @B@"),
+            ("@A@\n\nB", "@A@\n\n@B@"),
+            ("@A@B C@D@", "@AB@ C@D@"),
+        ] {
+            assert_eq!(
+                toggle_selected(&source.replace('@', marker), "B", command.clone()),
+                expected.replace('@', marker)
+            );
+        }
+    }
+}
+
+#[test]
+fn adjacent_inline_styles_preserve_nested_styles_and_marker_spelling() {
+    for (command, source, expected) in [
+        (SemanticEditCommand::ToggleBold, "~~**A**B~~", "~~**AB**~~"),
+        (SemanticEditCommand::ToggleItalic, "~~*A*B~~", "~~*AB*~~"),
+        (SemanticEditCommand::ToggleStrikethrough, "**~~A~~B**", "**~~AB~~**"),
+        (SemanticEditCommand::ToggleBold, "***A***B", "***A*B**"),
+        (SemanticEditCommand::ToggleItalic, "***A***B", "***A**B*"),
+        (SemanticEditCommand::ToggleBold, "**A***B*", "**A*B***"),
+        (SemanticEditCommand::ToggleBold, "**A**~~B~~", "**A~~B~~**"),
+    ] {
+        let formatted = toggle_selected(source, "B", command.clone());
+        assert_eq!(formatted, expected, "{source}");
+        assert_eq!(toggle_selected(&formatted, "B", command), source);
+    }
+
+    for (command, source, selected, expected) in [
+        (SemanticEditCommand::ToggleBold, "__A__!B", "!B", "__A!B__"),
+        (SemanticEditCommand::ToggleItalic, "_A_!B", "!B", "_A!B_"),
+        (SemanticEditCommand::ToggleStrikethrough, "~A~!B", "!B", "~A!B~"),
+        (SemanticEditCommand::ToggleBold, "__A__!B!**C**", "!B!", "**A!B!C**"),
+        (SemanticEditCommand::ToggleBold, "__A__!BC", "!B", "**A!B**C"),
+        (SemanticEditCommand::ToggleItalic, "_A_!BC", "!B", "*A!B*C"),
+        (SemanticEditCommand::ToggleStrikethrough, "~A~!BC", "!B", "~~A!B~~C"),
+    ] {
+        assert_eq!(toggle_selected(source, selected, command), expected);
+    }
+}
+
+#[test]
+fn adjacent_inline_styles_keep_the_other_emphasis_on_both_sides() {
+    use crate::parser::{MarkdownEvent, MarkdownTag, parse_markdown};
+    let source = "***甲***B***乙***";
+    for (command, outer, inner) in [
+        (SemanticEditCommand::ToggleBold, MarkdownTag::Strong, MarkdownTag::Emphasis),
+        (SemanticEditCommand::ToggleItalic, MarkdownTag::Emphasis, MarkdownTag::Strong),
+    ] {
+        let formatted = toggle_selected(source, "B", command.clone());
+        let parsed = parse_markdown(&formatted);
+        let mut active = Vec::new();
+        let mut runs = Vec::new();
+        for event in parsed.events {
+            match event {
+                MarkdownEvent::Start(tag) => active.push(tag),
+                MarkdownEvent::End(_) => {
+                    active.pop();
+                }
+                MarkdownEvent::Text(text) => runs.push((text, active[1..].to_vec())),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            runs,
+            [
+                ("甲".into(), vec![outer.clone(), inner.clone()]),
+                ("B".into(), vec![outer.clone()]),
+                ("乙".into(), vec![outer, inner]),
+            ],
+            "{formatted}"
+        );
+        assert_eq!(toggle_selected(&formatted, "B", command), source);
+    }
+}
+
+#[test]
+fn splitting_alternate_inline_styles_uses_word_internal_delimiters() {
+    for (command, source, expected) in [
+        (SemanticEditCommand::ToggleBold, "__甲B乙__", "**甲**B**乙**"),
+        (SemanticEditCommand::ToggleItalic, "_甲B乙_", "*甲*B*乙*"),
+        (SemanticEditCommand::ToggleStrikethrough, "~甲B乙~", "~~甲~~B~~乙~~"),
+    ] {
+        assert_eq!(toggle_selected(source, "B", command), expected);
+    }
+}
+
+#[test]
+fn adjacent_inline_styles_only_rewrite_the_changed_boundaries_across_blocks() {
+    let source = "**甲**B\n\nC**乙**";
+    let start = source.find('B').expect("first selected letter");
+    let end = source.find('C').expect("last selected letter") + "C".len();
+    let plan =
+        plan_semantic_edit(source, 1, end, Some(start..end), SemanticEditCommand::ToggleBold);
+    let SemanticEditPlan::Apply(transaction) = plan else {
+        panic!("expected one undoable edit");
+    };
+    assert_eq!(
+        transaction.replacements,
+        [ui::plugin::TextReplacement {
+            range: "**甲".len()..end + "**".len(),
+            text: "B**\n\n**C".into(),
+        }]
+    );
+    assert_eq!(
+        transaction.selection_after,
+        ui::plugin::EditSelection::Caret("**甲B**\n\n**C".len())
+    );
+}
+
+#[test]
+fn splitting_inline_styles_keeps_spaces_outside_delimiters() {
+    for (command, marker) in [
+        (SemanticEditCommand::ToggleBold, "**"),
+        (SemanticEditCommand::ToggleItalic, "*"),
+        (SemanticEditCommand::ToggleStrikethrough, "~~"),
+    ] {
+        let source = format!("{marker}甲 B 乙{marker}");
+        assert_eq!(
+            toggle_selected(&source, "B", command),
+            format!("{marker}甲{marker} B {marker}乙{marker}")
+        );
+    }
+}
+
 #[test]
 fn inline_commands_format_each_selected_paragraph() {
     let mut mismatches = Vec::new();
