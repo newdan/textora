@@ -338,11 +338,19 @@ impl<'a> Journal<'a> {
     }
 
     pub(super) fn update(&self, operation: &Operation) -> Result<(), Error> {
-        let changed = self.transaction.execute(
+        Self::update_in(&self.transaction, &self.source_id, operation)
+    }
+
+    pub(super) fn update_in(
+        transaction: &Transaction<'_>,
+        source_id: &str,
+        operation: &Operation,
+    ) -> Result<(), Error> {
+        let changed = transaction.execute(
             "UPDATE outbox_operations SET state = ?3, record = ?4
               WHERE source_id = ?1 AND operation_id = ?2",
             params![
-                self.source_id,
+                source_id,
                 operation.id.to_string(),
                 state(&operation.phase),
                 serde_json::to_string(operation)?

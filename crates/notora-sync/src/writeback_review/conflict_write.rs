@@ -1,6 +1,7 @@
-use super::{ReviewState, enqueue_selection, preview};
+use super::{ReviewScope, ReviewState, enqueue_review_locked, preview};
 use crate::conflict::ConflictVersion;
 use crate::engine::{ConflictResolution, ConflictResolutionJob, ItemState, Reader};
+use crate::outbox::{Operation, Outbox};
 use crate::store::Mapping;
 use crate::write_dispatch::VerifiedWriteCapabilities;
 use uuid::Uuid;
@@ -9,6 +10,7 @@ use uuid::Uuid;
 pub enum ConflictWrite {
     Overwrite,
     SaveCopy,
+    Merge(Uuid),
 }
 
 pub fn enqueue_conflict_write(
@@ -18,8 +20,19 @@ pub fn enqueue_conflict_write(
     choice: ConflictWrite,
     policy: &VerifiedWriteCapabilities,
 ) -> Result<Uuid, Box<dyn std::error::Error>> {
+    Ok(enqueue_reviewed_conflict(job, mapping, expected, choice, policy)?.id)
+}
+
+/// 连续保存可能复用队列 ID。持有写锁时取得完整操作，发送前再逐字段核对。
+pub fn enqueue_reviewed_conflict(
+    job: &ConflictResolutionJob<'_, impl Reader>,
+    mapping: &Mapping,
+    expected: &ConflictVersion,
+    choice: ConflictWrite,
+    policy: &VerifiedWriteCapabilities,
+) -> Result<Operation, Box<dyn std::error::Error>> {
     let notebook = &mapping.notebook_id;
-    let conflict = job
+    let mut conflict = job
         .store
         .conflicts(job.source)?
         .into_iter()
@@ -38,6 +51,20 @@ pub fn enqueue_conflict_write(
         return Err("笔记归属、写入授权或冲突版本已变化".into());
     }
     let note_id = match choice {
+        ConflictWrite::Merge(revision) if policy.allows_edit(notebook) => {
+            let draft = job
+                .store
+                .merge_draft(job.source, expected)?
+                .filter(|draft| draft.revision == revision)
+                .ok_or("合并稿已变化，请重新确认")?;
+            if job.resolve(expected, ConflictResolution::UseMergeDraft(revision))?
+                != ItemState::Applied
+            {
+                return Err("请结束编辑并重新核对冲突".into());
+            }
+            conflict.local = Some(job.store.put_object(draft.markdown.as_bytes())?);
+            base.note_id
+        }
         ConflictWrite::Overwrite if policy.allows_edit(notebook) => {
             if job.resolve(expected, ConflictResolution::UseLocalSnapshot)? != ItemState::Applied {
                 return Err("请结束编辑并重新核对冲突".into());
@@ -54,10 +81,24 @@ pub fn enqueue_conflict_write(
         return Err("笔记本映射已变化".into());
     }
     validate_choice(&review, note_id, &conflict, expected, choice, policy)?;
-    Ok(enqueue_selection(job.store, job.catalog, job.source, &review, &[note_id])?
-        .pop()
-        .ok_or("没有可发送的变更")?
-        .operation?)
+    let lease = job.store.acquire_writer()?;
+    let id = enqueue_review_locked(
+        job.store,
+        job.catalog,
+        job.source,
+        &review,
+        &[note_id],
+        ReviewScope::Individual,
+        &lease,
+    )?
+    .pop()
+    .ok_or("没有可发送的变更")?
+    .operation?;
+    Outbox::open(job.store)?
+        .operations(job.source)?
+        .into_iter()
+        .find(|operation| operation.id == id && operation.note_id == note_id)
+        .ok_or_else(|| "找不到刚确认的发送记录".into())
 }
 
 fn validate_choice(
@@ -78,7 +119,7 @@ fn validate_choice(
         return Err("本地版本已保留，请核对变更及附件后再发送".into());
     };
     let valid = match choice {
-        ConflictWrite::Overwrite => {
+        ConflictWrite::Overwrite | ConflictWrite::Merge(_) => {
             conflict.local.as_ref() == Some(&change.markdown_digest)
                 && conflict.local_title.as_ref() == Some(&entry.title)
                 && change.remote.as_ref().is_some_and(|remote| {

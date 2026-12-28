@@ -6,8 +6,8 @@ mod recycle_batch;
 mod transition;
 
 pub(crate) use matching_pull::{
-    QueuedSaveProof, prove_conflict_adoption, prove_matching_save, settle_conflict_adoption,
-    settle_matching_save,
+    QueuedSaveProof, advance_unchanged_content, prove_conflict_adoption, prove_matching_save,
+    settle_conflict_adoption, settle_matching_save,
 };
 pub use recycle_batch::RecycleApproval;
 pub(crate) use recycle_batch::RecycleQueueEntry;

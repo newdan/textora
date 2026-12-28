@@ -513,6 +513,25 @@ pub struct WriteDispatchJob<'a> {
 }
 
 impl WriteDispatchJob<'_> {
+    /// Dispatch only the reviewed save. Keep the device, notebook and version gates of a full sync.
+    pub fn run_reviewed_locked(
+        &self,
+        operation: &Operation,
+        device: &WriteDevice,
+        lease: &WriterLease,
+    ) -> Result<WriteDispatchOutcome, Error> {
+        if self.control.is_paused() || !self.session.matches_write_source(self.source) {
+            return Ok(WriteDispatchOutcome::Idle);
+        }
+        self.store.require_writer_lease(lease)?;
+        self.store.require_active(self.source)?;
+        let grants =
+            grants_for_deployments(self.source, self.session, release_deployments(), || {
+                self.session.write_release_evidence(true)
+            });
+        self.dispatch_locked(grants, DispatchAuthority::Reviewed(device, operation), lease)
+    }
+
     pub fn run_locked(
         &self,
         scope: &PullScope,
@@ -612,6 +631,7 @@ struct DispatchOptions<'a> {
 #[derive(Clone, Copy)]
 enum DispatchAuthority<'a> {
     Device(&'a WriteDevice),
+    Reviewed(&'a WriteDevice, &'a Operation),
     RecoverCreates(&'a PullScope),
     RecoverWrites(&'a PullScope),
     #[cfg(test)]
@@ -627,7 +647,7 @@ impl<'a> DispatchAuthority<'a> {
     ) -> Option<WritePermit<'a>> {
         match self {
             Self::RecoverCreates(_) | Self::RecoverWrites(_) => None,
-            Self::Device(device) => device
+            Self::Device(device) | Self::Reviewed(device, _) => device
                 .authorized_epoch(store, source, lease)
                 .ok()
                 .flatten()
@@ -791,6 +811,11 @@ impl WriteDispatch<'_> {
             _ => &PullScope::Full,
         };
         for operation in operations {
+            if let DispatchAuthority::Reviewed(_, expected) = authority
+                && &operation != expected
+            {
+                continue;
+            }
             if self.control.is_paused() {
                 return Ok(WriteDispatchOutcome::Idle);
             }

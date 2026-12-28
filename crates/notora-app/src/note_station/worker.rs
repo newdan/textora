@@ -1,3 +1,4 @@
+mod review;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -677,6 +678,7 @@ impl Worker {
                 self.view.message = format!("冲突快照已导出至 {}", directory.display());
             }
             SyncAction::DismissConflict => self.view.conflict_review = None,
+            SyncAction::ApplyReview(batch) => self.apply_review(&batch, emit)?,
             SyncAction::PreserveConflictCopy(version) => self.preserve_conflict_copy(&version)?,
             SyncAction::InspectConflict(object_id) => {
                 self.view.message.clear();
@@ -698,7 +700,7 @@ impl Worker {
                 self.view.message = "合并稿已记录，可继续处理此冲突。".to_owned();
             }
             SyncAction::QueueConflictWrite { version, choice } => {
-                self.queue_conflict_write(&version, choice)?
+                self.queue_conflict_write(&version, choice)?;
             }
             SyncAction::ResolveConflict { version, choice } => {
                 self.resolve_conflict(&version, choice)?
@@ -1351,7 +1353,7 @@ impl Worker {
         &mut self,
         version: &notora_sync::conflict::ConflictVersion,
         choice: writeback_review::ConflictWrite,
-    ) -> Result<(), Failure> {
+    ) -> Result<notora_sync::outbox::Operation, Failure> {
         let (store, source) = self.active_store()?;
         let session = self.session_for_source(&source).ok_or("请先登录 DSM")?;
         let baseline = Self::bound_baseline(store, &source, &version.object_id)?;
@@ -1360,7 +1362,16 @@ impl Worker {
             .mappings
             .iter()
             .find(|mapping| {
-                mapping.notebook_id == baseline.notebook_id && self.view.can_queue_copy(mapping)
+                mapping.notebook_id == baseline.notebook_id
+                    && match choice {
+                        writeback_review::ConflictWrite::SaveCopy => {
+                            self.view.can_queue_copy(mapping)
+                        }
+                        _ => self
+                            .view
+                            .choices(&version.object_id)
+                            .contains(&super::review::Decision::Local),
+                    }
             })
             .ok_or("请核对笔记本写入权限")?;
         let catalog = Catalog::open(&self.workspace.metadata_directory().join("catalog.sqlite3"))?;
@@ -1373,9 +1384,11 @@ impl Worker {
             control: &self.control,
         };
         let policy = write_dispatch::verified_write_capabilities(&source, session);
-        writeback_review::enqueue_conflict_write(&job, mapping, version, choice, &policy)?;
+        let operation =
+            writeback_review::enqueue_reviewed_conflict(&job, mapping, version, choice, &policy)?;
         self.view.conflict_review = None;
         self.view.message = match choice {
+            writeback_review::ConflictWrite::Merge(_) => "已应用合并稿，等待上传。",
             writeback_review::ConflictWrite::Overwrite => {
                 "已排队覆盖所选远端版本，若版本再次变化将停止发送。"
             }
@@ -1384,7 +1397,8 @@ impl Worker {
             }
         }
         .to_owned();
-        self.refresh()
+        self.refresh()?;
+        Ok(operation)
     }
 
     fn resolve_conflict(
@@ -1543,6 +1557,7 @@ impl Worker {
             self.view.recycle_preview = None;
             self.view.local_changes = None;
             self.view.active_conflict_ids = Arc::default();
+            self.view.review = Default::default();
             self.view.conflict_history_ids = Arc::default();
             self.view.legacy_candidates = Arc::default();
             self.view.manual_legacy_selection = None;
@@ -2296,6 +2311,24 @@ impl Worker {
             .collect::<Vec<_>>();
         Arc::make_mut(&mut self.view.items).extend(missing);
         let conflicts = store.conflicts(source)?;
+        self.view.review.versions = Arc::new(
+            conflicts
+                .iter()
+                .filter(|c| {
+                    c.local.is_some() && c.remote_state == engine::ConflictRemoteState::Active
+                })
+                .map(|c| {
+                    Ok((c.remote.object_id.clone(), notora_sync::conflict::conflict_version(c)?))
+                })
+                .collect::<Result<HashMap<_, _>, StoreError>>()?,
+        );
+        for item in Arc::make_mut(&mut self.view.items).iter_mut() {
+            if item.state == ItemState::Conflict
+                && !conflicts.iter().any(|c| c.remote.object_id == item.object_id)
+            {
+                item.state = ItemState::LocalOnly;
+            }
+        }
         self.view.active_conflict_ids =
             Arc::new(conflicts.iter().map(|conflict| conflict.remote.object_id.clone()).collect());
         for conflict in conflicts {

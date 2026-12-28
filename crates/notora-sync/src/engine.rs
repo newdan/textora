@@ -1398,8 +1398,7 @@ impl<R: Reader> PullContext<'_, R> {
         {
             return self.apply_staged(&intent, conflict.base.as_ref());
         }
-        self.refresh_conflict(listing, mapping, conflict, force_detail)?;
-        Ok(ItemState::Conflict)
+        self.refresh_conflict(listing, mapping, conflict, force_detail)
     }
 
     fn refresh_conflict(
@@ -1408,9 +1407,9 @@ impl<R: Reader> PullContext<'_, R> {
         mapping: &Mapping,
         conflict: &Conflict,
         force_detail: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<ItemState, Error> {
         if listing.disposition == Disposition::Encrypted {
-            return Ok(());
+            return Ok(ItemState::Conflict);
         }
         let remote = &conflict.remote;
         let same_remote =
@@ -1424,25 +1423,49 @@ impl<R: Reader> PullContext<'_, R> {
             && local.matches_attachment_snapshot(conflict.local_attachments.as_ref());
         if listing.disposition == Disposition::Recycled {
             if same_remote && same_local && conflict.remote_state == ConflictRemoteState::Recycled {
-                return Ok(());
+                return Ok(ItemState::Conflict);
             }
-            return self.record_recycled_conflict(listing, conflict.base.as_ref(), remote, &local);
+            self.record_recycled_conflict(listing, conflict.base.as_ref(), remote, &local)?;
+            return Ok(ItemState::Conflict);
         }
         let same_active_remote = same_remote
             && conflict.remote_state == ConflictRemoteState::Active
             && remote.converter_version == CONVERTER_VERSION
             && publication::note_title(&listing.title) == remote.title
             && self.attachment_hint_matches(remote);
-        let remote = if same_active_remote && same_path && !force_detail {
-            if same_local || (conflict.local_attachments.is_none() && local.matches(remote)) {
-                return Ok(());
-            }
+        let cached = same_active_remote && same_path && !force_detail;
+        let mut remote = if cached {
             remote.clone()
         } else {
             let detail = self.read_detail(listing)?;
             verify_listing(listing, &detail.listing)?;
             prepare(self, &detail, mapping, Some(remote), &local)?
         };
+        if let Some(base) = &conflict.base
+            && local.digest.is_some()
+            && local.path.as_ref() == Some(&base.relative_path)
+            && mapping.contains_note_path(&base.relative_path)
+            && conflict.remote_state == ConflictRemoteState::Active
+        {
+            if same_remote_content(base, &remote) {
+                return self.advance_metadata(base, &remote, &local);
+            }
+            if publication::adopt_matching_save(
+                self.store,
+                &mapping.directory,
+                base,
+                &mut remote,
+                &local,
+                false,
+            )? {
+                let proof =
+                    crate::outbox::prove_matching_save(self.store, self.source, base, &remote)?;
+                return self.publish_download(Some(base), &local, remote, proof);
+            }
+        }
+        if cached && same_local {
+            return Ok(ItemState::Conflict);
+        }
         capture_conflict(
             self.store,
             self.source,
@@ -1450,7 +1473,31 @@ impl<R: Reader> PullContext<'_, R> {
             &local,
             remote,
             ConflictRemoteState::Active,
-        )
+        )?;
+        Ok(ItemState::Conflict)
+    }
+
+    fn advance_metadata(
+        &self,
+        base: &Baseline,
+        target: &Baseline,
+        local: &Local,
+    ) -> Result<ItemState, Error> {
+        publication::restore_missing_resources(self.workspace, self.store, target, &|note_id| {
+            self.attachment_published(note_id)
+        })?;
+        // Preserve accepted local Markdown spellings, titles and paths, even during a local edit.
+        let mut refreshed = base.clone();
+        refreshed.version.clone_from(&target.version);
+        refreshed.metadata.clone_from(&target.metadata);
+        let transaction =
+            self.store.connection().unchecked_transaction().map_err(StoreError::from)?;
+        if base.version != target.version && Outbox::is_initialized(self.store)? {
+            crate::outbox::advance_unchanged_content(&transaction, self.source, base, target)?;
+        }
+        Store::publish_baseline(&transaction, self.source, &refreshed)?;
+        transaction.commit().map_err(StoreError::from)?;
+        Ok(if local.matches(base) { ItemState::Unchanged } else { ItemState::LocalOnly })
     }
 
     fn record_recycled_conflict(
@@ -1593,9 +1640,21 @@ impl<R: Reader> PullContext<'_, R> {
         let mut target = prepare(self, &detail, mapping, base, local)?;
         let note_id = Some(target.note_id);
         let target_in_scope = mapping.contains_note_path(&target.relative_path);
+        if let Some(base) = base
+            && target_in_scope
+            && local.path.as_ref() == Some(&base.relative_path)
+            && local.digest.is_some()
+            && same_remote_content(base, &target)
+            && (base.version != target.version || base.metadata != target.metadata)
+        {
+            return Ok((note_id, self.advance_metadata(base, &target, local)?));
+        }
         let matched_queued_save =
             if let Some(base) = base.filter(|base| !target_in_scope || !local.matches(base)) {
-                if same_remote_revision(base, &target) {
+                if same_remote_content(base, &target)
+                    && base.version == target.version
+                    && base.metadata == target.metadata
+                {
                     publication::restore_missing_resources(
                         self.workspace,
                         self.store,
@@ -1630,6 +1689,16 @@ impl<R: Reader> PullContext<'_, R> {
             } else {
                 None
             };
+        Ok((note_id, self.publish_download(base, local, target, matched_queued_save)?))
+    }
+
+    fn publish_download(
+        &self,
+        base: Option<&Baseline>,
+        local: &Local,
+        target: Baseline,
+        matched_queued_save: Option<crate::outbox::QueuedSaveProof>,
+    ) -> Result<ItemState, Error> {
         let intent = Intent {
             expected_body: local.digest.clone(),
             expected_title: local.title.clone(),
@@ -1640,8 +1709,7 @@ impl<R: Reader> PullContext<'_, R> {
             discarded_queued_saves: Vec::new(),
         };
         self.store.stage(self.source, &intent)?;
-        let state = self.apply_staged(&intent, base)?;
-        Ok((note_id, state))
+        self.apply_staged(&intent, base)
     }
 
     fn apply_staged(&self, intent: &Intent, base: Option<&Baseline>) -> Result<ItemState, Error> {
@@ -1684,13 +1752,12 @@ impl<R: Reader> PullContext<'_, R> {
     }
 }
 
-fn same_remote_revision(base: &Baseline, target: &Baseline) -> bool {
+fn same_remote_content(base: &Baseline, target: &Baseline) -> bool {
     base.object_id == target.object_id
         && base.notebook_id == target.notebook_id
-        && base.version == target.version
         && base.title == target.title
         && base.html == target.html
-        && base.metadata == target.metadata
+        && base.markdown == target.markdown
         && base.converter_version == target.converter_version
         && base.resources == target.resources
         && base.local_attachment_aliases == target.local_attachment_aliases

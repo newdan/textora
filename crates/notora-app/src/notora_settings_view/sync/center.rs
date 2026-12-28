@@ -6,6 +6,7 @@ use crate::state::SyncCenterTarget;
 pub(super) const RECORDS_ID: WidgetId = WidgetId(0x6e73_796e_0001_0001);
 pub(super) const OUTBOX_ID: WidgetId = WidgetId(0x6e73_796e_0001_0002);
 const SETTINGS_ID: WidgetId = WidgetId(0x6e73_796e_0001_0003);
+pub(super) const ISSUES_ID: WidgetId = WidgetId(0x6e73_796e_0001_0005);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CenterPage {
@@ -13,6 +14,7 @@ pub(super) enum CenterPage {
     CurrentNote,
     Records,
     Outbox,
+    Issues,
 }
 
 pub(in crate::notora_settings_view) struct CenterNavigation {
@@ -22,6 +24,10 @@ pub(in crate::notora_settings_view) struct CenterNavigation {
 }
 
 impl NotoraSettingsView {
+    pub(crate) fn shows_sync_issues(&self) -> bool {
+        self.center.as_ref().is_some_and(|center| center.page == CenterPage::Issues)
+    }
+
     pub(crate) fn center_is_open(&self) -> bool {
         self.center.is_some()
     }
@@ -50,7 +56,7 @@ impl NotoraSettingsView {
         true
     }
 
-    fn reset_page_controls(&mut self) {
+    pub(super) fn reset_page_controls(&mut self) {
         self.set_control_focus(None);
         self.form.reset_scroll();
         self.form_needs_layout = true;
@@ -71,6 +77,9 @@ impl NotoraSettingsView {
             return Some(SettingsOverlayAction::NoteStation(dismiss));
         }
         match self.center.as_ref().map(|center| center.page) {
+            Some(CenterPage::Issues) if self.back_from_issue() => {
+                Some(SettingsOverlayAction::ViewChanged)
+            }
             Some(CenterPage::Overview) => None,
             Some(_) => {
                 self.reset_center_page();
@@ -82,7 +91,12 @@ impl NotoraSettingsView {
 
     pub(super) fn center_control(&mut self, id: WidgetId) -> Option<SettingsOverlayAction> {
         let center = self.center.as_mut()?;
+        if id == ISSUES_ID {
+            self.sync_draft.review = None;
+            self.sync_draft.issues.show_list(&self.input.sync);
+        }
         center.page = match id {
+            ISSUES_ID => CenterPage::Issues,
             RECORDS_ID => CenterPage::Records,
             OUTBOX_ID => CenterPage::Outbox,
             SETTINGS_ID => return Some(SettingsOverlayAction::OpenSyncSettings),
@@ -98,6 +112,7 @@ impl NotoraSettingsView {
         snapshot: &SyncView,
     ) -> Vec<FormSection> {
         match page {
+            CenterPage::Issues => self.issue_sections(snapshot),
             CenterPage::Overview => {
                 let mut sections = vec![self.overview_section(snapshot)];
                 if first_sync_available(snapshot)
@@ -155,6 +170,34 @@ impl NotoraSettingsView {
                 "笔记列表",
                 "重新核对本地及群晖笔记。",
                 "刷新预览",
+                true,
+            ));
+        }
+        let issues = snapshot.review_entries();
+        if !issues.is_empty() {
+            let conflicts = issues
+                .iter()
+                .filter(|entry| {
+                    matches!(entry.task, crate::note_station::review::Task::Conflict(..))
+                })
+                .count();
+            let label = format!("{} 篇笔记待处理", issues.len());
+            rows.insert(
+                0,
+                self.sync_button(
+                    ISSUES_ID,
+                    &label,
+                    &format!("{conflicts} 篇冲突 · 可逐篇比较或批量处理"),
+                    "处理问题",
+                    true,
+                ),
+            );
+        } else if !snapshot.review.history.is_empty() {
+            rows.push(self.sync_button(
+                ISSUES_ID,
+                "处理记录",
+                "查看本次连接期间的处理结果。",
+                "查看结果",
                 true,
             ));
         }
@@ -287,22 +330,12 @@ impl NotoraSettingsView {
     }
 
     fn records_row(&self, snapshot: &SyncView, first_sync: bool) -> FormRow {
-        let abnormal = snapshot
-            .items
-            .iter()
-            .any(|item| item.state.requires_attention() || snapshot.has_active_conflict(item));
         let description = if first_sync {
             "查看之前的同步记录。"
         } else {
             snapshot.full_pull_failure.as_deref().unwrap_or(&snapshot.message)
         };
-        self.sync_button(
-            RECORDS_ID,
-            "同步记录",
-            description,
-            if abnormal { "查看问题" } else { "查看记录" },
-            true,
-        )
+        self.sync_button(RECORDS_ID, "同步记录", description, "查看记录", true)
     }
 
     fn primary_row(&self, snapshot: &SyncView, id: WidgetId, label: &str) -> FormRow {
