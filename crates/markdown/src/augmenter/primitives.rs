@@ -56,6 +56,29 @@ pub(in crate::augmenter) fn fenced_continuation_prefix(
     Some(prefix)
 }
 
+// 跨容器时只在共同的引用层级补分隔。沿用当前行的全部前缀会多出一行空引用。
+pub(in crate::augmenter) fn boundary_separator(
+    source: &str,
+    next_start: usize,
+    prefix: &str,
+) -> Option<String> {
+    let next = source.get(next_start..)?.split('\n').next()?;
+    if next.trim_matches([' ', '\t', '\r', '>']).is_empty() {
+        return None;
+    }
+    let mut following = next;
+    let mut shared_prefix = "";
+    for (index, _) in prefix.match_indices('>') {
+        let Some(rest) = following.trim_start_matches([' ', '\t']).strip_prefix('>') else {
+            break;
+        };
+        shared_prefix = &prefix[..=index];
+        following = rest;
+    }
+    let newline = preferred_newline_sequence(source, next_start);
+    Some(format!("{newline}{shared_prefix}"))
+}
+
 /// Create one editable paragraph using the same separator roles as the layout tree.
 pub(in crate::augmenter) fn emit_block_break(
     source: &MarkdownSource<'_>,
@@ -108,11 +131,8 @@ pub(in crate::augmenter) fn emit_paragraph_before(
     };
     let insertion_unit =
         format!("{}{continuation_prefix}", preferred_newline_sequence(source, insert_at));
-    let insertion = insertion_unit.repeat(preceding_paragraph_insertion_count(
-        source,
-        insert_at,
-        &insertion_unit,
-    ));
+    let hidden = insertion_creates_hidden_separator(source, insert_at, &insertion_unit, insert_at);
+    let insertion = insertion_unit.repeat(1 + usize::from(hidden));
     let augmentation = EditAugmentation {
         cursor_byte_after: current_byte + insertion.len(),
         replace_range: Some(insert_at..insert_at),
@@ -122,26 +142,30 @@ pub(in crate::augmenter) fn emit_paragraph_before(
     augmentation
 }
 
-pub(in crate::augmenter) fn preceding_paragraph_insertion_count(
+fn paragraphs_after_replacement(
+    source: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+) -> crate::builder::EditableParagraphMap {
+    let mut candidate = source.to_owned();
+    candidate.replace_range(range, replacement);
+    let candidate = MarkdownSource::owned(candidate);
+    crate::builder::EditableParagraphMap::from_blocks(&candidate.structure().blocks, &candidate)
+}
+
+pub(in crate::augmenter) fn insertion_creates_hidden_separator(
     source: &str,
     insert_at: usize,
     insertion: &str,
-) -> usize {
-    let mut prospective = source.to_owned();
-    prospective.insert_str(insert_at, insertion);
-    let prospective = MarkdownSource::owned(prospective);
-    let document = prospective.structure();
-    let paragraphs =
-        crate::builder::EditableParagraphMap::from_blocks(&document.blocks, &prospective);
-    let hidden = paragraphs.run_at_byte(insert_at).is_some_and(|run| {
+    anchor: usize,
+) -> bool {
+    let paragraphs = paragraphs_after_replacement(source, insert_at..insert_at, insertion);
+    paragraphs.run_at_byte(anchor).is_some_and(|run| {
         run.lines
             .iter()
-            .position(|line| {
-                line.source_range.start <= insert_at && insert_at <= line.source_range.end
-            })
+            .position(|line| line.source_range.start <= anchor && anchor <= line.source_range.end)
             .is_some_and(|index| index < run.hidden_separator_count)
-    });
-    1 + usize::from(hidden)
+    })
 }
 
 pub(in crate::augmenter) fn leading_heading_list_start(
@@ -457,14 +481,26 @@ pub(in crate::augmenter) fn inline_break_raw_span_at_cursor(
     if let Some(span) = ast_inline_break_raw_span(source, current_byte) {
         return Some(span);
     }
+    unprojected_hard_break(source, current_byte)
+}
+
+// 连续反斜杠可能让光标落在解析事件之前。只有真实硬换行或编辑器保留的
+// 空续行可以消耗物理换行，块尾的字面反斜杠和空格不构成跨块换行。
+fn unprojected_hard_break(
+    source: &MarkdownSource<'_>,
+    current_byte: usize,
+) -> Option<std::ops::Range<usize>> {
     let boundary = hard_break_boundary_after(source, current_byte)?;
-    let is_terminal_or_inline = boundary.end == source.len()
-        || !crate::builder::EditableParagraphMap::from_blocks(&source.structure().blocks, source)
-            .run_at_byte(boundary.end)
-            .is_some_and(|run| {
-                run.lines.first().is_some_and(|line| line.source_range.start == boundary.end)
-            });
-    is_terminal_or_inline.then_some(boundary)
+    if boundary.start != current_byte
+        && ast_inline_break_raw_span(source, boundary.start).is_some_and(|span| span == boundary)
+    {
+        return Some(boundary);
+    }
+    let (_, _, end) = locate_snapshot_line_bounds(source, boundary.end)?;
+    source
+        .structure()
+        .is_hard_break_continuation(source, source_line_content_end(source, end))
+        .then_some(boundary)
 }
 
 pub(in crate::augmenter) fn inline_break_span_at_cursor(
@@ -522,16 +558,7 @@ pub(in crate::augmenter) fn inline_break_span_at_cursor(
         return best;
     }
 
-    let boundary = hard_break_boundary_after(source, current_byte)?;
-    let is_terminal_or_inline = boundary.end == source.len()
-        || !crate::builder::EditableParagraphMap::from_blocks(&source.structure().blocks, source)
-            .run_at_byte(boundary.end)
-            .is_some_and(|run| {
-                run.lines.first().is_some_and(|line| line.source_range.start == boundary.end)
-            });
-    if !is_terminal_or_inline {
-        return None;
-    }
+    let boundary = unprojected_hard_break(source, current_byte)?;
     let end = absorb_following_line_horizontal_whitespace(source, boundary.end);
     Some(boundary.start..end)
 }
@@ -817,11 +844,28 @@ pub(in crate::augmenter) fn emit_replace_current_line(
 ) -> Option<EditAugmentation> {
     let (start, _, line_end) = locate_source_line_bounds(source, current_byte)?;
     let content_end = source_line_content_end(source, line_end);
-    let aug = EditAugmentation {
+    let mut aug = EditAugmentation {
         insert_text: Some(parent_prefix.to_owned()),
         replace_range: Some(start..content_end),
         cursor_byte_after: start + parent_prefix.len(),
     };
+    if start > 0 && content_end < source.len() {
+        let paragraphs = paragraphs_after_replacement(source, start..content_end, parent_prefix);
+        // 去掉标记后，这一行可能成为隐藏的块分隔。优先复用紧接着的可编辑行。
+        if let Some(run) = paragraphs.run_at_byte(aug.cursor_byte_after)
+            && run.hidden_separator_count > 0
+            && run.lines.first()?.source_range.start == start
+        {
+            if let Some(next) = run.lines.get(run.hidden_separator_count) {
+                aug.cursor_byte_after = next.source_byte;
+            } else {
+                let newline = preferred_newline_sequence(source, content_end);
+                let insertion = format!("{parent_prefix}{newline}{parent_prefix}");
+                aug.cursor_byte_after = start + insertion.len();
+                aug.insert_text = Some(insertion);
+            }
+        }
+    }
     debug_assert_augmentation(&aug, source);
     Some(aug)
 }

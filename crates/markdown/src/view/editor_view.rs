@@ -655,6 +655,17 @@ impl ui::plugin::EditableView for MarkdownEditorView {
         crate::commands::snapshot_table_capabilities(&self.source, cursor_byte)
     }
 
+    fn paste_target(
+        &self,
+        generation: u32,
+        replacement: std::ops::Range<usize>,
+    ) -> ui::plugin::PasteTarget {
+        if self.needs_source_update(generation) {
+            return ui::plugin::PasteTarget::Standalone;
+        }
+        crate::augmenter::paste_target(&self.source, replacement)
+    }
+
     fn paste_preference(&self) -> PastePreference {
         PastePreference::SemanticMarkdown
     }

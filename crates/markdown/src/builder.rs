@@ -459,7 +459,6 @@ struct PendingLine {
 struct ListStackEntry {
     bullet_index: Option<u64>,
     tight: bool,
-    blank_line_before: bool,
 }
 
 pub(crate) fn inline_code_content_range(spelling: &str) -> Range<usize> {
@@ -489,7 +488,8 @@ enum InlineOffsetState {
     ResetAfterLineBreak,
 }
 
-struct MarkdownBuilder {
+struct MarkdownBuilder<'a> {
+    source: &'a str,
     block_stack: Vec<BlockNode>,
     pending_line: PendingLine,
     text_style_stack: Vec<TextStyleMod>,
@@ -507,9 +507,10 @@ struct MarkdownBuilder {
     last_html_block_end: Option<usize>,
 }
 
-impl MarkdownBuilder {
-    fn new() -> Self {
+impl<'a> MarkdownBuilder<'a> {
+    fn new(source: &'a str) -> Self {
         Self {
+            source,
             block_stack: vec![BlockNode {
                 kind: BlockKind::Container,
                 children: vec![],
@@ -602,7 +603,12 @@ impl MarkdownBuilder {
             {
                 node.text_lines.push(String::new());
                 node.text_styles.push(Vec::new());
-                node.projected_lines.push(TextProjectionBuilder::default().finish(block_end));
+                // 解析器的块范围可能包含后续换行，空列表项只能占用标记所在行。
+                let start = node.block_range.start;
+                let anchor = self.source[start..block_end]
+                    .find(['\r', '\n'])
+                    .map_or(block_end, |offset| start + offset);
+                node.projected_lines.push(ProjectedText::direct("", anchor));
             }
             if let Some(&block_start) = self.block_source_starts.last() {
                 node.source_range = BlockSourceSpan::Continuous(block_start..block_end);
@@ -656,10 +662,21 @@ impl MarkdownBuilder {
                 _ => None,
             })
             .is_some_and(|url| url == text || url.strip_prefix("mailto:") == Some(text));
+        // 解析器把转义符留在文本事件之前，事件本身可能还包含后续普通文字。
+        let escaped = self.code_block_depth == 0
+            && source_range.start > self.pending_line.last_source_end
+            && self.source.as_bytes()[source_range.start - 1] == b'\\'
+            && text.as_bytes().first().is_some_and(u8::is_ascii_punctuation);
         self.append_text_and_style(text);
         self.record_pending_source_end(source_range.end);
         if is_technical_link {
             self.pending_line.projection.push_verbatim(text, source_range);
+        } else if escaped {
+            let end = source_range.start + 1;
+            self.pending_line.projection.push_collapsed(&text[..1], source_range.start - 1..end);
+            if text.len() > 1 {
+                self.pending_line.projection.push_direct(&text[1..], end..source_range.end);
+            }
         } else {
             self.pending_line.projection.push_direct(text, source_range);
         }
@@ -914,8 +931,8 @@ impl MarkdownBuilder {
         self.last_html_block_end = Some(event_end);
     }
 
-    fn push_list(&mut self, start: Option<u64>, tight: bool, blank_line_before: bool) {
-        self.list_stack.push(ListStackEntry { bullet_index: start, tight, blank_line_before });
+    fn push_list(&mut self, start: Option<u64>, tight: bool) {
+        self.list_stack.push(ListStackEntry { bullet_index: start, tight });
     }
 
     fn pop_list(&mut self) {
@@ -987,7 +1004,7 @@ impl MarkdownDoc {
     ) -> Self {
         #[cfg(test)]
         MARKDOWN_STRUCTURE_BUILD_COUNT.with(|count| count.set(count.get() + 1));
-        let mut builder = MarkdownBuilder::new();
+        let mut builder = MarkdownBuilder::new(&parsed.source);
         let mut image_depth = 0usize;
 
         for (event_idx, event) in parsed.events.iter().enumerate() {
@@ -1021,9 +1038,9 @@ impl MarkdownDoc {
                         builder.push_text_style(TextStyleMod::CodeBlock);
                         builder.push_block(BlockKind::CodeBlock { language: info.clone() });
                     }
-                    MarkdownTag::List(start, tight, blank_line_before) => {
+                    MarkdownTag::List(start, tight, _) => {
                         builder.flush_line_into_current_block();
-                        builder.push_list(*start, *tight, *blank_line_before);
+                        builder.push_list(*start, *tight);
                     }
                     MarkdownTag::Item => {
                         let bullet = if let Some(idx) = builder.next_bullet_index() {
@@ -1032,12 +1049,11 @@ impl MarkdownDoc {
                             ListBullet::Bullet
                         };
                         let is_tight = builder.list_stack.last().is_none_or(|e| e.tight);
-                        // blank_line_before only applies to the first item in the group
-                        let has_blank = !builder
-                            .block_stack
-                            .last()
-                            .is_some_and(|b| matches!(b.kind, BlockKind::ListItem { .. }))
-                            && builder.list_stack.last().is_some_and(|e| e.blank_line_before);
+                        // 编辑器能在同组列表项间显示空段，间距取决于当前项前的实际空行。
+                        let has_blank = crate::parser::has_blank_line_before_offset(
+                            &parsed.source,
+                            builder.current_event_range.start,
+                        );
                         builder.push_block(BlockKind::ListItem {
                             bullet,
                             tight: is_tight,
@@ -1113,6 +1129,11 @@ impl MarkdownDoc {
                         builder.pop_text_style();
                     }
                     MarkdownTagEnd::CodeBlock => {
+                        let range = &mut builder.current_event_range;
+                        if !parsed.is_fenced_code_start(range.start) {
+                            range.end =
+                                crate::augmenter::indented_code_edit_end(&parsed.source, range.end);
+                        }
                         builder.trim_trailing_newline();
                         builder.pop_block();
                         builder.code_block_depth = builder.code_block_depth.saturating_sub(1);

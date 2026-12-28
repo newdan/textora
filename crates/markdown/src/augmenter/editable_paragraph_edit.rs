@@ -41,6 +41,25 @@ pub(super) fn fill_empty_paragraphs(
         return None;
     }
     let document = source.structure();
+    let content_end = super::source_line_content_end(source, line_end);
+    if current_byte == content_end
+        && target.is_empty()
+        && document.is_hard_break_continuation(source, content_end)
+    {
+        if ends_with_blank_line(text) {
+            return None;
+        }
+        let prefix = &source[line_start..content_end];
+        let separator = super::boundary_separator(source, line_end + 1, prefix)?;
+        let mut insertion = paragraph_content(text, prefix);
+        let cursor_byte_after = current_byte + insertion.len();
+        insertion.push_str(&separator);
+        return Some(EditAugmentation {
+            replace_range: Some(target),
+            insert_text: Some(insertion),
+            cursor_byte_after,
+        });
+    }
     let paragraphs = EditableParagraphMap::from_blocks(&document.blocks, source);
     let run = paragraphs.run_at_byte(current_byte)?;
     let line_index = run.lines.iter().position(|line| {
@@ -51,6 +70,75 @@ pub(super) fn fill_empty_paragraphs(
         return None;
     }
     materialize_paragraph(source, target, text, run, line_index)
+}
+
+fn paragraph_content(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || !text.contains(['\r', '\n']) {
+        return text.to_owned();
+    }
+    format_container_multiline_insertion(text, prefix, prefix.trim_end_matches([' ', '\t']))
+}
+
+fn ends_with_blank_line(text: &str) -> bool {
+    text.rsplit_once('\n')
+        .is_some_and(|(_, last_line)| last_line.trim_matches([' ', '\t']).is_empty())
+}
+
+// 粘贴尾部的换行可能刚好充当块分隔。不能把 IME 锚点留在没有排版行的分隔上。
+pub(super) fn resolve_paste_caret(
+    source: &str,
+    cursor: usize,
+    text: &str,
+    edit: Option<EditAugmentation>,
+) -> Option<EditAugmentation> {
+    if !ends_with_blank_line(text) || text.trim().is_empty() {
+        return edit;
+    }
+    let range = edit.as_ref().and_then(|plan| plan.replace_range.clone()).unwrap_or(cursor..cursor);
+    // 文件尾的最后一行本来就可编辑，无需为整篇粘贴再解析一遍。
+    if range.end == source.len() || source.get(range.clone()).is_none() {
+        return edit;
+    }
+    let inserted = edit.as_ref().and_then(|plan| plan.insert_text.as_deref()).unwrap_or(text);
+    let anchor = edit.as_ref().map_or(cursor + text.len(), |plan| plan.cursor_byte_after);
+    let mut candidate = source.to_owned();
+    candidate.replace_range(range.clone(), inserted);
+    let candidate = MarkdownSource::owned(candidate);
+    let paragraphs = EditableParagraphMap::from_blocks(&candidate.structure().blocks, &candidate);
+    let Some(run) = paragraphs.run_at_byte(anchor) else { return edit };
+    let line = &run.lines[0];
+    if run.hidden_separator_count == 0 || anchor > line.source_range.end {
+        return edit;
+    }
+    let mut insertion = inserted.to_owned();
+    let cursor_byte_after = if let Some(next) = run.lines.get(run.hidden_separator_count) {
+        next.source_byte
+    } else if let Some(end) = preceding_text_end(&candidate, line.source_range.start) {
+        end
+    } else {
+        // 围栏、表格等结构末尾不能直接输入，给它们留出独立的可编辑行。
+        let newline = preferred_newline_sequence(source, cursor);
+        insertion.insert_str(anchor - range.start, newline);
+        anchor + newline.len()
+    };
+    Some(EditAugmentation {
+        replace_range: Some(range),
+        insert_text: Some(insertion),
+        cursor_byte_after,
+    })
+}
+
+fn preceding_text_end(source: &MarkdownSource<'_>, line_start: usize) -> Option<usize> {
+    use super::EnterContext;
+    let end = line_start - super::newline_sequence_width_before(source, line_start)?;
+    match super::classify_source(source, end) {
+        EnterContext::TopLevelParagraphEnd
+        | EnterContext::ParagraphInterior
+        | EnterContext::ListItem { .. }
+        | EnterContext::BlockQuoteLine { .. } => Some(end),
+        EnterContext::Heading { .. } => Some(super::atx_heading_merge_end(source, end)),
+        _ => None,
+    }
 }
 
 fn materialize_paragraph(
@@ -68,12 +156,6 @@ fn materialize_paragraph(
         .map(|start| canonical_container_prefix(source, start))
         .unwrap_or_default();
     let newline = preferred_newline_sequence(source, target.start);
-    let formatted_text = if text.contains(['\r', '\n']) && !prefix.is_empty() {
-        let blank_line_prefix = prefix.trim_end_matches([' ', '\t']);
-        format_container_multiline_insertion(text, &prefix, blank_line_prefix)
-    } else {
-        text.to_owned()
-    };
     // A blank edge in the inserted text can supply the separator itself.
     // Keep the empty run's other source lines available as sibling slots.
     let needs_left_separator = line_index == 0
@@ -81,21 +163,24 @@ fn materialize_paragraph(
         && !text.split_once('\n').is_some_and(|(first_line, _)| {
             first_line.strip_suffix('\r').unwrap_or(first_line).trim_matches([' ', '\t']).is_empty()
         });
-    let needs_right_separator = !last_line.newline_range.is_empty()
-        && !text
-            .rsplit_once('\n')
-            .is_some_and(|(_, last_line)| last_line.trim_matches([' ', '\t']).is_empty());
     let mut insertion = String::new();
     if needs_left_separator {
         insertion.push_str(&prefix);
         insertion.push_str(newline);
     }
     insertion.push_str(&prefix);
-    insertion.push_str(&formatted_text);
+    insertion.push_str(&paragraph_content(text, &prefix));
     let cursor_byte_after = first_line.source_range.start + insertion.len();
-    if needs_right_separator {
-        insertion.push_str(newline);
-        insertion.push_str(&prefix);
+    let next_start = last_line.newline_range.end;
+    let same_owner =
+        run.has_following_block || run.lines.last()?.source_range != last_line.source_range;
+    if !last_line.newline_range.is_empty() && !ends_with_blank_line(text) {
+        if same_owner {
+            insertion.push_str(newline);
+            insertion.push_str(&prefix);
+        } else if let Some(separator) = super::boundary_separator(source, next_start, &prefix) {
+            insertion.push_str(&separator);
+        }
     }
     let mut replacement_end = last_line.source_range.end;
     if target.end > replacement_end {

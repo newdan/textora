@@ -419,3 +419,182 @@ fn list_enter_before_blank_separator_keeps_new_item_empty_and_caret_on_it() {
 
 #[path = "view_paragraph_semantics_tests.rs"]
 mod paragraph_semantics;
+
+#[test]
+fn enter_then_composition_keeps_following_block_on_its_own_row() {
+    let mut shaper = shaping::Shaper::new().expect("测试需要字体排版器");
+    block_pairs::for_each_block_boundary(|first, suffix, _| {
+        let source = format!("{first}{suffix}");
+        for dpi in [1.0, 2.0] {
+            check_following_block(&source, first.len(), &mut shaper, dpi);
+        }
+    });
+}
+
+fn check_following_block(source: &str, cursor: usize, shaper: &mut shaping::Shaper, dpi: f32) {
+    let (entered, anchor) = apply_edit(source, cursor, AugmentKind::Enter);
+    check_composition(&entered, anchor, shaper, dpi, VIEWPORT_WIDTH);
+}
+
+fn check_composition(
+    entered: &str,
+    anchor: usize,
+    shaper: &mut shaping::Shaper,
+    dpi: f32,
+    width: f32,
+) {
+    let mut view = MarkdownEditorView::new();
+    let (committed, after) = apply_edit(entered, anchor, AugmentKind::InsertText("新".into()));
+    let theme = ui::theme::test_theme();
+    let mut draw = |source: &str, generation, byte, preedit: &str| {
+        view.set_source(source.into(), generation);
+        view.engine.handle_set_cursor_byte(byte);
+        view.engine.set_preedit_text(preedit.into(), Some((preedit.len(), preedit.len())));
+        view.render(
+            &textora_core::document::StringDocView::new(source),
+            ui::Rect::new(0.0, 0.0, width, VIEWPORT_HEIGHT),
+            &theme,
+            shaper,
+            dpi,
+        );
+        let (_, y, _, _) = view
+            .engine
+            .cursor_rect_for_source_byte(byte)
+            .unwrap_or_else(|| panic!("输入点无法定位 {source:?}@{byte} {preedit:?}"));
+        let lines = view.engine.flat_lines();
+        let next = lines
+            .iter()
+            .find(|line| line.text.contains('后'))
+            .unwrap_or_else(|| panic!("后块不可见 {source:?} {preedit:?}"));
+        assert!(
+            next.rect.y > y,
+            "后块折到了光标行 {source:?} {preedit:?} {y} {:?} {:?}",
+            next.rect,
+            next.text
+        );
+        (y, next.rect.y, next.is_code)
+    };
+    let original = draw(entered, 1, anchor, "");
+    for preedit in ["x", "xin", "", "xin"] {
+        assert_eq!(draw(entered, 1, anchor, preedit), original, "{entered:?} {preedit:?}");
+    }
+    let final_positions = draw(&committed, 2, after, "");
+    if original.2 && !final_positions.2 {
+        // 空列表项之后的四空格行由独立代码块变成列表子段。只允许移除代码块的顶部内边距。
+        assert!(entered[anchor..].replace("\r\n", "\n").starts_with("\n\n    后"));
+        assert_eq!(original.0, final_positions.0);
+        let padding = view
+            .engine
+            .document_layout
+            .cached_query_style
+            .as_ref()
+            .expect("渲染后有排版样式")
+            .code_block_padding;
+        assert!((original.1 - final_positions.1 - padding).abs() < GEOMETRY_TOLERANCE);
+    } else {
+        assert_eq!(final_positions, original, "{entered:?} → {committed:?}");
+    }
+}
+
+#[test]
+fn typing_on_terminal_hard_break_preserves_following_paragraph() {
+    for newline in ["\n", "\r\n"] {
+        for first in ["前", "- 前", "> 前", "- > 前"] {
+            let original = format!("{first}{newline}后");
+            let (source, anchor) = apply_edit(&original, first.len(), AugmentKind::LineBreak);
+            let before = &source[..anchor];
+            let (committed, cursor) =
+                apply_edit(&source, anchor, AugmentKind::InsertText("新".into()));
+            assert_eq!(committed, format!("{before}新{newline}{newline}后"));
+            assert_eq!(cursor, before.len() + "新".len());
+        }
+    }
+}
+
+#[test]
+fn composition_in_empty_paragraph_between_block_pairs() {
+    let mut shaper = shaping::Shaper::new().expect("测试需要字体排版器");
+    for_each_block_pair(|first, following, newline| {
+        check_block_pair(first, following, newline, &mut shaper);
+    });
+}
+
+#[path = "../../../../tests/fixtures/markdown_block_pairs.rs"]
+mod block_pairs;
+use block_pairs::{block_end_cursor, for_each_block_pair};
+
+fn check_block_pair(first: &str, following: &str, newline: &str, shaper: &mut shaping::Shaper) {
+    let prefix = format!("{first}{newline}{newline}");
+    let before_enter = format!("{prefix}{following}");
+    let cursor = block_end_cursor(first);
+    let entered = format!("{prefix}{newline}{following}");
+    let (committed, _) = apply_edit(&entered, prefix.len(), AugmentKind::InsertText("新".into()));
+    // 四空格正文可能延续列表项，也可能与前文同属一个缩进代码块。
+    let inserted = match (first, following) {
+        ("    前", "    后") => "    新".to_owned(),
+        ("- 前" | "- [ ] 前" | "- [x] 前" | "- > 前", "    后") => {
+            format!("  新{newline}  ")
+        }
+        ("1. 前", "    后") => format!("   新{newline}   "),
+        _ => format!("新{newline}"),
+    };
+    assert_eq!(committed, format!("{prefix}{inserted}{newline}{following}"), "{entered:?}");
+    for dpi in [1.0, 2.0] {
+        check_composition(&entered, prefix.len(), shaper, dpi, VIEWPORT_WIDTH);
+        check_following_block(&before_enter, cursor, shaper, dpi);
+    }
+}
+
+#[test]
+fn enter_then_composition_inside_structured_blocks() {
+    let mut shaper = shaping::Shaper::new().expect("测试需要字体排版器");
+    for newline in ["\n", "\r\n"] {
+        for marked in [
+            "<div>\n前¦\n后\n</div>",
+            "前¦\n====\n\n后",
+            "前¦\n----\n\n后",
+            "***¦\n\n后",
+            "```\n前\n```¦\n\n后",
+            "```\n前¦\n后\n```",
+            "    前¦\n    后",
+            "| 标 |\n| --- |\n| ¦前 |\n\n后",
+            "| 标 |\n| --- |\n| ¦ |\n\n后",
+        ] {
+            let normalized = marked.replace('\n', newline);
+            let (left, right) = normalized.split_once('¦').expect("场景标记了光标");
+            let source = format!("{left}{right}");
+            for dpi in [1.0, 2.0] {
+                check_following_block(&source, left.len(), &mut shaper, dpi);
+            }
+        }
+    }
+}
+
+#[test]
+fn enter_then_composition_after_wrapped_inline_content() {
+    const NARROW_WIDTH: f32 = 240.0;
+    let mut shaper = shaping::Shaper::new().expect("测试需要字体排版器");
+    block_pairs::for_each_inline_pair(|first, following, newline| {
+        let source = format!("{first}{newline}{newline}{following}");
+        let (entered, anchor) = apply_edit(&source, first.len(), AugmentKind::Enter);
+        for dpi in [1.0, 2.0] {
+            check_composition(&entered, anchor, &mut shaper, dpi, NARROW_WIDTH);
+        }
+    });
+}
+
+#[test]
+fn repeated_enters_and_backspace_keep_composition_before_following_block() {
+    let mut shaper = shaping::Shaper::new().expect("测试需要字体排版器");
+    for_each_block_pair(|first, following, newline| {
+        let initial = format!("{first}{newline}{newline}{following}");
+        let (mut source, mut cursor) =
+            apply_edit(&initial, block_end_cursor(first), AugmentKind::Enter);
+        for action in [AugmentKind::Enter, AugmentKind::Enter, AugmentKind::Backspace] {
+            (source, cursor) = apply_edit(&source, cursor, action);
+            for dpi in [1.0, 2.0] {
+                check_composition(&source, cursor, &mut shaper, dpi, VIEWPORT_WIDTH);
+            }
+        }
+    });
+}

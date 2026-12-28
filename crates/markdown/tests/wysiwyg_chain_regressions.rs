@@ -240,13 +240,13 @@ mod tests {
         }
     }
     #[test]
-    fn decoded_entity_navigation_uses_its_complete_source_range() {
-        for entity in ["&copy;", "&NotEqualTilde;", "&#x1F600;", "&fjlig;"] {
-            let source = format!("a {entity} z");
+    fn decoded_text_navigation_uses_its_complete_source_range() {
+        for spelling in ["&copy;", "&NotEqualTilde;", "&#x1F600;", "&fjlig;", r"\*", r"\[", r"\\"] {
+            let source = format!("a {spelling} z");
             let (view, _document) = editor(&source, 0);
             assert!(
-                matches!(view.visual_move(2, MoveDirection::Right, None).map(|caret| caret.byte_offset),Some(end) if end==2+entity.len()),
-                "entity must be a complete source unit: {source:?}"
+                matches!(view.visual_move(2, MoveDirection::Right, None).map(|caret| caret.byte_offset),Some(end) if end==2+spelling.len()),
+                "spelling must be a complete source unit: {source:?}"
             );
         }
     }
@@ -686,8 +686,13 @@ mod tests {
         assert_eq!(inserted, "1. alpha\n2. \n3. beta\n4. gamma");
         let (exited, exit_caret, _) =
             apply_view_intent(&inserted, list_caret, None, EditIntent::InsertParagraphBreak);
-        assert_eq!(exited, "1. alpha\n\n2. beta\n3. gamma");
-        assert_eq!(exit_caret, "1. alpha\n".len());
+        // 第一行空白是隐藏分隔。退出后要在可编辑空段输入，后续编号保持前移。
+        assert_eq!(exited, "1. alpha\n\n\n2. beta\n3. gamma");
+        assert_eq!(exit_caret, "1. alpha\n\n".len());
+        let (typed, typed_caret, _) =
+            apply_view_intent(&exited, exit_caret, None, EditIntent::InsertText("新".into()));
+        assert_eq!(typed, "1. alpha\n\n新\n\n2. beta\n3. gamma");
+        assert_eq!(typed_caret, "1. alpha\n\n新".len());
 
         // 3. ListItem 完整子树 Tab 缩进 -> Shift+Tab 还原。
         let tree = "- parent\n- target\n  - nested";

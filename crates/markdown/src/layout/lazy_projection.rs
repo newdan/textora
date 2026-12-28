@@ -356,14 +356,14 @@ impl<S: BlockSource> LazyLayout<S> {
             .collect::<Vec<_>>();
         if let Some(source_text) = self.source_snapshot.as_deref().map(MarkdownSource::as_str) {
             for projection in &mut visual_lines {
-                // A zero-width projection is an insertion anchor, not a line-terminal boundary.
-                if projection.source_extent.is_empty() {
-                    continue;
-                }
                 let Some(last_boundary) = projection.boundaries.last_mut() else {
                     continue;
                 };
                 let previous_boundary = last_boundary.byte.get();
+                // 行首插入点可能带有折叠的尾空白，仍然不能归一化到上一行。
+                if previous_boundary == projection.source_extent.start {
+                    continue;
+                }
                 last_boundary.byte = SourceByte::new(Self::source_line_terminal_boundary(
                     source_text,
                     previous_boundary,

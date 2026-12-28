@@ -1,7 +1,12 @@
-use encoding_rs::{Encoding, WINDOWS_1252};
+use encoding_rs::{Encoding, GBK, WINDOWS_1252};
 use url::Url;
 
 use super::{InlineSemantic, ListKind, RichBlock, RichDocument, RichInline};
+
+const ANSI_CHARSET: i32 = 0;
+const GB2312_CHARSET: i32 = 134;
+const ANSI_CODE_PAGE: i32 = 1252;
+const GBK_CODE_PAGE: i32 = 936;
 
 pub(crate) const MAX_RTF_GROUP_DEPTH: usize = 256;
 pub(crate) const MAX_RTF_CONTROL_WORD_BYTES: usize = 64;
@@ -30,15 +35,22 @@ enum RtfToken<'a> {
     Text(&'a [u8]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceBreaks {
+    Ignore,
+    CocoaLineSeparator,
+}
+
 struct RtfTokenizer<'a> {
     input: &'a [u8],
     cursor: usize,
     group_depth: usize,
+    source_breaks: SourceBreaks,
 }
 
 impl<'a> RtfTokenizer<'a> {
     fn new(input: &'a [u8]) -> Self {
-        Self { input, cursor: 0, group_depth: 0 }
+        Self { input, cursor: 0, group_depth: 0, source_breaks: SourceBreaks::Ignore }
     }
 
     fn next_token(&mut self) -> Result<Option<RtfToken<'a>>, RtfPasteError> {
@@ -49,6 +61,14 @@ impl<'a> RtfTokenizer<'a> {
                 Err(RtfPasteError::UnclosedGroup)
             };
         };
+        if self.at_cocoa_break() {
+            self.cursor += 1;
+            return Ok(Some(RtfToken::Control {
+                name: "line",
+                argument: None,
+                delimiter_space: false,
+            }));
+        }
         match byte {
             b'{' => self.group_start().map(Some),
             b'}' => self.group_end().map(Some),
@@ -75,9 +95,18 @@ impl<'a> RtfTokenizer<'a> {
         Ok(RtfToken::GroupEnd { raw_unmatched })
     }
 
+    // Safari can encode <br> as a bare CR among the LF-delimited Cocoa source lines.
+    fn at_cocoa_break(&self) -> bool {
+        self.source_breaks == SourceBreaks::CocoaLineSeparator
+            && self.input.get(self.cursor) == Some(&b'\r')
+            && self.input.get(self.cursor + 1) != Some(&b'\n')
+    }
+
     fn text(&mut self) -> RtfToken<'a> {
         let start = self.cursor;
-        while !matches!(self.input.get(self.cursor), None | Some(b'{' | b'}' | b'\\')) {
+        while !self.at_cocoa_break()
+            && !matches!(self.input.get(self.cursor), None | Some(b'{' | b'}' | b'\\'))
+        {
             self.cursor += 1;
         }
         RtfToken::Text(&self.input[start..self.cursor])
@@ -96,7 +125,12 @@ impl<'a> RtfTokenizer<'a> {
             return self.hex_escape();
         }
         if next.is_ascii_alphabetic() {
-            return self.control_word();
+            let token = self.control_word()?;
+            if matches!(token, RtfToken::Control { name: "cocoartf", .. }) && self.group_depth == 1
+            {
+                self.source_breaks = SourceBreaks::CocoaLineSeparator;
+            }
+            return Ok(token);
         }
         let start = self.cursor;
         self.cursor += 1;
@@ -168,6 +202,7 @@ enum RtfDestination {
     FieldInstruction,
     FieldResult,
     ListText,
+    FontTable { font: Option<i32> },
     Skip,
 }
 
@@ -190,6 +225,7 @@ struct RtfState {
     inline_styles: Vec<InlineSemantic>,
     unicode_fallback_bytes: usize,
     ansi_code_page: &'static Encoding,
+    font: Option<i32>,
     code_page_declaration: CodePageDeclaration,
     starred_control: StarredControl,
 }
@@ -201,6 +237,7 @@ impl Default for RtfState {
             inline_styles: Vec::new(),
             unicode_fallback_bytes: 1,
             ansi_code_page: WINDOWS_1252,
+            font: None,
             code_page_declaration: CodePageDeclaration::Undeclared,
             starred_control: StarredControl::None,
         }
@@ -286,6 +323,8 @@ struct RtfParser {
     pending_unicode: PendingUnicode,
     fallback_bytes_remaining: usize,
     style_separator: StyleSeparator,
+    encoded_run: Vec<u8>,
+    font_encodings: std::collections::HashMap<i32, &'static Encoding>,
 }
 
 impl RtfParser {
@@ -299,6 +338,8 @@ impl RtfParser {
             pending_unicode: PendingUnicode::None,
             fallback_bytes_remaining: 0,
             style_separator: StyleSeparator::None,
+            encoded_run: Vec::new(),
+            font_encodings: Default::default(),
         }
     }
 
@@ -309,6 +350,9 @@ impl RtfParser {
                 RtfToken::GroupEnd { raw_unmatched: true } => self.end_group(true),
                 _ => Err(RtfPasteError::UnclosedGroup),
             };
+        }
+        if !matches!(token, RtfToken::Text(_) | RtfToken::EscapedByte(_)) {
+            self.flush_encoded_run()?;
         }
         self.resolve_style_separator(&token)?;
         match token {
@@ -469,27 +513,65 @@ impl RtfParser {
         let skipped = self.fallback_bytes_remaining.min(bytes.len());
         self.fallback_bytes_remaining -= skipped;
         let bytes = &bytes[skipped..];
-        if bytes.is_empty() || self.state.destination == RtfDestination::Skip {
+        if bytes.is_empty()
+            || matches!(
+                self.state.destination,
+                RtfDestination::Skip | RtfDestination::FontTable { .. }
+            )
+        {
             return Ok(());
         }
         let normalized = normalize_source_text(bytes);
         if normalized.is_empty() {
             return Ok(());
         }
-        let text = decode_bytes(&normalized, self.state.ansi_code_page)?;
-        self.append_text(&text)
+        self.encoded_run.extend(normalized);
+        Ok(())
     }
 
     fn escaped_byte(&mut self, byte: u8) -> Result<(), RtfPasteError> {
-        if self.consume_fallback_character() || self.state.destination == RtfDestination::Skip {
+        if self.consume_fallback_character()
+            || matches!(
+                self.state.destination,
+                RtfDestination::Skip | RtfDestination::FontTable { .. }
+            )
+        {
             return Ok(());
         }
-        let text = decode_bytes(&[byte], self.state.ansi_code_page)?;
+        self.encoded_run.push(byte);
+        Ok(())
+    }
+
+    // A single character may span several hex escapes and literal bytes.
+    fn flush_encoded_run(&mut self) -> Result<(), RtfPasteError> {
+        if self.encoded_run.is_empty() {
+            return Ok(());
+        }
+        let encoding = self
+            .state
+            .font
+            .and_then(|font| self.font_encodings.get(&font).copied())
+            .unwrap_or(self.state.ansi_code_page);
+        let text = decode_bytes(&self.encoded_run, encoding)?;
+        self.encoded_run.clear();
         self.append_text(&text)
     }
 
     fn control(&mut self, name: &str, argument: Option<i32>) -> Result<(), RtfPasteError> {
         self.ensure_unicode_control_boundary(name)?;
+        if let RtfDestination::FontTable { font } = &mut self.state.destination {
+            match (name, *font, argument) {
+                ("f", _, index) => *font = index,
+                ("fcharset", Some(index), Some(ANSI_CHARSET)) => {
+                    self.font_encodings.insert(index, WINDOWS_1252);
+                }
+                ("fcharset", Some(index), Some(GB2312_CHARSET)) => {
+                    self.font_encodings.insert(index, GBK);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if name == "*" {
             self.state.starred_control = StarredControl::Pending;
             return Ok(());
@@ -519,9 +601,10 @@ impl RtfParser {
             "strike" => self.style(InlineSemantic::Strikethrough, argument),
             "plain" => {
                 self.state.inline_styles.clear();
+                self.state.font = None;
                 Ok(())
             }
-            "par" => self.paragraph(),
+            "par" | "\n" | "\r" => self.paragraph(),
             "line" => self.line_break(),
             "tab" => self.visible_control("\t"),
             "cell" => self.cell(),
@@ -532,9 +615,12 @@ impl RtfParser {
             "fldrslt" => self.destination(RtfDestination::FieldResult),
             "listtext" | "pntext" => self.destination(RtfDestination::ListText),
             "pict" => self.destination(RtfDestination::Skip),
-            "fonttbl" | "colortbl" | "stylesheet" | "info" | "object" => {
-                self.destination(RtfDestination::Skip)
+            "fonttbl" => self.destination(RtfDestination::FontTable { font: None }),
+            "f" => {
+                self.state.font = argument;
+                Ok(())
             }
+            "colortbl" | "stylesheet" | "info" | "object" => self.destination(RtfDestination::Skip),
             "~" => self.visible_control("\u{a0}"),
             "_" => self.visible_control("\u{2011}"),
             "-" => self.optional_hyphen(),
@@ -576,7 +662,7 @@ impl RtfParser {
             RtfDestination::FieldInstruction => self.open_field_instruction()?,
             RtfDestination::FieldResult => self.open_field_result()?,
             RtfDestination::ListText => self.open_list_marker()?,
-            RtfDestination::Normal | RtfDestination::Skip => {}
+            RtfDestination::Normal | RtfDestination::Skip | RtfDestination::FontTable { .. } => {}
         }
         self.state.destination = destination;
         Ok(())
@@ -645,8 +731,12 @@ impl RtfParser {
 
     fn ansi_code_page(&mut self, argument: Option<i32>) -> Result<(), RtfPasteError> {
         let code_page = argument.ok_or(RtfPasteError::InvalidControlArgument)?;
-        if code_page == 1252 {
-            self.state.ansi_code_page = WINDOWS_1252;
+        if let Some(encoding) = match code_page {
+            ANSI_CODE_PAGE => Some(WINDOWS_1252),
+            GBK_CODE_PAGE => Some(GBK),
+            _ => None,
+        } {
+            self.state.ansi_code_page = encoding;
             self.state.code_page_declaration = CodePageDeclaration::Explicit;
             return Ok(());
         }
@@ -683,7 +773,7 @@ impl RtfParser {
                     field.result.push(RichInline::LineBreak);
                 }
             }
-            RtfDestination::ListText | RtfDestination::Skip => {}
+            RtfDestination::ListText | RtfDestination::Skip | RtfDestination::FontTable { .. } => {}
         }
         Ok(())
     }
@@ -703,7 +793,7 @@ impl RtfParser {
                 }
             }
             RtfDestination::ListText => self.append_list_marker(" "),
-            RtfDestination::Skip => {}
+            RtfDestination::Skip | RtfDestination::FontTable { .. } => {}
         }
         Ok(())
     }
@@ -731,7 +821,7 @@ impl RtfParser {
             }
             RtfDestination::FieldResult => self.append_text("\t")?,
             RtfDestination::ListText => self.append_list_marker("\t"),
-            RtfDestination::Skip => {}
+            RtfDestination::Skip | RtfDestination::FontTable { .. } => {}
         }
         Ok(())
     }
@@ -763,6 +853,8 @@ impl RtfParser {
             (PendingUnicode::None, 0xDC00..=0xDFFF) | (PendingUnicode::HighSurrogate(_), _) => {
                 Err(RtfPasteError::InvalidUnicodeSurrogateOrder)
             }
+            (PendingUnicode::None, 0x2028) => self.line_break(),
+            (PendingUnicode::None, 0x2029) => self.paragraph(),
             (PendingUnicode::None, _) => {
                 let character = char::from_u32(u32::from(unit))
                     .ok_or(RtfPasteError::InvalidUnicodeSurrogateOrder)?;
@@ -788,7 +880,7 @@ impl RtfParser {
                 }
             }
             RtfDestination::ListText => self.append_list_marker(text),
-            RtfDestination::Skip => {}
+            RtfDestination::Skip | RtfDestination::FontTable { .. } => {}
         }
         Ok(())
     }
@@ -803,7 +895,10 @@ impl RtfParser {
                     }
                 }
             }
-            RtfDestination::FieldInstruction | RtfDestination::ListText | RtfDestination::Skip => {}
+            RtfDestination::FieldInstruction
+            | RtfDestination::ListText
+            | RtfDestination::Skip
+            | RtfDestination::FontTable { .. } => {}
         }
     }
 
@@ -823,6 +918,7 @@ impl RtfParser {
     }
 
     fn finish(mut self) -> Result<RichDocument, RtfPasteError> {
+        self.flush_encoded_run()?;
         self.ensure_complete_unicode()?;
         if !self.group_frames.is_empty() {
             return Err(RtfPasteError::UnclosedGroup);
@@ -892,22 +988,12 @@ impl RichOutput {
         };
         let item = vec![RichBlock::Paragraph(content)];
         if let Some(RichBlock::List { kind: existing, items }) = self.blocks.last_mut()
-            && list_kind_continues(*existing, kind, items.len())
+            && existing.continues_with(kind, items.len())
         {
             items.push(item);
             return;
         }
         self.blocks.push(RichBlock::List { kind, items: vec![item] });
-    }
-}
-
-fn list_kind_continues(existing: ListKind, incoming: ListKind, item_count: usize) -> bool {
-    match (existing, incoming) {
-        (ListKind::Unordered, ListKind::Unordered) => true,
-        (ListKind::Ordered { start }, ListKind::Ordered { start: next }) => {
-            u64::try_from(item_count).ok().and_then(|count| start.checked_add(count)) == Some(next)
-        }
-        _ => false,
     }
 }
 

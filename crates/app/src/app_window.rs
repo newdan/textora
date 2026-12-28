@@ -254,33 +254,30 @@ impl App {
             self.platform.ime_cursor_area.invalidate();
             return;
         };
-        let pixels = self.ime_cursor_area_pixels();
-        self.platform.ime_cursor_area.submit(window, pixels);
+        let caret = self.focused_ime_cursor_rect();
+        self.platform.ime_cursor_area.submit(window, caret);
     }
 
-    fn ime_cursor_area_pixels(&self) -> Option<(f32, f32, f32, f32)> {
+    fn focused_ime_cursor_rect(&self) -> Option<ui::Rect> {
         if let Some(rect) = self.settings_overlay_ime_cursor_rect() {
-            return Some((rect.x, rect.bottom(), rect.w.max(2.0), rect.h));
+            return Some(rect);
         }
         if self.active_tab_session().is_some_and(|tab| tab.search_state().panel_visible)
             && self.ui_shell.search_bar_has_keyboard_focus()
         {
             let rect = self.ui_shell.search_ime_cursor_rect()?;
-            return Some((
+            return Some(ui::Rect::new(
                 self.ui_shell.search_bar_x_offset() + rect.x,
                 self.content_top_offset() + rect.y,
-                2.0,
+                rect.w,
                 rect.h,
             ));
         }
-        let rect = if self.active_handles_own_rendering() {
-            self.active_tab_session().and_then(|tab| {
-                self.plugin_cursor_window_rect(tab.document().cursor_offset().to_usize())
-            })
-        } else {
-            self.editor_runtime.active_editor_ime_cursor_rect()
-        }?;
-        Some((rect.x, rect.bottom(), 2.0, rect.h))
+        if self.active_handles_own_rendering() {
+            let tab = self.active_tab_session()?;
+            return self.plugin_cursor_window_rect(tab.document().cursor_offset().to_usize());
+        }
+        self.editor_runtime.active_editor_ime_cursor_rect()
     }
 
     /// Flush any pending resize if 16ms have passed since last handled.
@@ -929,6 +926,41 @@ mod ime_preedit_tests {
         EditorInputContext { focus: EditorFocus::Active, modal_blocked: false }
     }
 
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn markdown_ime_area_follows_backspace_to_previous_paragraph() {
+        use crate::app_test_session::AppTestSession;
+        use ui::plugin::EditIntent;
+
+        let mut document = AppTestSession::document(vec!["前段".into(), "".into(), "后段".into()]);
+        document.cursor_move_to_offset("前段\n\n".len());
+        let mut app = AppTestSession::with_markdown(document);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
+        let before = app.plugin_cursor_window_rect("前段\n\n".len()).expect("第二段有光标");
+        assert!(app.editor_runtime.update_preedit(
+            editor_input_context(),
+            "hou".into(),
+            Some((3, 3))
+        ));
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
+        assert_eq!(app.focused_ime_cursor_rect().expect("预编辑有光标").y, before.y);
+        assert!(app.editor_runtime.update_preedit(editor_input_context(), String::new(), None));
+        let _ = app.dispatch_transactional_edit(EditIntent::DeleteBackward);
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
+        let caret = app.plugin_cursor_window_rect("前段".len()).expect("合并处有光标");
+        assert!(caret.y < before.y);
+        assert_eq!(app.focused_ime_cursor_rect(), Some(caret));
+        assert!(app.editor_runtime.update_preedit(
+            editor_input_context(),
+            "xin".into(),
+            Some((3, 3))
+        ));
+        AppTestSession::sync_and_render_wysiwyg(&mut app);
+        let composing = app.focused_ime_cursor_rect().expect("首次预编辑有光标");
+        assert_eq!(composing.y, caret.y);
+        assert!(composing.x > caret.x);
+    }
+
     #[test]
     fn test_preedit_fields_default_empty() {
         let app = App::new(None);
@@ -1247,3 +1279,7 @@ mod wake_time_tests {
         assert!(wake.is_none(), "unfocused window should not schedule blink wake, got {:?}", wake);
     }
 }
+
+#[cfg(all(test, feature = "markdown"))]
+#[path = "markdown_ime_history_tests.rs"]
+mod markdown_ime_history_tests;

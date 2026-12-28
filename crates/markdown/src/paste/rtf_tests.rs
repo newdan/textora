@@ -346,3 +346,34 @@ fn line_tabs_and_multiple_rows_keep_visible_order() {
         .expect("visible structural controls are supported");
     assert_eq!(write_markdown(&document), "a  \nb\n\nc\td\te");
 }
+
+#[test]
+fn cocoa_chinese_bytes_and_escaped_newlines_preserve_text_and_styles() {
+    let rtf = b"{\\rtf1\\ansi\\ansicpg936\\cocoartf TX72 \\'d6\\'d0\\'ce\\'c4\\\n\\b \\'bc\\'d3\\'b4\\'d6\\b0\\line End}";
+    let document = parse_rtf(rtf).expect("Cocoa 中文 RTF");
+    assert_eq!(write_markdown(&document), "TX72 中文\n\n**加粗**  \nEnd");
+    assert_eq!(
+        parse_rtf(br"{\rtf1\ansi\ansicpg936 \'d6\b \'d0}"),
+        Err(RtfPasteError::TextDecodingFailed)
+    );
+}
+
+#[test]
+fn cocoa_font_table_selects_ansi_or_gbk_per_run_and_unicode_line_separator_is_a_break() {
+    let rtf =
+        br"{\rtf1\ansi\ansicpg936{\fonttbl\f0\froman\fcharset0 Times;\f1\fnil\fcharset134 Song;}
+\f0 TX72\'a0{\f1 \'d6\'d0\'ce\'c4}\'a0\i note\i0\uc0\u8232 End}";
+    let document = parse_rtf(rtf).expect("Cocoa 混排");
+    assert_eq!(write_markdown(&document), "TX72\u{a0}中文\u{a0}*note*  \nEnd");
+}
+
+#[test]
+fn cocoa_html_break_after_surrogate_pair_survives_rtf_only_paste() {
+    let rtf =
+        b"{\\rtf1\\ansi\\ansicpg936\\cocoartf2909\n\\uc0\\u55356 \\u57113 \r\\'bb\\'bb\\'d0\\'d0}";
+    let document = parse_rtf(rtf).expect("Safari 富文本换行");
+    assert_eq!(write_markdown(&document), "🌙  \n换行");
+    for input in [b"{\\rtf1 a\rb}".as_slice(), b"{\\rtf1\\cocoartf1 a\r\nb}"] {
+        assert_eq!(write_markdown(&parse_rtf(input).expect("源码折行")), "ab");
+    }
+}

@@ -4,6 +4,7 @@ use super::{
     PasteFallbackReason, PasteRepresentations, PreparedPaste, RichDocument, VisibleSegment,
     VisibleTextMode, rtf::parse_rtf, writer::write_markdown,
 };
+use ui::plugin::PasteTarget;
 
 #[cfg(feature = "rich-markdown")]
 enum HtmlSelection {
@@ -14,7 +15,7 @@ enum HtmlSelection {
 #[derive(Clone, Copy)]
 enum RichRepresentation {
     #[cfg(feature = "rich-markdown")]
-    Html,
+    Html(PasteTarget),
     Rtf,
 }
 
@@ -41,6 +42,13 @@ struct StarBacktrack {
 const MAX_GLOB_MATCH_STEPS: usize = 1_000_000;
 
 pub fn prepare_paste(input: PasteRepresentations<'_>) -> PreparedPaste {
+    prepare_paste_at(input, PasteTarget::default)
+}
+
+pub fn prepare_paste_at(
+    input: PasteRepresentations<'_>,
+    target: impl FnOnce() -> PasteTarget,
+) -> PreparedPaste {
     if let Some(markdown) = non_empty_text(input.markdown) {
         return PreparedPaste::Markdown(markdown.to_owned());
     }
@@ -48,12 +56,13 @@ pub fn prepare_paste(input: PasteRepresentations<'_>) -> PreparedPaste {
     let plain = non_empty_text(input.plain);
     #[cfg(not(feature = "rich-markdown"))]
     {
+        let _ = target;
         select_rtf(input.rtf, plain, PasteFallbackReason::NoRichRepresentation)
     }
 
     #[cfg(feature = "rich-markdown")]
     {
-        match select_html(input.html, input.source_url, plain) {
+        match select_html(input.html, input.source_url, plain, target) {
             HtmlSelection::Prepared(prepared) => prepared,
             HtmlSelection::TryRtf(fallback_reason) => select_rtf(input.rtf, plain, fallback_reason),
         }
@@ -61,7 +70,12 @@ pub fn prepare_paste(input: PasteRepresentations<'_>) -> PreparedPaste {
 }
 
 #[cfg(feature = "rich-markdown")]
-fn select_html(html: Option<&str>, source_url: Option<&str>, plain: Option<&str>) -> HtmlSelection {
+fn select_html(
+    html: Option<&str>,
+    source_url: Option<&str>,
+    plain: Option<&str>,
+    target: impl FnOnce() -> PasteTarget,
+) -> HtmlSelection {
     let Some(html) = non_empty_text(html) else {
         return HtmlSelection::TryRtf(PasteFallbackReason::NoRichRepresentation);
     };
@@ -72,8 +86,13 @@ fn select_html(html: Option<&str>, source_url: Option<&str>, plain: Option<&str>
     match conversion.semantic_markup {
         SemanticMarkup::Present => HtmlSelection::Prepared(select_converted_document(
             &conversion.document,
-            plain,
-            RichRepresentation::Html,
+            plain.filter(|text| {
+                !conversion
+                    .marked_source
+                    .as_ref()
+                    .is_some_and(|source| equivalent_visible_text(source, text))
+            }),
+            RichRepresentation::Html(target()),
         )),
         SemanticMarkup::Absent => match plain {
             Some(text) => {
@@ -108,13 +127,17 @@ fn select_converted_document(
         return plain_fallback(text, PasteFallbackReason::TextMismatch);
     }
 
-    let markdown = write_markdown(document);
+    let markdown = match representation {
+        #[cfg(feature = "rich-markdown")]
+        RichRepresentation::Html(target) => super::writer::write_for_target(document, target),
+        RichRepresentation::Rtf => write_markdown(document),
+    };
     if markdown.trim().is_empty() {
         return PreparedPaste::Empty;
     }
     match representation {
         #[cfg(feature = "rich-markdown")]
-        RichRepresentation::Html => PreparedPaste::HtmlConverted(markdown),
+        RichRepresentation::Html(_) => PreparedPaste::HtmlConverted(markdown),
         RichRepresentation::Rtf => PreparedPaste::RtfConverted(markdown),
     }
 }

@@ -4,6 +4,14 @@ pub(in crate::augmenter) fn augment_backspace(
     source: &MarkdownSource<'_>,
     current_byte: usize,
 ) -> Option<EditAugmentation> {
+    // A cell's leading padding and delimiter belong to the table, including compact rows.
+    let left = source.get(..current_byte)?.trim_end_matches([' ', '\t', '>']);
+    if (left.is_empty() || left.ends_with(['|', '\n']))
+        && let EnterContext::TableCell { cell_range, .. } = classify_source(source, current_byte)
+        && current_byte <= table_cell_content_start(source, &cell_range)
+    {
+        return Some(consume_edit(current_byte));
+    }
     if let Some(aug) = editable_paragraph_navigation::backspace_boundary(source, current_byte) {
         return Some(aug);
     }
@@ -13,11 +21,17 @@ pub(in crate::augmenter) fn augment_backspace(
         }
         return (current_byte <= fence_line.fence_end).then(|| consume_edit(current_byte));
     }
-    let context = backspace_literal_context(source, current_byte);
-    if matches!(context, EnterContext::CodeBlock | EnterContext::IndentedCodeBlock { .. }) {
-        return backspace_code_boundary(source, current_byte);
+    match backspace_literal_context(source, current_byte) {
+        EnterContext::IndentedCodeBlock { continuation_prefix } => {
+            return backspace_indented_code_line(source, current_byte, &continuation_prefix);
+        }
+        EnterContext::CodeBlock => return backspace_code_boundary(source, current_byte),
+        _ => {}
     }
-    if let Some(aug) = backspace_remove_inline_html_break(source, current_byte) {
+    if let Some(aug) = erase_decoded_text(source, current_byte, EraseDirection::Backward) {
+        return Some(aug);
+    }
+    if let Some(aug) = erase_inline_boundary(source, current_byte, EraseDirection::Backward) {
         return Some(aug);
     }
     if let Some(aug) = backspace_join_reopened_inline_elements(source, current_byte) {
@@ -39,6 +53,9 @@ pub(in crate::augmenter) fn augment_backspace(
         return Some(aug);
     }
     let range = get_marker_delete_range(source, current_byte)?;
+    if current_byte == source.len() || newline_sequence_width_at(source, current_byte).is_some() {
+        return emit_replace_current_line(source, current_byte, "");
+    }
     Some(EditAugmentation {
         insert_text: Some(String::new()),
         replace_range: Some(range.clone()),
@@ -67,6 +84,45 @@ pub(in crate::augmenter) fn backspace_literal_context(
         return EnterContext::Other;
     }
     classify_source(source, cursor)
+}
+
+// 行首退格一次删除同一代码块内的换行及隐藏缩进，保留用户输入的额外缩进。
+fn backspace_indented_code_line(
+    source: &MarkdownSource<'_>,
+    cursor: usize,
+    continuation_prefix: &str,
+) -> Option<EditAugmentation> {
+    let (start, _, end) = locate_snapshot_line_bounds(source, cursor)?;
+    let previous = start.checked_sub(newline_sequence_width_before(source, start)?)?;
+    let mut siblings = source.structure().blocks.as_slice();
+    loop {
+        let index =
+            siblings.partition_point(|block| block.block_range.start <= cursor).checked_sub(1)?;
+        let block = &siblings[index];
+        if !block.block_range.contains(&previous) {
+            return None;
+        }
+        if matches!(block.kind, crate::builder::BlockKind::CodeBlock { .. }) {
+            let at_line_start = if cursor == source_line_content_end(source, end) {
+                // 解析器可省略末尾空行。以 Markdown 列数判断续行缩进，制表符与空格等宽时等价。
+                let prefix = &source[start..cursor];
+                prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+                    && markdown_column_after(prefix, 0)
+                        == markdown_column_after(continuation_prefix, 0)
+            } else {
+                block.code_line_source_starts.as_ref()?.binary_search(&cursor).is_ok()
+            };
+            if !at_line_start {
+                return None;
+            }
+            return Some(EditAugmentation {
+                replace_range: Some(previous..cursor),
+                insert_text: Some(String::new()),
+                cursor_byte_after: previous,
+            });
+        }
+        siblings = &block.children;
+    }
 }
 
 pub(in crate::augmenter) fn backspace_code_boundary(
@@ -205,7 +261,8 @@ pub(crate) fn augment_delete_forward(
             return None;
         }
     }
-    delete_forward_remove_inline_html_break(source, current_byte)
+    erase_decoded_text(source, current_byte, EraseDirection::Forward)
+        .or_else(|| erase_inline_boundary(source, current_byte, EraseDirection::Forward))
         .or_else(|| delete_forward_join_reopened_inline_elements(source, current_byte))
         .or_else(|| delete_forward_join_hard_break_line(source, current_byte))
         .or_else(|| {
@@ -214,6 +271,66 @@ pub(crate) fn augment_delete_forward(
             editable_paragraph_edit::erase_last_grapheme(source, current_byte + grapheme.len())
         })
         .or_else(|| delete_forward_block_boundary(source, current_byte))
+}
+
+#[derive(Clone, Copy)]
+enum EraseDirection {
+    Backward,
+    Forward,
+}
+
+// 实体和反斜杠转义的导航、选区和单键删除应使用同一个投影范围。
+fn erase_decoded_text(
+    source: &MarkdownSource<'_>,
+    cursor: usize,
+    direction: EraseDirection,
+) -> Option<EditAugmentation> {
+    let bytes = source.as_bytes();
+    let probe = match direction {
+        EraseDirection::Backward => cursor.checked_sub(1)?,
+        EraseDirection::Forward => cursor,
+    };
+    match direction {
+        EraseDirection::Backward
+            if bytes.get(probe)? != &b';'
+                && !(bytes[probe].is_ascii_punctuation() && bytes[..probe].ends_with(b"\\")) =>
+        {
+            return None;
+        }
+        EraseDirection::Forward if !matches!(bytes.get(probe)?, b'&' | b'\\') => return None,
+        _ => {}
+    }
+    let range = decoded_text_range(&source.structure().blocks, probe)?;
+    let spelling = source.get(range.clone())?;
+    if !spelling.starts_with(['&', '\\']) || ![range.start, range.end].contains(&cursor) {
+        return None;
+    }
+    if let Some(erase) = editable_paragraph_edit::erase_range(source, range.clone()) {
+        return Some(erase);
+    }
+    Some(erase_span(range))
+}
+
+fn decoded_text_range(
+    blocks: &[crate::builder::BlockNode],
+    probe: usize,
+) -> Option<std::ops::Range<usize>> {
+    let index = blocks.partition_point(|block| block.block_range.start <= probe).checked_sub(1)?;
+    let block = &blocks[index];
+    if !block.block_range.contains(&probe) {
+        return None;
+    }
+    for line in &block.projected_lines {
+        let index = line.spans.partition_point(|span| span.source_range.end <= probe);
+        if let Some(span) = line.spans.get(index)
+            && matches!(span.kind, crate::projection::ProjectionSpanKind::Collapsed)
+            && !span.visual_range.is_empty()
+            && span.source_range.contains(&probe)
+        {
+            return Some(span.source_range.clone());
+        }
+    }
+    decoded_text_range(&block.children, probe)
 }
 
 pub(crate) fn augment_erase_range(
@@ -507,18 +624,64 @@ pub(in crate::augmenter) fn inline_html_break_starting_at(
     source.parsed().inline_html_break_starting_at(current_byte)
 }
 
-pub(in crate::augmenter) fn delete_forward_remove_inline_html_break(
+// 同一段内的物理换行可以包含列表缩进和引用前缀。紧跟在 <br> 后时，
+// 两个解析事件只占一个视觉断点，按同一个范围向前或向后删除。
+fn erase_inline_boundary(
     source: &MarkdownSource<'_>,
-    current_byte: usize,
+    cursor: usize,
+    direction: EraseDirection,
 ) -> Option<EditAugmentation> {
-    let break_range = inline_html_break_starting_at(source, current_byte)?;
-    let augmentation = EditAugmentation {
-        insert_text: Some(String::new()),
-        replace_range: Some(break_range),
-        cursor_byte_after: current_byte,
+    let range = match direction {
+        EraseDirection::Forward => {
+            let html = inline_html_break_starting_at(source, cursor);
+            let newline = html.as_ref().map_or(cursor, |br| br.end);
+            soft_break_with_prefix(source, newline).filter(|span| span.start == cursor).or(html)?
+        }
+        EraseDirection::Backward => {
+            if let Some(html) = inline_html_break_ending_at(source, cursor) {
+                return Some(erase_span(html));
+            }
+            let (start, _, _) = locate_snapshot_line_bounds(source, cursor)?;
+            if !continuation_prefix_is_joinable(&source[start..cursor]) {
+                return None;
+            }
+            let newline = start.checked_sub(newline_sequence_width_before(source, start)?)?;
+            let span = soft_break_with_prefix(source, newline)?;
+            if span.end != cursor {
+                return None;
+            }
+            span
+        }
     };
-    debug_assert_augmentation(&augmentation, source);
-    Some(augmentation)
+    Some(erase_span(range))
+}
+
+fn erase_span(range: std::ops::Range<usize>) -> EditAugmentation {
+    EditAugmentation {
+        cursor_byte_after: range.start,
+        replace_range: Some(range),
+        insert_text: Some(String::new()),
+    }
+}
+
+fn soft_break_with_prefix(
+    source: &MarkdownSource<'_>,
+    newline: usize,
+) -> Option<std::ops::Range<usize>> {
+    let line_start = newline + newline_sequence_width_at(source, newline)?;
+    let parsed = source.parsed();
+    let index = parsed.events.iter().zip(&parsed.event_ranges).position(|(event, range)| {
+        range.end == line_start && matches!(event, MarkdownEvent::SoftBreak)
+    })?;
+    let next = parsed.event_ranges.get(index + 1)?.start;
+    let prefix = source.get(line_start..next)?;
+    let width = prefix.bytes().take_while(|byte| matches!(byte, b' ' | b'\t' | b'>')).count();
+    // 懒续行的缩进可以短于列表标记。以前缀的实际范围检查结构，不能按标记宽度硬切。
+    if line_starts_independent_block(source, line_start, &container_path(&prefix[..width])) {
+        return None;
+    }
+    let start = inline_html_break_ending_at(source, newline).map_or(newline, |br| br.start);
+    Some(start..line_start + width)
 }
 
 pub(in crate::augmenter) fn delete_forward_join_reopened_inline_elements(
@@ -1007,21 +1170,6 @@ pub(in crate::augmenter) fn content_is_thematic_break(content: &str) -> bool {
         marker_count += 1;
     }
     marker_count >= 3
-}
-
-pub(in crate::augmenter) fn backspace_remove_inline_html_break(
-    source: &MarkdownSource<'_>,
-    current_byte: usize,
-) -> Option<EditAugmentation> {
-    let break_range = inline_html_break_ending_at(source, current_byte)?;
-    let cursor_after = break_range.start;
-    let augmentation = EditAugmentation {
-        insert_text: Some(String::new()),
-        replace_range: Some(break_range),
-        cursor_byte_after: cursor_after,
-    };
-    debug_assert_augmentation(&augmentation, source);
-    Some(augmentation)
 }
 
 pub(in crate::augmenter) fn backspace_join_reopened_inline_elements(

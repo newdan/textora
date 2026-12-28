@@ -71,7 +71,6 @@ struct EmptySourceLine {
 }
 
 pub(super) fn insert(blocks: &mut Vec<BlockNode>, source: &str) {
-    anchor_empty_headings(blocks, source);
     retain_terminal_hard_breaks(blocks, source, 0);
     let paragraphs = EditableParagraphMap::from_blocks(blocks, source);
     let mut anchors_by_owner = BTreeMap::<Vec<usize>, Vec<usize>>::new();
@@ -82,27 +81,6 @@ pub(super) fn insert(blocks: &mut Vec<BlockNode>, source: &str) {
             .extend(run.lines[run.hidden_separator_count..].iter().map(|line| line.source_byte));
     }
     insert_owned_anchors(blocks, &mut Vec::new(), &mut anchors_by_owner);
-}
-
-fn anchor_empty_headings(blocks: &mut [BlockNode], source: &str) {
-    for block in blocks {
-        anchor_empty_headings(&mut block.children, source);
-        if !matches!(block.kind, BlockKind::Heading { .. })
-            || block.text_lines.len() != 1
-            || !block.text_lines[0].is_empty()
-            || !crate::augmenter::heading_source_is_atx(source, block.block_range.start)
-        {
-            continue;
-        }
-        let spelling = &source[block.block_range.clone()];
-        let line = spelling
-            .split('\n')
-            .next()
-            .expect("a heading has a source line")
-            .trim_end_matches('\r');
-        block.projected_lines =
-            vec![ProjectedText::direct("", block.block_range.start + line.len())];
-    }
 }
 
 struct TerminalHardBreak {
@@ -155,6 +133,27 @@ fn project_terminal_hard_break(block: &mut BlockNode, terminal: TerminalHardBrea
     block.text_styles.push(Vec::new());
     block.projected_lines.push(ProjectedText::direct("", terminal.continuation_byte));
     block.block_range.end = block.block_range.end.max(terminal.continuation_byte);
+}
+
+impl super::MarkdownDoc {
+    /// 复用布局的硬换行归属判定，避免把代码空行或转义反斜杠当作续行。
+    pub(crate) fn is_hard_break_continuation(&self, source: &str, line_end: usize) -> bool {
+        let mut blocks = self.blocks.as_slice();
+        let mut quote_depth = 0;
+        while let Some(index) =
+            blocks.partition_point(|block| block.block_range.start <= line_end).checked_sub(1)
+        {
+            let block = &blocks[index];
+            quote_depth += usize::from(matches!(block.kind, BlockKind::BlockQuote));
+            if terminal_hard_break(block, source, quote_depth)
+                .is_some_and(|terminal| terminal.continuation_byte == line_end)
+            {
+                return true;
+            }
+            blocks = &block.children;
+        }
+        false
+    }
 }
 
 fn terminal_hard_break(

@@ -75,6 +75,41 @@ pub fn classify_enter_context(source: &str, current_byte: usize) -> EnterContext
     classify_source(&MarkdownSource::borrowed(source), current_byte)
 }
 
+pub(crate) fn paste_target(
+    source: &MarkdownSource<'_>,
+    replacement: std::ops::Range<usize>,
+) -> ui::plugin::PasteTarget {
+    use editable_paragraph_navigation::{Boundary, has_text_boundary};
+    use ui::plugin::PasteTarget;
+    if source.get(replacement.clone()).is_none() {
+        return PasteTarget::Standalone;
+    }
+    match classify_source(source, replacement.start) {
+        EnterContext::TableCell { cell_range, .. } if replacement.end <= cell_range.end => {
+            return PasteTarget::TableCell;
+        }
+        EnterContext::ParagraphInterior
+        | EnterContext::ParagraphStart { .. }
+        | EnterContext::TopLevelParagraphEnd
+        | EnterContext::ListItem { empty: false, .. }
+        | EnterContext::BlockQuoteLine { empty: false, .. } => {}
+        _ => return PasteTarget::Standalone,
+    }
+    let blocks = &source.structure().blocks;
+    let at_start = has_text_boundary(blocks, replacement.start, Boundary::Start)
+        || source[..replacement.start].ends_with('\n')
+        || replacement.start == 0;
+    let at_end = has_text_boundary(blocks, replacement.end, Boundary::End)
+        || source[replacement.end..].starts_with(['\r', '\n'])
+        || replacement.end == source.len();
+    match (at_start, at_end) {
+        (true, true) => PasteTarget::Standalone,
+        (true, false) => PasteTarget::ParagraphStart,
+        (false, true) => PasteTarget::ParagraphEnd,
+        (false, false) => PasteTarget::ParagraphInterior,
+    }
+}
+
 pub(crate) fn augment_source(
     source: &MarkdownSource<'_>,
     current_byte: usize,
@@ -458,10 +493,12 @@ pub(in crate::augmenter) fn augment_insert_text(
     {
         return Some(table_cell_text_augmentation(source, current_byte, text, cell_range));
     }
-    empty_fenced_code_insert_text(source, current_byte, text)
+    let edit = empty_fenced_code_insert_text(source, current_byte, text)
+        .or_else(|| indented_code_padding(source, current_byte..current_byte, text))
         .or_else(|| paragraph_leading_spaces::insert_text(source, current_byte, text))
         .or_else(|| editable_paragraph_edit::insert_text(source, current_byte, text))
-        .or_else(|| container_multiline_insert_text(source, current_byte, text))
+        .or_else(|| container_multiline_insert_text(source, current_byte, text));
+    editable_paragraph_edit::resolve_paste_caret(source, current_byte, text, edit)
 }
 
 pub(in crate::augmenter) fn format_container_multiline_insertion(
@@ -477,9 +514,9 @@ pub(in crate::augmenter) fn format_container_multiline_insertion(
         if line_index > 0 {
             let prefix =
                 if content.trim().is_empty() { blank_line_prefix } else { continuation_prefix };
-            if !prefix.is_empty() && !content.starts_with(prefix) {
-                formatted.push_str(prefix);
-            }
+            // The fragment's indentation and quote markers are relative to the target.
+            // A matching prefix can itself be the start of a nested list or quote.
+            formatted.push_str(prefix);
         }
         formatted.push_str(content);
         formatted.push_str(eol);
@@ -500,7 +537,8 @@ fn container_multiline_insert_text(
     }
     let continuation_prefix = match classify_source(source, current_byte) {
         EnterContext::BlockQuoteLine { continuation_prefix, .. } => continuation_prefix,
-        EnterContext::ListItem { content_prefix, .. } => content_prefix,
+        // A new paragraph needs the list indentation, not the column after a task checkbox.
+        EnterContext::ListItem { marker_end, .. } => canonical_container_prefix(source, marker_end),
         _ => return None,
     };
     if continuation_prefix.is_empty() {
@@ -577,6 +615,63 @@ fn empty_fenced_code_insert_text(
     Some(augmentation)
 }
 
+// 缩进代码块的空行可以省略缩进，写入首个字符时需要恢复它，否则代码会变成正文。
+fn indented_code_padding(
+    source: &MarkdownSource<'_>,
+    selection: std::ops::Range<usize>,
+    text: &str,
+) -> Option<EditAugmentation> {
+    if !matches!(source.as_bytes().get(selection.end), None | Some(b'\n' | b'\r'))
+        || text.contains(['\r', '\n'])
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    let (start, _, end) = locate_snapshot_line_bounds(source, selection.start)?;
+    if selection.end != source_line_content_end(source, end)
+        || !source[start..selection.end].bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
+    let EnterContext::IndentedCodeBlock { continuation_prefix } =
+        classify_source(source, selection.start)
+    else {
+        return None;
+    };
+    let missing = continuation_prefix.strip_prefix(&source[start..selection.start])?;
+    if missing.is_empty() {
+        return None;
+    }
+    let insertion = format!("{missing}{text}");
+    Some(EditAugmentation {
+        cursor_byte_after: selection.start + insertion.len(),
+        insert_text: Some(insertion),
+        replace_range: Some(selection),
+    })
+}
+
+/// 整行空白被选中时，预编辑与上屏需要同一份段落分隔。部分选区仍保留未选中的空格。
+pub(crate) fn blank_line_replacement(
+    source: &MarkdownSource<'_>,
+    selection: std::ops::Range<usize>,
+    text: &str,
+) -> Option<EditAugmentation> {
+    if selection.is_empty() {
+        return indented_code_padding(source, selection, text);
+    }
+    if text.contains(['\r', '\n'])
+        || !source.get(selection.clone())?.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
+    let (start, _, end) = locate_snapshot_line_bounds(source, selection.start)?;
+    if selection != (start..source_line_content_end(source, end)) {
+        return None;
+    }
+    indented_code_padding(source, selection.clone(), text)
+        .or_else(|| editable_paragraph_edit::fill_empty_paragraphs(source, selection, text))
+}
+
 pub(crate) fn augment_selected_text(
     source: &MarkdownSource<'_>,
     selection: std::ops::Range<usize>,
@@ -591,17 +686,28 @@ pub(crate) fn augment_selected_text(
         return Some(table_cell_text_augmentation(source, selection.start, text, cell_range));
     }
     if text.contains(['\r', '\n']) && !text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
-        if let Some(mut augmentation) =
+        if let Some(edit) =
             editable_paragraph_edit::fill_empty_paragraphs(source, selection.clone(), text)
         {
+            let mut augmentation = editable_paragraph_edit::resolve_paste_caret(
+                source,
+                selection.start,
+                text,
+                Some(edit),
+            )?;
             // Selection augmentations use source coordinates after the selection is erased.
             augmentation.replace_range.as_mut()?.end -= selection.len();
             return Some(augmentation);
         }
         let cursor = selection.start;
         return with_erased_selection(source, selection, erased_source, |candidate| {
-            container_multiline_insert_text(candidate, cursor, text)
+            let edit = container_multiline_insert_text(candidate, cursor, text);
+            editable_paragraph_edit::resolve_paste_caret(candidate, cursor, text, edit)
         });
+    }
+    if let Some(mut replacement) = blank_line_replacement(source, selection.clone(), text) {
+        replacement.replace_range = Some(selection.start..selection.start);
+        return Some(replacement);
     }
     paragraph_leading_spaces::insert_selected_text(source, selection, text, erased_source)
 }
@@ -697,8 +803,8 @@ mod source_slice;
 
 #[allow(unused_imports)]
 pub(crate) use backspace::{augment_delete_forward, augment_erase_range};
-pub(crate) use classify::classify_source;
 pub use classify::{EnterContext, HeadingPosition};
+pub(crate) use classify::{classify_source, indented_code_edit_end};
 #[allow(unused_imports)]
 pub(crate) use classify::{heading_source_is_atx, table_cell_content_start};
 #[allow(unused_imports)]

@@ -670,8 +670,7 @@ impl FrameRuntime {
                 (state.layout.focus_target == crate::FocusTarget::Editor)
                     .then(|| document_runtime.editor().active_editor_ime_cursor_rect())?
             });
-        let pixels = ime_rect.map(|rect| (rect.x, rect.bottom(), rect.w.max(2.0), rect.h));
-        self.ime_cursor_area.submit(window, pixels);
+        self.ime_cursor_area.submit(window, ime_rect);
     }
 
     pub(super) fn invalidate_ime_cursor_area(&mut self) {

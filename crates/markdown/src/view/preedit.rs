@@ -7,6 +7,7 @@ pub(super) struct ReplacementPreedit<S: BlockSource> {
     pub(super) layout: BlockViewLayout<S>,
     selection: Range<usize>,
     inserted_len: usize,
+    composing_range: Range<usize>,
 }
 
 impl<S: BlockSource> ReplacementPreedit<S> {
@@ -65,11 +66,19 @@ impl<S: BlockSource> BlockViewEngine<S> {
             return;
         }
         let preedit_text = context.preedit_text.as_deref().expect("active composition has text");
+        let padding =
+            crate::augmenter::blank_line_replacement(source, selection.clone(), preedit_text);
+        let inserted =
+            padding.as_ref().and_then(|edit| edit.insert_text.as_deref()).unwrap_or(preedit_text);
+        let end = padding
+            .as_ref()
+            .map_or(selection.start + preedit_text.len(), |edit| edit.cursor_byte_after);
+        let composing_range = end - preedit_text.len()..end;
         let requested_caret =
-            selection.start + preedit_cursor_offset(preedit_text, context.preedit_cursor);
-        let inserted_len = preedit_text.len();
+            composing_range.start + preedit_cursor_offset(preedit_text, context.preedit_cursor);
+        let inserted_len = inserted.len();
         let mut preedit_source = source.as_str().to_owned();
-        preedit_source.replace_range(selection.clone(), preedit_text);
+        preedit_source.replace_range(selection.clone(), inserted);
         let caret_byte = textora_core::unicode::grapheme_start_indices(&preedit_source)
             .map(|(_, byte)| byte)
             .chain(std::iter::once(preedit_source.len()))
@@ -83,10 +92,12 @@ impl<S: BlockSource> BlockViewEngine<S> {
                 layout: BlockViewLayout::new(),
                 selection: selection.clone(),
                 inserted_len,
+                composing_range: composing_range.clone(),
             })
         });
         composition.selection = selection;
         composition.inserted_len = inserted_len;
+        composition.composing_range = composing_range;
         let layout = &mut composition.layout;
         if layout.text_spacing_mode != original_spacing {
             layout.text_spacing_mode = original_spacing;
@@ -157,7 +168,7 @@ pub(super) fn render_replacement(
     let mut commands = editor_render::render_engine(
         preview,
         &preedit_source,
-        Some(composition.selection.start..composition.selection.start + composition.inserted_len),
+        Some(composition.composing_range.clone()),
         bounds,
         theme,
         shaper,
@@ -177,8 +188,7 @@ fn draw_replacement_underline(
     dpi_scale: f32,
 ) {
     let mut underline = DrawList::new();
-    let composing_range =
-        composition.selection.start..composition.selection.start + composition.inserted_len;
+    let composing_range = composition.composing_range.clone();
     let thickness = dpi_scale;
     for line in composition.layout.flat_lines() {
         let Some(projection) = &line.source_projection else { continue };
@@ -338,6 +348,36 @@ mod tests {
         render(&mut view);
         assert_eq!(text(&view), "新 tail");
         view
+    }
+
+    #[test]
+    fn replacing_blank_paragraph_padding_keeps_preview_and_commit_separate_from_next_block() {
+        use ui::plugin::{EditIntent, EditPolicy, EditRequest};
+
+        for newline in ["\n", "\r\n"] {
+            let prefix = format!("前{newline}{newline}");
+            let source = format!("{prefix} {newline}后");
+            let padding = prefix.len()..prefix.len() + " ".len();
+            let mut view = MarkdownEditorView::new();
+            view.set_source(source.clone(), 1);
+            view.set_cursor_byte(padding.end);
+            view.engine.set_sel_anchor_byte(Some(padding.start));
+            view.engine.set_sel_cursor_byte(Some(padding.end));
+            view.set_preedit("xin".into(), Some((3, 3)));
+            render(&mut view);
+            assert_eq!(text(&view), "前\nxin\n后");
+            assert_eq!(view.source.as_str(), source);
+
+            let plan = view.plan_edit(&EditRequest {
+                source_generation: 1,
+                cursor_byte: padding.end,
+                selection: Some(padding),
+                intent: EditIntent::InsertText("新".into()),
+            });
+            let (committed, caret) = crate::test_harness::apply_single_replacement(&source, &plan);
+            assert_eq!(committed, format!("{prefix}新{newline}{newline}后"));
+            assert_eq!(caret, prefix.len() + "新".len());
+        }
     }
 
     #[test]

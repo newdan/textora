@@ -11,16 +11,11 @@ pub struct ImeCursorAreaCache {
 }
 
 impl ImeCursorAreaCache {
-    pub fn update(
-        &mut self,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    ) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    fn update(&mut self, caret: ui::Rect) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+        const MIN_IME_WIDTH_PX: f32 = 2.0;
         let area = (
-            PhysicalPosition::new(x.round() as i32, y.round() as i32),
-            PhysicalSize::new(width.round() as u32, height.round() as u32),
+            PhysicalPosition::new(caret.x.round() as i32, caret.y.round() as i32),
+            PhysicalSize::new(caret.w.max(MIN_IME_WIDTH_PX).round() as u32, caret.h.round() as u32),
         );
         if self.last_area == Some(area) {
             return None;
@@ -33,12 +28,13 @@ impl ImeCursorAreaCache {
         self.last_area = None;
     }
 
-    pub fn submit(&mut self, window: &Window, pixels: Option<(f32, f32, f32, f32)>) {
-        let Some((x, y, width, height)) = pixels else {
+    /// 传入窗口物理坐标中的完整光标矩形，由系统决定候选窗放在哪一侧。
+    pub fn submit(&mut self, window: &Window, caret: Option<ui::Rect>) {
+        let Some(rect) = caret else {
             self.invalidate();
             return;
         };
-        if let Some((position, size)) = self.update(x, y, width, height) {
+        if let Some((position, size)) = self.update(rect) {
             window.set_ime_cursor_area(position, size);
         }
     }
@@ -220,11 +216,14 @@ mod tests {
     #[test]
     fn ime_area_resubmits_only_when_pixels_change_or_cache_is_invalidated() {
         let mut cache = super::ImeCursorAreaCache::default();
-        assert!(cache.update(10.1, 20.1, 2.0, 15.1).is_some());
-        assert!(cache.update(10.4, 20.4, 2.0, 15.4).is_none());
-        assert!(cache.update(10.6, 20.4, 2.0, 15.4).is_some());
+        let (position, size) =
+            cache.update(ui::Rect::new(10.1, 20.1, 1.0, 15.1)).expect("首次提交光标区域");
+        assert_eq!((position.x, position.y, size.width, size.height), (10, 20, 2, 15));
+        assert!(cache.update(ui::Rect::new(10.4, 20.4, 2.0, 15.4)).is_none());
+        let moved = ui::Rect::new(10.6, 20.4, 2.0, 15.4);
+        assert!(cache.update(moved).is_some());
         cache.invalidate();
-        assert!(cache.update(10.6, 20.4, 2.0, 15.4).is_some());
+        assert!(cache.update(moved).is_some());
     }
 
     #[test]

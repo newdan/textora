@@ -798,3 +798,73 @@ fn repeated_unclosed_paragraphs_do_not_exhaust_nesting_depth() {
     let conversion = parse_html(&html, None).expect("implicit paragraph close must bound depth");
     assert_eq!(conversion.document.blocks().len(), MAX_HTML_NESTING_DEPTH + 44);
 }
+
+#[test]
+fn safari_office_list_spans_become_editable_even_after_webkit_strips_mso_styles() {
+    let html = r#"<p class="MsoListParagraph"><span>3.<span>&nbsp;<span class="Apple-converted-space">&nbsp;</span></span></span><b>事项甲</b></p>
+    <p class="MsoListParagraph"><span>4.<span>&nbsp; </span></span>事项乙</p>"#;
+    for plain in [Some("3.  事项甲\n\n4.  事项乙"), Some("事项甲\n事项乙"), None] {
+        let prepared = prepare_paste(PasteRepresentations {
+            html: Some(html),
+            plain,
+            markdown: None,
+            rtf: None,
+            source_url: None,
+        });
+        assert_eq!(prepared, PreparedPaste::HtmlConverted("3. **事项甲**\n4. 事项乙".into()));
+    }
+    for plain in ["3. 事项甲\n5. 事项乙", "3. 事项甲", "事项乙\n事项甲"] {
+        assert!(matches!(
+            prepare_paste(PasteRepresentations {
+                html: Some(html),
+                plain: Some(plain),
+                markdown: None,
+                rtf: None,
+                source_url: None
+            }),
+            PreparedPaste::PlainTextFallback {
+                reason: crate::paste::PasteFallbackReason::TextMismatch,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn office_list_levels_and_restarts_preserve_content_and_do_not_promote_prose() {
+    let conversion = parse_html(r#"<p class=MsoNormal style="mso-list:l0 level1 lfo1"><span style="mso-list:Ignore">1.<span>&nbsp;</span></span>标题</p>
+    <p class=MsoListParagraphCxSpMiddle style="mso-list:l0 level2 lfo1"><span style="mso-list:Ignore">•&nbsp;</span>子项</p>
+    <p class=MsoListParagraphCxSpLast style="mso-list:l0 level1 lfo1"><span>2.&nbsp;</span>正文<br>续行</p>
+    <p class=MsoListParagraph><span>7.&nbsp;</span>重新开始</p>
+    <p><span>1.&nbsp;</span>普通正文</p>
+    <p class=MsoListParagraph><span>1.2</span> 版本号</p>"#, None).expect("Office HTML");
+    assert_eq!(
+        write_markdown(&conversion.document),
+        "1. 标题\n   - 子项\n2. 正文  \n   续行\n\n7. 重新开始\n\n1\\. 普通正文\n\n1.2 版本号"
+    );
+}
+
+#[test]
+fn cocoa_html_source_indentation_around_br_is_not_editable_text() {
+    let conversion =
+        parse_html("<p>中文 <b>加粗</b> 42<br>\nNext line</p><p>结束 \n<br>  另起一行</p>", None)
+            .expect("Cocoa HTML Writer");
+    assert_eq!(
+        write_markdown(&conversion.document),
+        "中文 **加粗** 42  \nNext line\n\n结束  \n另起一行"
+    );
+}
+
+#[test]
+fn office_marker_span_cannot_consume_image_alternative_text() {
+    let html =
+        r#"<p class="MsoListParagraph"><span>1.<img alt="图注" src="cid:image"></span>正文</p>"#;
+    let result = prepare_paste(PasteRepresentations {
+        markdown: None,
+        html: Some(html),
+        rtf: None,
+        plain: Some("1.图注正文"),
+        source_url: None,
+    });
+    assert_eq!(result.into_text().as_deref(), Some("1.图注正文"));
+}

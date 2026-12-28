@@ -31,6 +31,7 @@ pub enum EnterContext {
     ListItem {
         indent: String,
         continuation_marker: String,
+        marker_end: usize,
         content_prefix: String,
         empty: bool,
         at_end: bool,
@@ -910,8 +911,11 @@ pub(crate) fn classify_source(source: &MarkdownSource<'_>, current_byte: usize) 
                 }
             }
             MarkdownEvent::End(MarkdownTagEnd::Table) => {
-                if let Some(table_frame) = table.as_mut() {
-                    table_frame.table_end = range.end;
+                if let Some(mut frame) = table.take() {
+                    frame.table_end = range.end;
+                    if let Some(context) = classify_table_hit(source, current_byte, &frame) {
+                        return context;
+                    }
                 }
             }
             MarkdownEvent::HtmlBlock(text) if !text.is_empty() => {
@@ -931,11 +935,6 @@ pub(crate) fn classify_source(source: &MarkdownSource<'_>, current_byte: usize) 
             }
             _ => {}
         }
-    }
-
-    if let Some(context) = table.and_then(|table| classify_table_hit(source, current_byte, &table))
-    {
-        return context;
     }
 
     if let Some(literal_block) = matched_literal_block {
@@ -988,6 +987,7 @@ fn classify_list_item_end(
         EnterContext::ListItem {
             indent: frame.indent,
             continuation_marker: frame.continuation_marker,
+            marker_end: frame.marker_end,
             content_prefix: frame.content_prefix,
             empty: !frame.saw_content || blank_line_width.is_some(),
             at_end: current_byte == end,
@@ -1038,6 +1038,23 @@ fn build_code_block_frame(
     }
 }
 
+/// 解析器忽略代码末尾的纯缩进行。编辑时，回车生成的缩进行仍归代码块所有。
+pub(crate) fn indented_code_edit_end(source: &str, mut end: usize) -> usize {
+    if !source[..end].ends_with('\n') {
+        return end;
+    }
+    for line in source[end..].split_inclusive('\n') {
+        let indent = line.trim_end_matches(['\r', '\n']);
+        if !indent.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+            || markdown_column_after(indent, 0) <= MAX_LEADING_BLOCK_INDENT
+        {
+            break;
+        }
+        end += line.len();
+    }
+    end
+}
+
 fn classify_code_block_hit(
     source: &str,
     current_byte: usize,
@@ -1045,7 +1062,8 @@ fn classify_code_block_hit(
     range_end: usize,
 ) -> Option<EnterContext> {
     // Strip trailing newlines from both fence and indented ranges to exclude the next block.
-    let block_range = frame.range.start..range_end;
+    let end = if frame.is_indented { indented_code_edit_end(source, range_end) } else { range_end };
+    let block_range = frame.range.start..end;
     let end = content_end_without_trailing_newline(source, block_range.clone());
     if current_byte < frame.range.start || current_byte > end {
         return None;
@@ -1295,16 +1313,11 @@ pub(in crate::augmenter) fn table_insert_row_augmentation(
     row_source.push_str(&"|  ".repeat(column_count));
     row_source.push('|');
 
-    let (insert_at, insertion, first_cell_content_offset) =
-        if let Some(newline_width) = newline_sequence_width_at(source, row_line_end) {
-            (row_line_end + newline_width, row_source, container_prefix.len() + 2)
-        } else {
-            let insertion = format!("{newline}{row_source}");
-            (row_line_end, insertion, newline.len() + container_prefix.len() + 2)
-        };
+    // 在行尾前插入完整新行，原有的换行仍用来隔开表格和后块。
+    let insertion = format!("{newline}{row_source}");
     let aug = EditAugmentation {
-        cursor_byte_after: insert_at + first_cell_content_offset,
-        replace_range: Some(insert_at..insert_at),
+        cursor_byte_after: row_line_end + newline.len() + container_prefix.len() + "| ".len(),
+        replace_range: Some(row_line_end..row_line_end),
         insert_text: Some(insertion),
     };
     debug_assert_augmentation(&aug, source);
@@ -1316,6 +1329,9 @@ pub(in crate::augmenter) fn table_exit_empty_row_augmentation(
     row_line_end: usize,
     container_prefix: &str,
 ) -> Option<EditAugmentation> {
+    if row_line_end < source.len() {
+        return emit_replace_current_line(source, row_line_end, container_prefix);
+    }
     let row_probe = row_line_end.saturating_sub(1);
     let (row_start, _, _) = locate_source_line_bounds(source, row_probe)?;
     let preceding_newline_width = newline_sequence_width_before(source, row_start)?;
