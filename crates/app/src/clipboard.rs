@@ -2,7 +2,7 @@
 use appkit_shell::ClipboardSnapshot;
 use appkit_shell::{DocumentClipboard, SystemClipboard, normalize_paste_text};
 use ui::core::Clipboard;
-use ui::plugin::PastePreference;
+use ui::plugin::{PastePreference, PasteTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PasteRequestKind {
@@ -22,6 +22,7 @@ pub(crate) fn prepare_document_paste(
     clipboard: &mut dyn DocumentClipboard,
     preference: PastePreference,
     request_kind: PasteRequestKind,
+    target: impl FnOnce() -> PasteTarget,
 ) -> Option<String> {
     match (request_kind, preference) {
         (PasteRequestKind::PlainText, _)
@@ -29,7 +30,7 @@ pub(crate) fn prepare_document_paste(
             clipboard.read_plain_text().and_then(normalize_document_paste)
         }
         (PasteRequestKind::Smart, PastePreference::SemanticMarkdown) => {
-            prepare_semantic_markdown_paste(clipboard)
+            prepare_semantic_markdown_paste(clipboard, target)
         }
     }
 }
@@ -46,7 +47,10 @@ fn normalize_document_paste(text: String) -> Option<String> {
 }
 
 #[cfg(feature = "markdown")]
-fn prepare_semantic_markdown_paste(clipboard: &mut dyn DocumentClipboard) -> Option<String> {
+fn prepare_semantic_markdown_paste(
+    clipboard: &mut dyn DocumentClipboard,
+    target: impl FnOnce() -> PasteTarget,
+) -> Option<String> {
     let snapshot = clipboard.read_snapshot()?;
     let representations = textora_markdown::paste::PasteRepresentations {
         markdown: snapshot.markdown_text.as_deref(),
@@ -55,13 +59,16 @@ fn prepare_semantic_markdown_paste(clipboard: &mut dyn DocumentClipboard) -> Opt
         plain: snapshot.plain_text.as_deref(),
         source_url: snapshot.source_url.as_deref(),
     };
-    textora_markdown::paste::prepare_paste(representations)
+    textora_markdown::paste::prepare_paste_at(representations, target)
         .into_text()
         .and_then(normalize_document_paste)
 }
 
 #[cfg(not(feature = "markdown"))]
-fn prepare_semantic_markdown_paste(clipboard: &mut dyn DocumentClipboard) -> Option<String> {
+fn prepare_semantic_markdown_paste(
+    clipboard: &mut dyn DocumentClipboard,
+    _target: impl FnOnce() -> PasteTarget,
+) -> Option<String> {
     clipboard.read_plain_text().and_then(normalize_document_paste)
 }
 
@@ -136,6 +143,7 @@ mod tests {
             &mut clipboard,
             PastePreference::PlainText,
             PasteRequestKind::Smart,
+            PasteTarget::default,
         );
 
         assert_eq!(text.as_deref(), Some("plain\ntext"));
@@ -152,6 +160,7 @@ mod tests {
             &mut clipboard,
             PastePreference::SemanticMarkdown,
             PasteRequestKind::Smart,
+            PasteTarget::default,
         );
 
         let expected = if cfg!(feature = "markdown-rich") { "**rich**" } else { "rich" };
@@ -168,6 +177,7 @@ mod tests {
             &mut clipboard,
             PastePreference::SemanticMarkdown,
             PasteRequestKind::Smart,
+            PasteTarget::default,
         );
 
         assert_eq!(text.as_deref(), Some("plain"));
@@ -182,6 +192,7 @@ mod tests {
             &mut clipboard,
             PastePreference::SemanticMarkdown,
             PasteRequestKind::PlainText,
+            PasteTarget::default,
         );
 
         assert_eq!(text.as_deref(), Some("a\nb\n\nc"));

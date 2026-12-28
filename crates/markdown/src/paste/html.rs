@@ -1,5 +1,14 @@
 use url::Url;
 
+#[path = "html_office.rs"]
+mod office;
+
+#[derive(Clone, Copy)]
+struct BlockContext<'a> {
+    base_url: Option<&'a Url>,
+    office_lists: Option<&'a std::cell::Cell<bool>>,
+}
+
 use super::html_dom::{ElementRef, HtmlFragment, NodeRef};
 use super::{
     HeadingLevel, InlineSemantic, ListKind, RichBlock, RichDocument, RichInline, VisibleSegment,
@@ -93,6 +102,7 @@ enum SourceTagDisposition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HtmlConversion {
     pub document: RichDocument,
+    pub marked_source: Option<RichDocument>,
     pub semantic_markup: SemanticMarkup,
 }
 
@@ -104,34 +114,58 @@ pub(crate) fn parse_html(
     let fragment = HtmlFragment::parse(&normalized_html, MAX_HTML_NESTING_DEPTH)?;
     let root = fragment.root();
     let base_url = source_url.and_then(|source| Url::parse(source).ok());
-    let blocks = parse_block_children(root, base_url.as_ref());
+    let converted = std::cell::Cell::new(false);
+    let context = BlockContext { base_url: base_url.as_ref(), office_lists: Some(&converted) };
+    let blocks = parse_block_children(root, context);
+    // Some clipboards include the literal Office markers in plain text, others omit them.
+    let marked_source = converted.get().then(|| {
+        RichDocument::new(parse_block_children(
+            root,
+            BlockContext { office_lists: None, ..context },
+        ))
+    });
     let document = RichDocument::new(blocks);
     let semantic_markup = document_semantic_markup(&document);
-    Ok(HtmlConversion { document, semantic_markup })
+    Ok(HtmlConversion { document, marked_source, semantic_markup })
 }
 
-fn parse_block_children(node: NodeRef<'_>, base_url: Option<&Url>) -> Vec<RichBlock> {
-    parse_block_nodes(node.children(), base_url)
+fn parse_block_children(node: NodeRef<'_>, context: BlockContext<'_>) -> Vec<RichBlock> {
+    parse_block_nodes(node.children(), context)
 }
 
 fn parse_block_nodes<'a>(
     nodes: impl IntoIterator<Item = NodeRef<'a>>,
-    base_url: Option<&Url>,
+    context: BlockContext<'_>,
 ) -> Vec<RichBlock> {
     let mut blocks = Vec::new();
     let mut inline_run = Vec::new();
+    let mut pending = Vec::new();
     for child in nodes {
         if child.as_element().is_some_and(element_is_hidden) {
             continue;
         }
         if is_block_node(child) {
-            flush_inline_run(&mut inline_run, &mut blocks, base_url);
-            blocks.extend(parse_block_node(child, base_url));
+            flush_inline_run(&mut inline_run, &mut blocks, context.base_url);
+            if let Some(converted) = context.office_lists
+                && let Some(item) = child
+                    .as_element()
+                    .and_then(|element| office::parse_item(element, context.base_url))
+            {
+                converted.set(true);
+                pending.push(item);
+                continue;
+            }
+            office::flush(&mut pending, &mut blocks);
+            blocks.extend(parse_block_node(child, context));
         } else {
+            if !child.as_text().is_some_and(|text| text.trim().is_empty()) {
+                office::flush(&mut pending, &mut blocks);
+            }
             inline_run.push(child);
         }
     }
-    flush_inline_run(&mut inline_run, &mut blocks, base_url);
+    office::flush(&mut pending, &mut blocks);
+    flush_inline_run(&mut inline_run, &mut blocks, context.base_url);
     blocks
 }
 
@@ -149,7 +183,8 @@ fn flush_inline_run(
     blocks.push(RichBlock::Paragraph(content));
 }
 
-fn parse_block_node(node: NodeRef<'_>, base_url: Option<&Url>) -> Vec<RichBlock> {
+fn parse_block_node(node: NodeRef<'_>, context: BlockContext<'_>) -> Vec<RichBlock> {
+    let base_url = context.base_url;
     let Some(element) = node.as_element() else {
         return paragraph_for_inline_node(node, base_url);
     };
@@ -164,13 +199,13 @@ fn parse_block_node(node: NodeRef<'_>, base_url: Option<&Url>) -> Vec<RichBlock>
         "h5" => heading(element, HeadingLevel::H5, base_url),
         "h6" => heading(element, HeadingLevel::H6, base_url),
         "p" => paragraph_for_element(element, base_url),
-        "blockquote" => vec![RichBlock::BlockQuote(parse_block_children(node, base_url))],
-        "ul" => parse_list(element, ListKind::Unordered, base_url),
-        "ol" => parse_list(element, ordered_list_kind(element), base_url),
+        "blockquote" => vec![RichBlock::BlockQuote(parse_block_children(node, context))],
+        "ul" => parse_list(element, ListKind::Unordered, context),
+        "ol" => parse_list(element, ordered_list_kind(element), context),
         "pre" => vec![parse_code_block(element)],
         "table" => parse_table(element, base_url),
         "hr" => vec![RichBlock::HorizontalRule],
-        _ => parse_block_children(node, base_url),
+        _ => parse_block_children(node, context),
     };
     apply_element_semantics_to_blocks(element, blocks)
 }
@@ -340,7 +375,11 @@ fn parse_image(element: ElementRef<'_>, base_url: Option<&Url>) -> Vec<RichInlin
     (!alt.is_empty()).then_some(RichInline::Text(alt)).into_iter().collect()
 }
 
-fn parse_list(element: ElementRef<'_>, kind: ListKind, base_url: Option<&Url>) -> Vec<RichBlock> {
+fn parse_list(
+    element: ElementRef<'_>,
+    kind: ListKind,
+    context: BlockContext<'_>,
+) -> Vec<RichBlock> {
     let mut blocks = Vec::new();
     let mut items = Vec::new();
     let mut pending_non_items = Vec::new();
@@ -356,9 +395,9 @@ fn parse_list(element: ElementRef<'_>, kind: ListKind, base_url: Option<&Url>) -
                 &mut blocks,
                 kind,
                 &mut emitted_items,
-                base_url,
+                context,
             );
-            let item_blocks = parse_block_children(child, base_url);
+            let item_blocks = parse_block_children(child, context);
             items.push(apply_element_semantics_to_blocks(item, item_blocks));
             continue;
         }
@@ -370,7 +409,7 @@ fn parse_list(element: ElementRef<'_>, kind: ListKind, base_url: Option<&Url>) -
         &mut blocks,
         kind,
         &mut emitted_items,
-        base_url,
+        context,
     );
     flush_list_items(&mut items, &mut blocks, kind, &mut emitted_items);
     blocks
@@ -382,9 +421,9 @@ fn flush_list_non_items<'a>(
     blocks: &mut Vec<RichBlock>,
     kind: ListKind,
     emitted_items: &mut u64,
-    base_url: Option<&Url>,
+    context: BlockContext<'_>,
 ) {
-    let mut non_item_blocks = parse_block_nodes(pending.drain(..), base_url);
+    let mut non_item_blocks = parse_block_nodes(pending.drain(..), context);
     if !blocks_have_visible_content(&non_item_blocks) {
         return;
     }
@@ -517,7 +556,8 @@ fn parse_table_row(row: TableRowSource<'_>, base_url: Option<&Url>) -> Vec<Vec<R
 }
 
 fn parse_table_cell_content(element: ElementRef<'_>, base_url: Option<&Url>) -> Vec<RichInline> {
-    let blocks = parse_block_children(element.as_node(), base_url);
+    let blocks =
+        parse_block_children(element.as_node(), BlockContext { base_url, office_lists: None });
     let mut content = Vec::new();
     for block in blocks {
         let block_content = table_block_content(block);
@@ -846,11 +886,14 @@ fn collapse_html_whitespace(text: &str) -> String {
 
 fn normalize_flow_content(content: &mut Vec<RichInline>) {
     merge_adjacent_text(content);
-    if let Some(RichInline::Text(text)) = content.first_mut() {
-        *text = text.trim_start().to_owned();
-    }
-    if let Some(RichInline::Text(text)) = content.last_mut() {
-        *text = text.trim_end().to_owned();
+    // HTML collapses layout whitespace at both edges of every visual line.
+    for line in content.split_mut(|inline| matches!(inline, RichInline::LineBreak)) {
+        if let Some(RichInline::Text(text)) = line.first_mut() {
+            *text = text.trim_start().to_owned();
+        }
+        if let Some(RichInline::Text(text)) = line.last_mut() {
+            text.truncate(text.trim_end().len());
+        }
     }
     content.retain(|inline| !matches!(inline, RichInline::Text(text) if text.is_empty()));
 }

@@ -93,16 +93,7 @@ pub(in crate::layout::block) fn list_item_projected_lines(
     block: &BlockNode,
     doc: &dyn textora_core::document::DocView,
 ) -> Vec<LayoutTextLine> {
-    let projected_lines = if block.text_lines.len() == 1 && block.text_lines[0].is_empty() {
-        // Empty items have no text event; the parser's block end can include CRLF.
-        // Their insertion anchor belongs at the end of the physical marker line.
-        let block_source = doc.doc_text_in_range(block.block_range.clone());
-        let marker_line_length = block_source.lines().next().map_or(0, str::len);
-        vec![crate::projection::ProjectedText::direct(
-            "",
-            block.block_range.start + marker_line_length,
-        )]
-    } else if block.projected_lines.is_empty() {
+    let projected_lines = if block.projected_lines.is_empty() {
         block
             .lines(doc)
             .into_iter()
@@ -734,7 +725,7 @@ pub(in crate::layout::block) fn append_trailing_whitespace_projection(
         return;
     };
     let source_line_end = source_text[last_boundary.byte.get()..]
-        .find('\n')
+        .find(['\r', '\n'])
         .map_or(source_text.len(), |newline_offset| last_boundary.byte.get() + newline_offset);
     let trailing_range = last_boundary.byte.get()..source_line_end;
     let Some(trailing_text) = source_text.get(trailing_range.clone()) else {

@@ -33,20 +33,16 @@ pub(in crate::augmenter) fn enter_context_augmentation(
                 ),
             }
         }
-        EnterContext::ListItem {
-            indent,
-            continuation_marker,
-            content_prefix,
-            empty,
-            at_end: _,
-        } => list_item_enter_augmentation(
-            source,
-            current_byte,
-            &indent,
-            &continuation_marker,
-            &content_prefix,
-            empty,
-        ),
+        EnterContext::ListItem { indent, continuation_marker, content_prefix, empty, .. } => {
+            list_item_enter_augmentation(
+                source,
+                current_byte,
+                &indent,
+                &continuation_marker,
+                &content_prefix,
+                empty,
+            )
+        }
         EnterContext::BlockQuoteLine { continuation_prefix, empty_parent_prefix, empty } => {
             blockquote_enter_augmentation(
                 source,
@@ -88,7 +84,19 @@ pub(in crate::augmenter) fn enter_context_augmentation(
             Some(indented_code_block_enter_augmentation(source, current_byte, &continuation_prefix))
         }
         EnterContext::LiteralBlockLine { continuation_prefix } => {
-            Some(emit_literal_source_newline(source, current_byte, &continuation_prefix))
+            let literal = emit_literal_source_newline(source, current_byte, &continuation_prefix);
+            // HTML 和元数据内部按字面换行。若新行结束了块且成为隐藏分隔，需再给光标留一行。
+            if newline_sequence_width_at(source, current_byte).is_some()
+                && insertion_creates_hidden_separator(
+                    source,
+                    current_byte,
+                    literal.insert_text.as_deref()?,
+                    literal.cursor_byte_after,
+                )
+            {
+                return Some(emit_block_break(source, current_byte));
+            }
+            Some(literal)
         }
         EnterContext::CodeBlockFenceLine { is_opening, line_content_end } => {
             Some(fence_line_enter_augmentation(source, line_content_end, is_opening))
@@ -145,17 +153,25 @@ pub(in crate::augmenter) fn heading_enter_augmentation(
         return Some(emit_block_break_at(source, insert_at));
     }
 
-    // Heading 中间：在当前光标处分割标题，后半段成为普通段落。
     let split_at = reversible_split_point(source, current_byte);
-    let insertion =
-        format!("{}{}", preferred_newline_sequence(source, split_at), continuation_prefix);
-    let aug = EditAugmentation {
-        insert_text: Some(insertion.clone()),
-        cursor_byte_after: split_at + insertion.len(),
-        replace_range: Some(split_at..split_at),
-    };
-    debug_assert_augmentation(&aug, source);
-    Some(preserve_inline_elements_at_split(source, split_at, aug))
+    let insertion = emit_container_line_break(source, split_at, continuation_prefix);
+    let mut split = preserve_inline_elements_at_split(source, split_at, insertion);
+    // 标题后半段变成正文时，原本由标题语法维持的段落边界需要显式分隔。
+    let (_, _, line_end) = locate_snapshot_line_bounds(source, split_at)?;
+    let next_start = line_end + 1;
+    if next_start < source.len()
+        && !next_source_line_has_list_marker(source, next_start, continuation_prefix)
+        && let Some(separator) = boundary_separator(source, next_start, continuation_prefix)
+    {
+        let end = source_line_content_end(source, line_end);
+        let range = split.replace_range.as_mut().expect("标题拆分在源码中有明确插入点");
+        let text = split.insert_text.as_mut().expect("标题拆分包含换行");
+        text.push_str(&source[range.end..end]);
+        text.push_str(&separator);
+        range.end = end;
+    }
+    debug_assert_augmentation(&split, source);
+    Some(split)
 }
 
 pub(in crate::augmenter) fn emit_container_line_break(
@@ -287,7 +303,7 @@ fn base_list_item_enter_augmentation(
     }
 
     if let Some(boundary) =
-        list_inline_break_span(source, current_byte, indent, continuation_content_prefix)
+        list_item_break_span(source, current_byte, indent, continuation_content_prefix)
     {
         let split_at = boundary.start;
         let augmentation =
@@ -295,36 +311,7 @@ fn base_list_item_enter_augmentation(
         return Some(preserve_inline_elements_at_split(source, split_at, augmentation));
     }
 
-    if let Some(newline_width) = newline_sequence_width_at(source, current_byte) {
-        let next_line_start = current_byte + newline_width;
-        if !is_only_blank_separator_before_content(source, next_line_start)
-            && !next_source_line_has_list_marker(source, next_line_start, indent)
-        {
-            let replaced = extend_range_over_prefix_or_indent(
-                source,
-                current_byte..next_line_start,
-                continuation_content_prefix,
-            );
-            return Some(emit_marker_break_replacing(
-                source,
-                replaced,
-                indent,
-                continuation_marker,
-            ));
-        }
-    }
-
-    if newline_sequence_width_before(source, current_byte).is_some()
-        && !next_source_line_has_list_marker(source, current_byte, indent)
-    {
-        let replaced = extend_range_over_prefix_or_indent(
-            source,
-            current_byte..current_byte,
-            continuation_content_prefix,
-        );
-        return Some(emit_inline_marker_replacing(source, replaced, indent, continuation_marker));
-    }
-
+    // 后面是独立块时，插入新行并保留原分隔和后续缩进。
     let split_at = reversible_split_point(source, current_byte);
     let augmentation = if split_at == current_byte {
         emit_marker_break(source, current_byte, indent, continuation_marker)
@@ -334,12 +321,21 @@ fn base_list_item_enter_augmentation(
     Some(preserve_inline_elements_at_split(source, split_at, augmentation))
 }
 
-fn list_inline_break_span(
+fn list_item_break_span(
     source: &MarkdownSource<'_>,
     current_byte: usize,
     indent: &str,
     continuation_content_prefix: &str,
 ) -> Option<std::ops::Range<usize>> {
+    // 新列表项可以占用已有空行，但必须为后块留下分隔，不能占用带缩进的行。
+    if let Some(width) = newline_sequence_width_at(source, current_byte) {
+        let next_start = current_byte + width;
+        if blank_source_line_width(source, next_start) == Some(0)
+            && !is_only_blank_separator_before_content(source, next_start)
+        {
+            return Some(current_byte..next_start);
+        }
+    }
     if let Some(raw_span) = inline_break_raw_span_at_cursor(source, current_byte) {
         if is_only_blank_separator_before_content(source, raw_span.end)
             || next_source_line_has_list_marker(source, raw_span.end, indent)
@@ -587,29 +583,7 @@ pub(in crate::augmenter) fn blockquote_enter_augmentation(
         return Some(preserve_inline_elements_at_split(source, split_at, augmentation));
     }
 
-    if let Some(newline_width) = newline_sequence_width_at(source, current_byte) {
-        let next_line_start = current_byte + newline_width;
-        if !next_source_line_has_blockquote_marker(source, next_line_start) {
-            let replaced = extend_range_over_prefix_or_indent(
-                source,
-                current_byte..next_line_start,
-                continuation_prefix,
-            );
-            return Some(emit_marker_break_replacing(source, replaced, "", continuation_prefix));
-        }
-    }
-
-    if newline_sequence_width_before(source, current_byte).is_some()
-        && !next_source_line_has_blockquote_marker(source, current_byte)
-    {
-        let replaced = extend_range_over_prefix_or_indent(
-            source,
-            current_byte..current_byte,
-            continuation_prefix,
-        );
-        return Some(emit_inline_marker_replacing(source, replaced, "", continuation_prefix));
-    }
-
+    // 只有段内换行能被替换。其余换行属于块边界，插入新行时保留原分隔和后续缩进。
     let split_at = reversible_split_point(source, current_byte);
     let marker = if is_blockquote_mid_line_split(source, split_at) {
         blockquote_paragraph_break_marker(source, split_at, continuation_prefix)
@@ -722,22 +696,6 @@ pub(in crate::augmenter) fn extend_range_over_prefix_or_indent(
     range.start..range.end + indentation_width
 }
 
-pub(in crate::augmenter) fn emit_inline_marker_replacing(
-    source: &str,
-    replace_range: std::ops::Range<usize>,
-    indent: &str,
-    marker: &str,
-) -> EditAugmentation {
-    let insertion = format!("{indent}{marker}");
-    let augmentation = EditAugmentation {
-        cursor_byte_after: replace_range.start + insertion.len(),
-        replace_range: Some(replace_range),
-        insert_text: Some(insertion),
-    };
-    debug_assert_augmentation(&augmentation, source);
-    augmentation
-}
-
 pub(in crate::augmenter) fn next_source_line_marker_start(
     source: &str,
     line_start: usize,
@@ -766,14 +724,6 @@ pub(in crate::augmenter) fn next_source_line_has_list_marker(
     };
     next_source_line_marker_start(source, probe_start)
         .is_some_and(|marker_start| parse_list_marker(source, marker_start).is_some())
-}
-
-pub(in crate::augmenter) fn next_source_line_has_blockquote_marker(
-    source: &str,
-    line_start: usize,
-) -> bool {
-    next_source_line_marker_start(source, line_start)
-        .is_some_and(|marker_start| source.as_bytes().get(marker_start) == Some(&b'>'))
 }
 
 pub(in crate::augmenter) fn reversible_split_point(source: &str, current_byte: usize) -> usize {

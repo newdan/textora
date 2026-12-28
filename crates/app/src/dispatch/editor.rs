@@ -487,15 +487,24 @@ impl App {
         if !self.active_allows_editing() {
             return AppEffect::NONE;
         }
-        let Some((preference, previous_content_revision)) = self
-            .active_tab_session()
-            .map(|tab| (tab.paste_preference(), tab.document().content_revision()))
-        else {
+        let Some(tab) = self.active_tab_session() else {
             return AppEffect::NONE;
         };
-        let Some(text) =
-            crate::clipboard::prepare_document_paste(clipboard, preference, request_kind)
-        else {
+        let document = tab.document();
+        let previous_content_revision = document.content_revision();
+        let target = || {
+            let cursor = document.cursor_offset().to_usize();
+            let (start, end) = document.selection_range().unwrap_or((cursor, cursor));
+            tab.plugin().editable().map_or_else(ui::plugin::PasteTarget::default, |view| {
+                view.paste_target(document.generation(), start..end)
+            })
+        };
+        let Some(text) = crate::clipboard::prepare_document_paste(
+            clipboard,
+            tab.paste_preference(),
+            request_kind,
+            target,
+        ) else {
             return AppEffect::NONE;
         };
 

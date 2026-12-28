@@ -90,6 +90,19 @@ pub enum ListKind {
     Ordered { start: u64 },
 }
 
+impl ListKind {
+    pub(super) fn continues_with(self, incoming: ListKind, item_count: usize) -> bool {
+        match (self, incoming) {
+            (ListKind::Unordered, ListKind::Unordered) => true,
+            (ListKind::Ordered { start }, ListKind::Ordered { start: next }) => {
+                u64::try_from(item_count).ok().and_then(|count| start.checked_add(count))
+                    == Some(next)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineSemantic {
     Strong,

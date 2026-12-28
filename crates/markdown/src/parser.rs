@@ -488,19 +488,10 @@ fn detect_list_properties(events: &mut [MarkdownEvent], src: &str, ranges: &[Ran
 }
 
 /// Check if there is a blank line (empty line) in the source text before the given byte offset.
-fn has_blank_line_before_offset(src: &str, offset: usize) -> bool {
-    if offset == 0 {
-        return false;
-    }
-    let before = &src[..offset];
-    // Trim trailing whitespace, then check if the last two chars include a blank line
-    let trimmed = before.trim_end();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Check if there's a blank line (\n\n) between trimmed content and the offset
-    let gap = &src[trimmed.len()..offset];
-    gap.contains("\n\n")
+pub(crate) fn has_blank_line_before_offset(src: &str, offset: usize) -> bool {
+    let Some(before) = src.get(..offset) else { return false };
+    let content = before.trim_end_matches([' ', '\t', '\r', '\n']);
+    !content.is_empty() && before[content.len()..].matches('\n').nth(1).is_some()
 }
 
 #[cfg(test)]

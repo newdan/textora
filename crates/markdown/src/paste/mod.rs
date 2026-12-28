@@ -11,4 +11,4 @@ mod selection;
 mod writer;
 
 pub use model::*;
-pub use selection::prepare_paste;
+pub use selection::{prepare_paste, prepare_paste_at};

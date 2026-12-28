@@ -561,6 +561,17 @@ cases! {
         &["- first<br>second", "- first<br />\n  second", "- first  \n  second"],
         "- first", "- first\n- ¦second", 3,
     ),
+    splitting_heading_preserves_following_paragraph: both_endings(|nl| {
+        for (before, after) in [
+            ("# 前¦半\n后", "# 前\n¦半\n\n后"),
+            ("# **前¦半**\n后", "# **前**\n**¦半**\n\n后"),
+            ("# 前¦半\n\n后", "# 前\n¦半\n\n后"),
+            ("> # 前¦半\n> 后", "> # 前\n> ¦半\n>\n> 后"),
+            ("- # 前¦半\n  后", "- # 前\n  ¦半\n\n  后"),
+        ] {
+            check(Enter, &before.replace('\n', nl), &after.replace('\n', nl));
+        }
+    }),
     heading_enter_before_single_newline_creates_editable_empty_paragraph:
         inserted("# Heading¦\nparagraph", "# Heading\n\n¦\nparagraph", "\n\n"),
     backspace_at_start_of_space_split_paragraph_restores_original_space: reversible("hello world", "hello ".len(), 1),
@@ -667,9 +678,9 @@ cases! {
         }
     }),
     filling_an_empty_paragraph_counts_existing_and_pasted_line_breaks: paste(&[
-        ("¦\n---", "A\nB\n", "A\nB\n¦\n---"), ("¦\n---", "A\nB\n \t", "A\nB\n \t¦\n---"),
-        ("¦\r\n---", "A\nB\n", "A\nB\n¦\r\n---"), ("¦\n\n---", "A\nB", "A\nB¦\n\n\n---"),
-        ("¦\n\n---", "A\nB\n", "A\nB\n¦\n\n---"),
+        ("¦\n---", "A\nB\n", "A\nB¦\n\n---"), ("¦\n---", "A\nB\n \t", "A\nB¦\n \t\n---"),
+        ("¦\r\n---", "A\nB\n", "A\nB¦\n\r\n---"), ("¦\n\n---", "A\nB", "A\nB¦\n\n\n---"),
+        ("¦\n\n---", "A\nB\n", "A\nB\n\n¦\n---"),
         ("before\n¦\n---", "\nA\nB", "before\n\nA\nB¦\n\n---"),
         ("before\n\n¦", "A\nB", "before\n\nA\nB¦"),
     ]),
@@ -744,6 +755,42 @@ cases! {
     },
     enter_on_blank_line_after_code_block_inserts_plain_newline:
         separator("```\ncode\n```\n¦\npara", "```\ncode\n```\n\n¦\npara"),
+    hard_break_continuation_keeps_multiline_input_inside_the_quote: both_endings(|nl| {
+        check(
+            InsertText(format!("新{nl}续")),
+            &format!("> 前\\{nl}> ¦{nl}后"),
+            &format!("> 前\\{nl}> 新{nl}> 续¦{nl}{nl}后"),
+        );
+    }),
+    literal_break_spelling_before_an_independent_block_keeps_the_boundary: both_endings(|nl| {
+        for first in ["前", "> 前", "- 前"] {
+            for spelling in ["\\", "  "] {
+                let suffix = format!("{nl}# 后");
+                let before = format!("{first}¦{spelling}{suffix}");
+                let (entered, _) = step(Enter, &before);
+                assert!(entered.ends_with(&suffix), "{before:?} → {entered:?}");
+            }
+        }
+    }),
+    container_enter_preserves_the_entire_following_block: both_endings(|nl| {
+        for (first, marker) in [
+            ("> first", "> "), ("> > first", "> > "), ("- > first", "  > "),
+            ("- first", "- "), ("1. first", "2. "), ("- [x] first", "- [ ] "), ("> - first", "> - "),
+        ] {
+            for following in ["# second", "---\nsecond", "```rust\nsecond\n```", "  # second", "\nsecond"] {
+                let suffix = format!("{nl}{}", following.replace('\n', nl));
+                check(Enter, &format!("{first}¦{suffix}"), &format!("{first}{nl}{marker}¦{suffix}"));
+            }
+        }
+    }),
+    list_enter_reuses_one_spare_empty_line_and_keeps_the_separator: both_endings(|nl| {
+        for (first, marker) in [("- first", "- "), ("1. first", "2. "), ("- [x] first", "- [ ] ")] {
+            for following in ["---", "second", "# second"] {
+                let suffix = format!("{nl}{nl}{following}");
+                check(Enter, &format!("{first}¦{nl}{suffix}"), &format!("{first}{nl}{marker}¦{suffix}"));
+            }
+        }
+    }),
     list_enter_before_blank_separator_preserves_source_for_each_marker: both_endings(|nl| {
         for space in ["", " ", "\t"] {
             for (first, marker) in [("- first", "- "), ("3. first", "4. "), ("- [x] first", "- [ ] ")] {
@@ -1126,8 +1173,8 @@ cases! {
         ("9. nine¦\n10. ten", "9. nine\n10. ¦\n11. ten"),
         ("> 1. first¦\r\n> 2. second", "> 1. first\r\n> 2. ¦\r\n> 3. second"),
         ("1. a¦b\n   1. sub1\n   2. sub2\n2. next", "1. a\n2. ¦b\n   1. sub1\n   2. sub2\n3. next"),
-        ("1. first\n2. ¦\n3. third\n4. fourth", "1. first\n¦\n2. third\n3. fourth"),
-        ("> 1. first\n> 2. ¦\n> 3. third", "> 1. first\n> ¦\n> 2. third"),
+        ("1. first\n2. ¦\n3. third\n4. fourth", "1. first\n\n¦\n2. third\n3. fourth"),
+        ("> 1. first\n> 2. ¦\n> 3. third", "> 1. first\n> \n> ¦\n> 2. third"),
     ]),
     multiline_insert_in_containers_preserves_blockquote_and_list_continuation_prefixes: {
         paste(&[
@@ -1230,4 +1277,114 @@ cases! {
         assert!(aug.insert_text.is_none());
         assert_eq!(aug.cursor_byte_after, 0);
     },
+}
+
+#[test]
+fn consecutive_breaks_preserve_structural_boundaries() {
+    both_endings(|nl| {
+        for (before, expected) in [
+            ("- 前\n- ¦\n\n后", "- 前\n\n¦\n后"),
+            ("- 前\n- ¦\n# 后", "- 前\n\n¦\n# 后"),
+            ("| 标 |\n| --- |\n| ¦值 |\n\n后", "| 标 |\n| --- |\n| 值 |\n| ¦ |\n\n后"),
+            ("| 标 |\n| --- |\n| 值 |\n| ¦ |\n\n后", "| 标 |\n| --- |\n| 值 |\n\n¦\n后"),
+        ] {
+            check(Enter, &before.replace('\n', nl), &expected.replace('\n', nl));
+        }
+        for (before, expected) in [
+            ("- 前\n- ¦\n\n后", "- 前\n\n¦\n后"),
+            ("    前\n    \n    ¦\n\n后", "    前\n    ¦\n\n后"),
+            ("    前\n    ¦中\n    后", "    前¦中\n    后"),
+            ("\t前\n\t¦中\n\t后", "\t前¦中\n\t后"),
+            ("\t前\n\t¦\n\n后", "\t前¦\n\n后"),
+            ("    前\n\t¦\n\n后", "    前¦\n\n后"),
+            ("\t前\n    ¦\n\n后", "\t前¦\n\n后"),
+        ] {
+            check(Backspace, &before.replace('\n', nl), &expected.replace('\n', nl));
+        }
+    });
+}
+
+#[test]
+fn backspace_after_extra_code_indentation_deletes_one_character() {
+    both_endings(|nl| {
+        for line in ["     ¦", "     ¦中", "\t ¦", "\t ¦中"] {
+            fallback(
+                Backspace,
+                &[&format!("    前{nl}{line}{nl}    后"), &format!("    前{nl}{line}")],
+            );
+        }
+    });
+}
+
+#[test]
+fn imported_deletion_preserves_literal_spelling() {
+    for (left, right) in [("`", "`"), ("```\n", "\n```"), ("    ", ""), ("<div>\n", "\n</div>")] {
+        for spelling in ["&amp;", r"\*", "<br>"] {
+            fallback(Backspace, &[&format!("{left}甲{spelling}¦乙{right}")]);
+            fallback(Delete, &[&format!("{left}甲¦{spelling}乙{right}")]);
+        }
+    }
+    for spelling in [r"\&amp;", "&madeup;", "&#bad;"] {
+        fallback(Backspace, &[&format!("甲{spelling}¦乙")]);
+    }
+}
+
+#[test]
+fn paste_terminal_newline_lands_on_an_editable_boundary() {
+    both_endings(|nl| {
+        let pasted = format!("甲{nl}乙{nl}");
+        check(
+            InsertText(pasted.clone()),
+            &format!("前¦{nl}{nl}后"),
+            &format!("前{pasted}{nl}¦{nl}后"),
+        );
+        check(
+            InsertText(pasted.clone()),
+            &format!("前{nl}{nl}¦{nl}后"),
+            &format!("前{nl}{nl}甲{nl}乙¦{nl}{nl}后"),
+        );
+        check(
+            InsertText(format!("***{nl}")),
+            &format!("前{nl}{nl}¦{nl}后"),
+            &format!("前{nl}{nl}***{nl}{nl}¦{nl}后"),
+        );
+    });
+}
+
+#[test]
+fn lazy_list_soft_break_uses_the_visible_continuation_not_the_marker_width() {
+    both_endings(|nl| {
+        for first in ["  1. 甲", "  2. 甲", "  - 甲", "  1. 甲\n  续", "  - 甲\n  续"] {
+            let first = first.replace('\n', nl);
+            let expected = format!("{first}¦乙");
+            check(Backspace, &format!("{first}{nl}  ¦乙"), &expected);
+            check(Delete, &format!("{first}¦{nl}  乙"), &expected);
+        }
+    });
+}
+
+#[test]
+fn table_cell_protection_uses_the_table_at_the_caret() {
+    for marked in [
+        "|甲|乙|\n|---|---|\n|¦值|邻|",
+        "| 甲 | 乙 |\n| --- | --- |\n| 值 | ¦邻 |",
+        "|甲|乙|\n|---|---|\n|¦值|邻|\n\n|丙|丁|\n|---|---|\n|一|二|",
+        "甲|乙\n---|---\n¦值|邻",
+    ] {
+        let (source, cursor) = caret(marked);
+        assert!(
+            matches!(classify_enter_context(&source, cursor), EnterContext::TableCell { .. }),
+            "{marked}"
+        );
+        check(Backspace, marked, marked);
+    }
+}
+
+#[test]
+fn insert_text_in_first_table_keeps_all_following_tables_unchanged() {
+    check(
+        InsertText("A|B\nC".into()),
+        "|甲|乙|\n|---|---|\n|左¦右|邻|\n\n|丙|丁|\n|---|---|\n|一|二|",
+        "|甲|乙|\n|---|---|\n|左A\\|B C¦右|邻|\n\n|丙|丁|\n|---|---|\n|一|二|",
+    );
 }

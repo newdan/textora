@@ -448,6 +448,17 @@ pub enum PastePreference {
     SemanticMarkdown,
 }
 
+/// Where rich clipboard blocks will meet the existing text after replacing the selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PasteTarget {
+    #[default]
+    Standalone,
+    ParagraphStart,
+    ParagraphInterior,
+    ParagraphEnd,
+    TableCell,
+}
+
 /// Determines which rendering pipeline owns the document content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginMode {
@@ -732,6 +743,10 @@ pub trait EditableView: EditPolicy {
 
     /// Update IME composition. Empty text clears the composition.
     fn set_preedit(&mut self, _text: String, _cursor: Option<(usize, usize)>) {}
+
+    fn paste_target(&self, _generation: u32, _replacement: std::ops::Range<usize>) -> PasteTarget {
+        PasteTarget::Standalone
+    }
 
     fn paste_preference(&self) -> PastePreference {
         PastePreference::PlainText

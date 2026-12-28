@@ -3912,10 +3912,8 @@ fn wysiwyg_paragraph_end_enter_then_typing_inserts_at_new_paragraph_start() {
     assert!(enter_effect.redraw, "paragraph-end Enter should redraw WYSIWYG content");
     AppTestSession::sync_and_render_wysiwyg(&mut app);
 
-    {
-        let mut tab = app.active_tab_session_mut().expect("active entry");
-        tab.document_mut().insert_at_cursor(b"X");
-    }
+    assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertText("X".into())).redraw);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let tab = app.active_tab_session().expect("active entry");
     assert_eq!(
@@ -3966,15 +3964,13 @@ fn wysiwyg_paragraph_end_before_existing_newline_typing_stays_in_new_paragraph()
     assert!(enter_effect.redraw, "paragraph-end Enter should redraw WYSIWYG content");
     AppTestSession::sync_and_render_wysiwyg(&mut app);
 
-    {
-        let mut tab = app.active_tab_session_mut().expect("active entry");
-        tab.document_mut().insert_at_cursor(b"X");
-    }
+    assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertText("X".into())).redraw);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let tab = app.active_tab_session().expect("active entry");
     assert_eq!(
         tab.document().full_text(),
-        "hello\n\nX\n",
+        "hello\n\nX\n\n",
         "typing must stay in the new paragraph while preserving the original EOF empty paragraph"
     );
     assert_eq!(tab.document().cursor_offset().to_usize(), "hello\n\nX".len());
@@ -4001,17 +3997,16 @@ fn wysiwyg_paragraph_end_enter_then_typing_keeps_following_line_below() {
         assert_eq!(tab.document().cursor_offset().to_usize(), "hello\n\n".len());
     }
 
-    {
-        let mut tab = app.active_tab_session_mut().expect("active entry");
-        tab.document_mut().insert_at_cursor(b"X");
-    }
-
+    set_editor_preedit_for_test(&mut app, "xin", Some((3, 3)));
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
+    assert_eq!(active_document_text(&app), "hello\n\n\nnext");
+    assert!(app.dispatch_ime_commit("新".into()).redraw);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
     let tab = app.active_tab_session().expect("active entry");
-    assert_eq!(
-        tab.document().full_text(),
-        "hello\n\nX\nnext",
-        "typing on the new paragraph line must not pull the following source line upward"
-    );
+    assert_eq!(tab.document().full_text(), "hello\n\n新\n\nnext");
+    assert_eq!(tab.document().cursor_offset().to_usize(), "hello\n\n新".len());
+    let rows = tab.flat_lines().into_iter().map(|line| line.text).collect::<Vec<_>>();
+    assert_eq!(rows, ["hello", "新", "next"]);
 }
 
 #[test]
@@ -4035,10 +4030,8 @@ fn wysiwyg_soft_break_enter_splits_into_two_paragraphs_without_extra_empty_line(
         assert_eq!(tab.document().cursor_offset().to_usize(), "hello\n\n".len());
     }
 
-    {
-        let mut tab = app.active_tab_session_mut().expect("active entry");
-        tab.document_mut().insert_at_cursor(b"X");
-    }
+    assert!(app.dispatch_transactional_edit_for_test(EditCommand::InsertText("X".into())).redraw);
+    AppTestSession::sync_and_render_wysiwyg(&mut app);
 
     let tab = app.active_tab_session().expect("active entry");
     assert_eq!(
@@ -5123,25 +5116,7 @@ fn ime_cursor_area_uses_nonzero_plugin_render_bounds_origin() {
         "fixture must exercise a nonzero plugin render origin"
     );
 
-    // Candidate window Y = cursor bottom
-    let candidate_y = rect.y + rect.h;
-    // Preedit draw Y = cursor top
-    let preedit_y = rect.y;
-    assert!(
-        (candidate_y - preedit_y - 18.0).abs() < 0.001,
-        "candidate Y ({}) should be preedit Y ({}) + line height (18.0)",
-        candidate_y,
-        preedit_y
-    );
-    assert_eq!(candidate_y, rect.bottom(), "candidate_y should equal rect.bottom()");
-
-    let expected_x = bounds.x + 10.0;
-    assert!(
-        (rect.x - expected_x).abs() < 0.001,
-        "cursor x ({}) should equal the projected plugin cursor at {}",
-        rect.x,
-        expected_x
-    );
+    assert_eq!(rect, ui::Rect::new(bounds.x + 10.0, bounds.y + 20.0, 2.0, 18.0));
 }
 
 #[test]

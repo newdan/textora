@@ -206,6 +206,7 @@ pub(crate) fn list_item_indent(source: &str, marker_start: usize) -> String {
 /// 返回叶块所在行的容器续行前缀。
 ///
 /// 引用 marker 原样保留；列表 marker 改写为等宽空格，使新行留在原列表项内，
+/// 任务复选框是首行内容，计入续行缩进会让普通段落变成缩进代码块。
 /// 而不会意外创建同级列表项。该表示可组合处理 `> - `、`- > ` 等嵌套路径。
 pub(in crate::augmenter) fn canonical_container_prefix(source: &str, leaf_start: usize) -> String {
     let Some((line_start, _, line_end)) = locate_source_line_bounds(source, leaf_start) else {
@@ -216,12 +217,17 @@ pub(in crate::augmenter) fn canonical_container_prefix(source: &str, leaf_start:
     let mut probe = line_start;
 
     while probe < prefix_end {
-        if let Some((_, content_start)) = parse_list_marker(source, probe)
+        if let Some((bullet, content_start)) = parse_list_marker(source, probe)
             && content_start <= prefix_end
         {
+            let indent_end = match bullet {
+                ListBullet::TaskList(_) => list_marker_separator_end(source, probe + 1)
+                    .expect("任务列表标记已经解析出项目符号后的空白"),
+                _ => content_start,
+            };
             let marker_start_column = markdown_column_after(&prefix, 0);
             let content_column =
-                markdown_column_after(&source[probe..content_start], marker_start_column);
+                markdown_column_after(&source[probe..indent_end], marker_start_column);
             prefix.extend(std::iter::repeat_n(' ', content_column - marker_start_column));
             probe = content_start;
             continue;

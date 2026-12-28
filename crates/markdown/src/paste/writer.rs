@@ -118,6 +118,83 @@ pub(crate) fn write_markdown(document: &RichDocument) -> String {
     output
 }
 
+#[cfg(feature = "rich-markdown")]
+pub(super) fn write_for_target(document: &RichDocument, target: ui::plugin::PasteTarget) -> String {
+    use ui::plugin::PasteTarget;
+    let blocks = document.blocks();
+    if target == PasteTarget::TableCell {
+        let mut cell = String::new();
+        append_cell_blocks(blocks, &mut cell);
+        return cell.replace(MARKDOWN_HARD_LINE_BREAK, " ");
+    }
+    let mut markdown = write_markdown(document);
+    if markdown.is_empty() {
+        return markdown;
+    }
+    // Only prose can share a paragraph with the original text on either side.
+    if matches!(target, PasteTarget::ParagraphEnd | PasteTarget::ParagraphInterior)
+        && !matches!(blocks.first(), Some(RichBlock::Paragraph(_)))
+    {
+        markdown.insert_str(0, TOP_LEVEL_BLOCK_SEPARATOR);
+    }
+    if matches!(target, PasteTarget::ParagraphStart | PasteTarget::ParagraphInterior)
+        && !matches!(blocks.last(), Some(RichBlock::Paragraph(_)))
+    {
+        markdown.push_str(TOP_LEVEL_BLOCK_SEPARATOR);
+    } else if matches!(
+        blocks.last(),
+        Some(RichBlock::CodeBlock { .. } | RichBlock::Table { .. } | RichBlock::HorizontalRule)
+    ) && !markdown.ends_with('\n')
+    {
+        // Give the edit a caret position outside the final structural marker.
+        markdown.push('\n');
+    }
+    markdown
+}
+
+#[cfg(feature = "rich-markdown")]
+fn append_cell_blocks(blocks: &[RichBlock], output: &mut String) {
+    for block in blocks {
+        match block {
+            RichBlock::Heading { content, .. } | RichBlock::Paragraph(content) => {
+                append_cell_content(content, output);
+            }
+            RichBlock::BlockQuote(children) => append_cell_blocks(children, output),
+            RichBlock::List { items, .. } => {
+                for item in items {
+                    append_cell_blocks(item, output);
+                }
+            }
+            RichBlock::Table { header, rows } => {
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    append_cell_content(cell, output);
+                }
+            }
+            RichBlock::CodeBlock { text, .. } => {
+                append_cell_content(
+                    &[RichInline::InlineCode(text.lines().collect::<Vec<_>>().join(" "))],
+                    output,
+                );
+            }
+            RichBlock::HorizontalRule => {}
+        }
+    }
+}
+
+#[cfg(feature = "rich-markdown")]
+fn append_cell_content(content: &[RichInline], output: &mut String) {
+    let mut fragment = String::new();
+    // The table edit owns pipe escaping, including backslashes already to the left of the caret.
+    write_inlines(content, &mut fragment, InlineContext::FLOW);
+    if fragment.is_empty() {
+        return;
+    }
+    if !output.is_empty() {
+        output.push(' ');
+    }
+    output.push_str(&fragment);
+}
+
 fn write_blocks(blocks: &[RichBlock], output: &mut String, nesting: NestingContext) {
     let mut wrote_block = false;
 
