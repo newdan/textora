@@ -25,6 +25,11 @@ pub struct DocumentPresentation {
 }
 
 impl DocumentPresentation {
+    pub(crate) fn clear_source_caches(&mut self) {
+        self.highlighter_cache.clear();
+        self.display.render_cache.invalidate_all();
+    }
+
     pub fn new(visible_rows: usize, viewport_height: f64) -> Self {
         Self {
             display: DisplayState::new(visible_rows, viewport_height),

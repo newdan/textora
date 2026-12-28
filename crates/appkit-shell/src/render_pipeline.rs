@@ -119,7 +119,7 @@ fn resolve_visible_line_range(
     }
 }
 
-fn highlights_for_line<'a>(
+pub(crate) fn highlights_for_line<'a>(
     document: &DocumentModel,
     presentation: &'a mut DocumentPresentation,
     line_index: usize,

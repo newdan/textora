@@ -340,7 +340,7 @@ impl ModelSession {
         if !edit.executed {
             return EditorOutcome::default();
         }
-        refresh_transaction_presentation(&mut tab, &edit, line_height);
+        refresh_transaction_presentation(&mut tab, &edit, previous_revision, line_height);
         if previous_revision != tab.document.content_revision() {
             synchronize_plugin_source(&mut tab, SyncReason::Normal);
         }
@@ -421,7 +421,7 @@ impl ModelSession {
         if !edit.edit_outcome.executed && !edit.cursor_moved && !selection_changed {
             return Some(EditorOutcome::default());
         }
-        refresh_transaction_presentation(tab, &edit.edit_outcome, line_height);
+        refresh_transaction_presentation(tab, &edit.edit_outcome, previous_revision, line_height);
         if edit.content_revision != previous_revision {
             synchronize_plugin_source(tab, SyncReason::Normal);
         } else {
@@ -874,6 +874,7 @@ impl ModelSession {
         };
         *current = document;
         if let Some(mut tab) = self.tab_session_mut(tab_id) {
+            tab.runtime.presentation.clear_source_caches();
             tab.runtime.presentation.source_spacing = Default::default();
             synchronize_plugin_source(&mut tab, SyncReason::Force);
         }
@@ -1124,11 +1125,18 @@ fn valid_document_boundary(document: &appkit_core::document::DocumentModel, byte
 fn refresh_transaction_presentation(
     tab: &mut TabSessionMut<'_>,
     edit: &crate::edit_transaction::EditOutcome,
+    previous_revision: u64,
     line_height: f32,
 ) {
-    if edit.executed
+    if tab.document.content_revision() != previous_revision
         && let Some(dirty_lines) = &edit.dirty_lines
     {
+        // A changed delimiter can affect both lexer state and cached glyph colors on later lines.
+        let mut rendered_lines = dirty_lines.clone();
+        if tab.document.language.is_some() {
+            tab.runtime.presentation.highlighter_cache.invalidate_from(dirty_lines.start as isize);
+            rendered_lines.end = edit.new_line_count;
+        }
         if edit.invalidates_all_render_cache() {
             let changed_line_end =
                 (dirty_lines.end + edit.new_line_count).saturating_sub(edit.old_line_count);
@@ -1142,7 +1150,7 @@ fn refresh_transaction_presentation(
             let _ = tab.display_mut().display_map.sync(dirty_lines.clone(), entries);
             tab.invalidate_render_cache_all();
         } else {
-            tab.display_mut().render_cache.invalidate_range(dirty_lines.clone());
+            tab.display_mut().render_cache.invalidate_range(rendered_lines);
         }
     }
     tab.clamp_scroll_anchor(line_height);
@@ -1157,7 +1165,7 @@ fn refresh_transaction_presentation(
 fn refresh_presentation_after_edit(tab: &mut TabSessionMut<'_>, line_height: f32) {
     let placeholder_entries = placeholder_display_entries(tab.document);
     tab.display_mut().display_map.set_entries(placeholder_entries);
-    tab.invalidate_render_cache_all();
+    tab.runtime.presentation.clear_source_caches();
     tab.cursor_render_state_mut().click_hint = None;
     tab.cursor_render_state_mut().cursor_blink_instant = std::time::Instant::now();
     if tab.handles_own_rendering() {
@@ -1211,6 +1219,7 @@ mod tests {
 
     use appkit_core::document::DocumentModel;
     use textora_core::buffer::TextBuffer;
+    use textora_core::highlight::HighlightKind;
     use ui::plugin::{PLUGIN_EDITOR, SemanticEditCommand};
 
     use super::*;
@@ -1235,6 +1244,88 @@ mod tests {
             DocumentModel::new(text_buffer),
             TabRuntime::new(EditorPluginFactory.create()),
         )
+    }
+
+    fn rust_session(source: &str) -> ModelSession {
+        let mut session = model_session();
+        let mut prepared = prepared_text(source);
+        prepared.document.set_language_from_path(Path::new("example.rs"));
+        let _ = session.install_prepared_tab(prepared, None, OpenDisposition::Persistent);
+        session
+    }
+
+    fn first_highlight(session: &mut ModelSession, line: usize) -> HighlightKind {
+        let id = session.active_tab_id().expect("Rust source is open");
+        let mut tab = session.tab_session_mut(id).expect("active source has a presentation");
+        tab.with_presentation(|document, presentation| {
+            crate::render_pipeline::highlights_for_line(document, presentation, line)
+                .first()
+                .expect("test line starts with a highlighted token")
+                .kind
+        })
+    }
+
+    #[test]
+    fn source_highlights_follow_same_length_edit_undo_and_redo() {
+        const LINE_HEIGHT: f32 = 20.0;
+        let mut session = rust_session("let x = 1;");
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::KeywordDeclaration);
+
+        let id = session.active_tab_id().expect("Rust source is open");
+        let generation =
+            session.tab_session(id).expect("active source exists").document.generation();
+        let edit = ui::plugin::EditTransaction::replace(generation, 0..3, "// ".into(), 3);
+        session.apply_view_transaction(edit, LINE_HEIGHT);
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::Comment);
+
+        session.undo_or_redo_active_document(false, LINE_HEIGHT);
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::KeywordDeclaration);
+        session.undo_or_redo_active_document(true, LINE_HEIGHT);
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::Comment);
+    }
+
+    #[test]
+    fn source_highlights_refresh_cached_following_line_when_comment_opens() {
+        const LINE_HEIGHT: f32 = 20.0;
+        let mut session = rust_session("//\nlet x = 1;\n*/");
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::Comment);
+        assert_eq!(first_highlight(&mut session, 1), HighlightKind::KeywordDeclaration);
+        let id = session.active_tab_id().expect("Rust source is open");
+        let mut tab = session.tab_session_mut(id).expect("active source has a presentation");
+        tab.display_mut().render_cache.insert(
+            1,
+            crate::render_cache::CachedLine {
+                instances: vec![],
+                line_number_glyphs: vec![],
+                atlas_generation: 0,
+                visual_line_count: 1,
+                content_hash: 0,
+                visual_lines: vec![],
+                visual_line_instance_starts: vec![],
+                cluster_data: vec![],
+                subset_start: 0,
+            },
+        );
+
+        let edit = EditCommand::ReplaceRange { range: 0..2, text: "/*".into() };
+        session.execute_source_command(&edit, LINE_HEIGHT);
+
+        let tab = session.tab_session(id).expect("edited source is open");
+        assert!(!tab.display().render_cache.contains(1));
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::Comment);
+        assert_eq!(first_highlight(&mut session, 1), HighlightKind::Comment);
+    }
+
+    #[test]
+    fn source_highlights_follow_reloaded_document_in_same_tab() {
+        let mut session = rust_session("let x = 1;");
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::KeywordDeclaration);
+        let id = session.active_tab_id().expect("Rust source is open");
+        let replacement =
+            DocumentModel::from_external_content(Path::new("example.rs"), "// x = 1;");
+
+        assert!(session.replace_document(id, replacement));
+        assert_eq!(first_highlight(&mut session, 0), HighlightKind::Comment);
     }
 
     fn prepared_crlf_document(text: &str) -> DocumentModel {
