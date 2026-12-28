@@ -18,7 +18,7 @@ use crate::conversion::writeback::{
 use crate::conversion::{CONVERTER_VERSION, Projection, project_html};
 use crate::engine::{Baseline, Resource, relative_link};
 use crate::outbox::{
-    AttachmentIntent, ChangeKind, ExpectedReadBack, Operation, Phase, RemoteDisposition,
+    AttachmentIntent, ChangeKind, ExpectedReadBack, Operation, RemoteDisposition,
     UploadedAttachment, inline_attachment_reference,
 };
 use crate::store::{self, Mapping, Store, valid_digest};
@@ -231,9 +231,7 @@ pub fn prepare_move(
     operation: &Operation,
 ) -> Result<PreparedSubmission<'static>, Error> {
     let change = &operation.change;
-    if change.kind != ChangeKind::Move
-        || !matches!(operation.phase, Phase::Queued | Phase::Preparing)
-    {
+    if change.kind != ChangeKind::Move || !operation.is_unsent() {
         return Err(Error::UnsupportedChange);
     }
     if !baseline_binding_matches(baseline, operation)
@@ -265,7 +263,7 @@ pub fn prepare_move(
 
 fn check_operation(baseline: &Baseline, operation: &Operation) -> Result<(), Error> {
     if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename)
-        || !matches!(operation.phase, Phase::Queued | Phase::Preparing)
+        || !operation.is_unsent()
     {
         return Err(Error::UnsupportedChange);
     }
@@ -746,10 +744,7 @@ pub fn prepare_multipart_create<'a>(
 
 fn check_create_approval(operation: &Operation) -> Result<(), Error> {
     let change = &operation.change;
-    if change.kind != ChangeKind::Create
-        || change.base.is_some()
-        || !matches!(operation.phase, Phase::Queued | Phase::Preparing)
-    {
+    if change.kind != ChangeKind::Create || change.base.is_some() || !operation.is_unsent() {
         return Err(Error::UnsupportedChange);
     }
     if !operation.uploaded_attachments.is_empty() {

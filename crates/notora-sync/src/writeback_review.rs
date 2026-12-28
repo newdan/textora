@@ -261,7 +261,7 @@ pub(crate) fn preview_with_saved_text(
     for note in catalog
         .active_notes()?
         .into_iter()
-        .filter(|note| is_mapped_note(&mapping, &note.relative_path))
+        .filter(|note| mapping.contains_note_path(&note.relative_path))
     {
         let inspected = inspector.inspect(note)?;
         if let Some(markdown) = &inspected.markdown {
@@ -408,56 +408,44 @@ fn queue_changes(
     origin: SelectionOrigin,
     approval_epoch: Option<Uuid>,
 ) -> Vec<QueuedSelection> {
+    let observed = matches!(origin, SelectionOrigin::ObservedSave);
+    let approval = match origin {
+        SelectionOrigin::Explicit => outbox::MappingApproval::Review(mapping),
+        SelectionOrigin::ObservedSave => outbox::MappingApproval::Observed(mapping),
+    };
     changes
         .into_iter()
         .filter_map(|StagedSave { note_id, change, edit_path, modified_seconds }| {
-            let previous = latest.get(&note_id);
-            let needs_create_review = change.kind == ChangeKind::Create
-                && previous.is_some_and(|previous| {
-                    previous.change.kind == ChangeKind::Create
-                        && previous.create_directory.as_deref() != Some(mapping.directory.as_path())
-                });
-            let needs_approval = needs_create_review
-                || previous
-                    .is_some_and(|previous| previous.needs_approval_in_epoch(approval_epoch));
-            if needs_approval && matches!(origin, SelectionOrigin::ObservedSave) {
-                return None;
-            }
-            let previous_result = match previous {
-                Some(previous)
-                    if previous.phase != Phase::BaseChanged
-                        && !needs_approval
-                        && previous.edit_path == edit_path
-                        && previous.change == change
-                        && (matches!(origin, SelectionOrigin::ObservedSave)
-                            || previous.phase != Phase::Queued) =>
-                {
-                    Some(Ok(previous.id))
+            if let Some(previous) = latest.get(&note_id) {
+                let remapped_create = change.kind == ChangeKind::Create
+                    && previous.change.kind == ChangeKind::Create
+                    && previous.create_directory.as_deref() != Some(mapping.directory.as_path());
+                let needs_approval =
+                    remapped_create || previous.needs_approval_in_epoch(approval_epoch);
+                if needs_approval && observed {
+                    return None;
                 }
-                _ => None,
-            };
-            if matches!(origin, SelectionOrigin::ObservedSave) && previous_result.is_some() {
-                return None;
+                if !needs_approval
+                    && previous.phase != Phase::BaseChanged
+                    && previous.edit_path == edit_path
+                    && previous.change == change
+                    && (observed || previous.phase != Phase::Queued)
+                {
+                    return (!observed)
+                        .then_some(QueuedSelection { note_id, operation: Ok(previous.id) });
+                }
             }
-            let operation = previous_result.unwrap_or_else(|| {
-                let approval = match origin {
-                    SelectionOrigin::Explicit => outbox::MappingApproval::Review(mapping),
-                    SelectionOrigin::ObservedSave => outbox::MappingApproval::Observed(mapping),
-                };
-                outbox
-                    .enqueue_approved(
-                        source,
-                        note_id,
-                        change,
-                        Some(approval),
-                        edit_path,
-                        modified_seconds,
-                    )
-                    .map(|queued| queued.id)
-            });
-            if matches!(origin, SelectionOrigin::ObservedSave)
-                && matches!(operation, Err(outbox::Error::ApprovalRequired))
-            {
+            let operation = outbox
+                .enqueue_approved(
+                    source,
+                    note_id,
+                    change,
+                    Some(approval),
+                    edit_path,
+                    modified_seconds,
+                )
+                .map(|queued| queued.id);
+            if observed && matches!(operation, Err(outbox::Error::ApprovalRequired)) {
                 return None;
             }
             Some(QueuedSelection { note_id, operation })
@@ -758,7 +746,7 @@ impl<'a> Inspector<'a> {
         let note = self
             .catalog
             .active_note(expected.note_id)?
-            .filter(|note| is_mapped_note(self.mapping, &note.relative_path))
+            .filter(|note| self.mapping.contains_note_path(&note.relative_path))
             .ok_or_else(changed)?;
         let captured = self.inspect(note)?;
         if captured.entry != *expected {
@@ -1015,10 +1003,6 @@ fn resolve_mapping(store: &Store, source: &Source, notebook_id: &str) -> Result<
         .ok_or(Error::MissingMapping)?;
     store.validate_mapping_path(&mapping.directory)?;
     Ok(mapping)
-}
-
-fn is_mapped_note(mapping: &Mapping, path: &Path) -> bool {
-    mapping.contains_note_path(path)
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ fn create_fixture(
 ) -> Result<NoteDetail, Failure> {
     let create = write_contract::create(notebook_id, title, &fixture_html(BODY))?;
     let Submission::Revision(created) = session
-        .submit_create_with_gate(grant, source, notebook_id, &create, || true)
+        .submit_create_with_gate(grant, source, notebook_id, &create, vec![], || true)
         .map_err(|_| "新建请求结果未确认，停止以避免重复创建")?
     else {
         return Err("缺少可信新建回执，验收停止以避免重复创建".into());

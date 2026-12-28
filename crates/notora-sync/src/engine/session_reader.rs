@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
-use crate::synology::{NoteDetail, NoteDisposition, NoteSummary, NotebookKind, Session};
+use crate::synology::{NoteDetail, NoteSummary, NotebookKind, Session};
 
 use super::{Attachment, Detail, Disposition, Inventory, Listing, Reader};
 
@@ -34,7 +34,7 @@ impl Reader for SessionReader<'_> {
         for (summary, hint) in
             self.session.notes_with_attachment_hints().map_err(io::Error::other)?
         {
-            if summary.disposition != NoteDisposition::Recycled
+            if summary.disposition != Disposition::Recycled
                 && !eligible.contains(summary.parent_id.as_str())
             {
                 continue;
@@ -60,7 +60,7 @@ impl Reader for SessionReader<'_> {
             listing: to_listing(remote.summary.clone()),
             html: remote.html.clone(),
             metadata: remote.raw.clone(),
-            attachments: remote.attachments.iter().cloned().map(Attachment::from).collect(),
+            attachments: remote.attachments.clone(),
         };
         self.active_detail.replace(Some(remote));
         Ok(detail)
@@ -98,10 +98,6 @@ fn to_listing(summary: NoteSummary) -> Listing {
         notebook_id: summary.parent_id,
         version: summary.version,
         title: summary.title,
-        disposition: match summary.disposition {
-            NoteDisposition::Active => Disposition::Active,
-            NoteDisposition::Encrypted => Disposition::Encrypted,
-            NoteDisposition::Recycled => Disposition::Recycled,
-        },
+        disposition: summary.disposition,
     }
 }

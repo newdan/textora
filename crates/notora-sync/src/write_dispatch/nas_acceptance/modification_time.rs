@@ -20,8 +20,14 @@ fn dedicated_nas_verify_modification_time() -> Result<(), Failure> {
         let request =
             write_contract::create(&book.object_id, &title, &fixture_html(ORIGINAL_TEXT))?
                 .with_modification_time(Some(ORIGINAL_SECONDS));
-        let Submission::Revision(created) =
-            session.submit_create_with_gate(&grant, source, &book.object_id, &request, || true)?
+        let Submission::Revision(created) = session.submit_create_with_gate(
+            &grant,
+            source,
+            &book.object_id,
+            &request,
+            vec![],
+            || true,
+        )?
         else {
             return Err("无法确认新建回执，停止以避免重复创建".into());
         };

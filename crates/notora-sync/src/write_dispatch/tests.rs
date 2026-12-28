@@ -7,7 +7,10 @@ use notora_core::note_command::MoveNoteRequest;
 use notora_core::{Catalog, NoteCommand, UpdateNoteTitleRequest, Workspace, execute_note_command};
 use serde_json::json;
 
-use crate::engine::{ItemState, PullControl, SessionReader, pull};
+use crate::conflict::ConflictVersion;
+use crate::engine::{
+    ConflictResolution, ConflictResolutionJob, ItemState, PullControl, SessionReader, pull,
+};
 use crate::outbox::{Outbox, Phase};
 use crate::store::{Mapping, Store};
 use crate::synology::write_fixture::{HttpsFixture, Reply, Request};
@@ -505,17 +508,11 @@ impl Fixture {
     }
 
     fn run_move(&self) -> Result<WriteDispatchOutcome, Error> {
-        run_granted_write(
-            &self.store,
-            &self.catalog,
-            &self.source,
-            &self.session,
-            &self.control,
-            [NOTEBOOK, MOVED_NOTEBOOK]
-                .into_iter()
-                .map(|id| WriteGrant::move_fixture(&self.session, &self.source, id))
-                .collect(),
-        )
+        let grants = [NOTEBOOK, MOVED_NOTEBOOK]
+            .into_iter()
+            .map(|id| WriteGrant::move_fixture(&self.session, &self.source, id))
+            .collect();
+        self.job(WriteObserver::Silent).dispatch(DispatchAuthority::Fixture, grants)
     }
 
     fn retry_write(&self, store: &Store, object_id: &str) -> Result<WriteDispatchOutcome, Error> {
@@ -646,15 +643,18 @@ impl Fixture {
         grant: WriteGrant,
         observe: WriteObserver<'_>,
     ) -> Result<WriteDispatchOutcome, Error> {
-        run_granted_dispatch(
-            &self.store,
-            &self.catalog,
-            &self.source,
-            &self.session,
-            &self.control,
-            vec![grant],
-            DispatchOptions { authority: DispatchAuthority::Fixture, observe },
-        )
+        self.job(observe).dispatch(DispatchAuthority::Fixture, vec![grant])
+    }
+
+    fn job<'a>(&'a self, observe: WriteObserver<'a>) -> WriteDispatchJob<'a> {
+        WriteDispatchJob {
+            store: &self.store,
+            catalog: &self.catalog,
+            source: &self.source,
+            session: &self.session,
+            control: &self.control,
+            observe,
+        }
     }
 
     fn approve_current_file(&self) -> Uuid {
@@ -666,18 +666,8 @@ impl Fixture {
     }
 
     fn run_on_device(&self, device: &WriteDevice) -> Result<WriteDispatchOutcome, Error> {
-        run_granted_dispatch(
-            &self.store,
-            &self.catalog,
-            &self.source,
-            &self.session,
-            &self.control,
-            vec![self.grant()],
-            DispatchOptions {
-                authority: DispatchAuthority::Device(device),
-                observe: WriteObserver::Silent,
-            },
-        )
+        self.job(WriteObserver::Silent)
+            .dispatch(DispatchAuthority::Device(device), vec![self.grant()])
     }
 
     fn verify_device(&self, device: &WriteDevice) -> WritebackState {
@@ -735,13 +725,29 @@ impl Fixture {
     }
 
     fn adopt_remote_conflict(&self) -> Result<ItemState, crate::engine::Error> {
-        use crate::engine::{ConflictResolution, ConflictResolutionJob};
-
         let conflict = self
             .store
             .conflict_snapshot(&self.source, OBJECT)
             .expect("读取当前冲突")
             .expect("有可采用的远端版本");
+        self.resolve(&conflict.version, ConflictResolution::AdoptRemote)
+    }
+
+    #[track_caller]
+    fn apply_merge(&self, version: &ConflictVersion, markdown: &str) -> ItemState {
+        let draft = self
+            .store
+            .save_merge_draft(&self.source, version, None, markdown)
+            .expect("保存人工合并稿");
+        self.resolve(version, ConflictResolution::UseMergeDraft(draft.revision))
+            .expect("应用人工合并稿")
+    }
+
+    fn resolve(
+        &self,
+        version: &ConflictVersion,
+        choice: ConflictResolution,
+    ) -> Result<ItemState, crate::engine::Error> {
         let job = ConflictResolutionJob {
             workspace: self.store.workspace(),
             catalog: &self.catalog,
@@ -750,7 +756,7 @@ impl Fixture {
             reader: &SessionReader::new(&self.session),
             control: &self.control,
         };
-        job.resolve(&conflict.version, ConflictResolution::AdoptRemote)
+        job.resolve(version, choice)
     }
 }
 
@@ -1645,8 +1651,6 @@ fn an_atomic_edit_rejected_after_preflight_keeps_the_local_original() {
 }
 
 fn verify_revision_rejection_after_preflight(fixture: Fixture, with_image: bool) {
-    use crate::engine::{ConflictResolution, ConflictResolutionJob};
-
     const PEER: &str = "第二个工作区先提交的修订\n";
     const MERGED: &str = "解决并发冲突后的合并正文\n";
     fixture.enable();
@@ -1708,25 +1712,7 @@ fn verify_revision_rejection_after_preflight(fixture: Fixture, with_image: bool)
         let [image] = local.resources.as_slice() else { panic!("归档一份本地图片") };
         assert_eq!(fixture.store.object(&image.digest).expect("保留被拒绝的原件"), SCREENSHOT);
     }
-    let draft = fixture
-        .store
-        .save_merge_draft(&fixture.source, &conflict.version, None, MERGED)
-        .expect("保存人工合并稿");
-    let reader = SessionReader::new(&fixture.session);
-    let resolver = ConflictResolutionJob {
-        workspace: fixture.store.workspace(),
-        catalog: &fixture.catalog,
-        store: &fixture.store,
-        source: &fixture.source,
-        reader: &reader,
-        control: &fixture.control,
-    };
-    assert_eq!(
-        resolver
-            .resolve(&conflict.version, ConflictResolution::UseMergeDraft(draft.revision))
-            .expect("应用人工合并稿"),
-        ItemState::Applied
-    );
+    assert_eq!(fixture.apply_merge(&conflict.version, MERGED), ItemState::Applied);
     assert_eq!(fixture.approve_current_file(), fixture.queued);
     fixture.assert_edit_advanced(fixture.queued);
     let remote = fixture.remote();
@@ -1853,8 +1839,6 @@ fn retry_restores_the_confirmed_rename_and_its_original_file_before_pulling_a_ne
 
 #[test]
 fn two_offline_edits_can_send_an_approved_merge_after_the_stale_write_is_blocked() {
-    use crate::engine::{ConflictResolution, ConflictResolutionJob};
-
     const PEER_TEXT: &str = "第二个工作区的离线正文\n";
     const MERGED: &str = "合并两边后保存的正文\n";
     let first = Fixture::enabled();
@@ -1938,8 +1922,6 @@ fn two_offline_edits_can_send_an_approved_merge_after_the_stale_write_is_blocked
 
 #[test]
 fn explicit_approval_after_resolving_a_same_version_conflict_can_resume_the_write() {
-    use crate::engine::{ConflictResolution, ConflictResolutionJob};
-
     const MERGED: &str = "本地与远端的合并结果\n";
     let fixture = Fixture::enabled();
     let queue = Outbox::open(&fixture.store).expect("打开待发送队列");
@@ -1957,25 +1939,7 @@ fn explicit_approval_after_resolving_a_same_version_conflict_can_resume_the_writ
         .conflict_snapshot(&fixture.source, OBJECT)
         .expect("读取冲突快照")
         .expect("相同版本也记录内容冲突");
-    let draft = fixture
-        .store
-        .save_merge_draft(&fixture.source, &conflict.version, None, MERGED)
-        .expect("保留人工合并稿");
-    let reader = SessionReader::new(&fixture.session);
-    let resolver = ConflictResolutionJob {
-        workspace: fixture.store.workspace(),
-        catalog: &fixture.catalog,
-        store: &fixture.store,
-        source: &fixture.source,
-        reader: &reader,
-        control: &fixture.control,
-    };
-    assert_eq!(
-        resolver
-            .resolve(&conflict.version, ConflictResolution::UseMergeDraft(draft.revision))
-            .expect("复核远端内容后保存合并稿"),
-        ItemState::Applied
-    );
+    assert_eq!(fixture.apply_merge(&conflict.version, MERGED), ItemState::Applied);
     assert_eq!(fixture.binding().version, "1");
     assert_eq!(fixture.phase(), Phase::BaseChanged);
     assert_eq!(fixture.approve_current_file(), fixture.queued);
@@ -2494,7 +2458,6 @@ fn an_already_sent_edit_can_reconcile_without_a_new_device_marker() {
 
 #[test]
 fn unified_review_sends_only_the_selected_merge_and_preserves_unrelated_queue_entries() {
-    use crate::engine::ConflictResolutionJob;
     use crate::writeback_review::{ConflictWrite, enqueue_reviewed_conflict};
     let fixture = Fixture::new();
     let profile = tempfile::tempdir().expect("设备目录");
@@ -2530,19 +2493,10 @@ fn unified_review_sends_only_the_selected_merge_and_preserves_unrelated_queue_en
     let selected = choose(ConflictWrite::Merge(draft.revision)).expect("合并稿排队");
     let queue = Outbox::open(store).expect("打开队列");
     let send = |expected: &Operation| {
-        run_granted_dispatch(
-            store,
-            &fixture.catalog,
-            source,
-            &fixture.session,
-            &fixture.control,
-            vec![fixture.grant()],
-            DispatchOptions {
-                authority: DispatchAuthority::Reviewed(&device, expected),
-                observe: WriteObserver::Silent,
-            },
-        )
-        .expect("只发送所选记录")
+        fixture
+            .job(WriteObserver::Silent)
+            .dispatch(DispatchAuthority::Reviewed(&device, expected), vec![fixture.grant()])
+            .expect("只发送所选记录")
     };
     let mut stale = selected.clone();
     stale.change.revision.markdown_digest = store.put_object(b"earlier draft").expect("旧稿");
@@ -2561,7 +2515,6 @@ fn unified_review_sends_only_the_selected_merge_and_preserves_unrelated_queue_en
 
 #[test]
 fn conflict_copy_and_overwrite_are_separate_and_a_second_remote_change_stops_the_write() {
-    use crate::engine::ConflictResolutionJob;
     use crate::writeback_review::{ConflictWrite, enqueue_conflict_write};
 
     let fixture = Fixture::new();

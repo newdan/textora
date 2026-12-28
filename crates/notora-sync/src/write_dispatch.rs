@@ -25,21 +25,26 @@ use uuid::Uuid;
 
 use crate::conversion::writeback::{FormatBlock, WritebackError};
 use crate::engine::{
-    Baseline, ConfirmedWrite, ConfirmedWriteError, Detail, PendingMove, PullControl, PullScope,
-    Reader, SessionReader, advance_confirmed_write_locked, create_candidate_path,
+    Baseline, ConfirmedWrite, ConfirmedWriteError, Detail, PullControl, PullScope, Reader,
+    SessionReader, advance_confirmed_write_locked, create_candidate_path, pending_move,
 };
 use crate::outbound_projection;
-use crate::outbox::{
-    ChangeKind, ExpectedReadBack, MoveApproval, Operation, Outbox, Phase, Reconciliation,
-};
+use crate::outbox::{ChangeKind, ExpectedReadBack, MoveApproval, Operation, Outbox, Phase};
 use crate::send_engine::{AttachmentCapability, SendOutcome, Sender};
 use crate::store::{self, Mapping, Source, Store, WriterLease};
 use crate::synology::{self, ErrorKind, Notebook, NotebookAccess, NotebookKind, Session};
 use crate::write_device::WriteDevice;
 
+use crate::send_engine::Error::Preflight;
 pub use crate::send_engine::WriteStage;
+use LocalPendingReason::{
+    CreateBindingUnavailable, CreateMappingChanged, DeviceReviewRequired, EditBindingUnavailable,
+    EditCapability, MoveBindingUnavailable, NotReady, RemoteBaseChanged,
+};
+use WriteDispatchOutcome::{Advanced, AwaitingReadBack, Idle, LocalPending, RemoteChanged};
 use transport::SessionWriteTransport;
 pub use transport::TransportError;
+type DispatchResult = Result<WriteDispatchOutcome, Error>;
 
 const WRITE_API_VERSION: u16 = 3;
 
@@ -394,16 +399,16 @@ pub fn run_next_write(
     session: &Session,
     control: &PullControl,
     device: &WriteDevice,
-) -> Result<WriteDispatchOutcome, Error> {
-    run_next_write_with_progress(
+) -> DispatchResult {
+    let job = WriteDispatchJob {
         store,
         catalog,
         source,
         session,
         control,
-        device,
-        WriteObserver::Silent,
-    )
+        observe: WriteObserver::Silent,
+    };
+    job.run_next(device)
 }
 
 /// Reports which authorized operation is being checked, sent, verified or applied.
@@ -415,22 +420,8 @@ pub fn run_next_write_with_progress(
     control: &PullControl,
     device: &WriteDevice,
     observe: WriteObserver<'_>,
-) -> Result<WriteDispatchOutcome, Error> {
-    if control.is_paused() {
-        return Ok(WriteDispatchOutcome::Idle);
-    }
-    let grants = grants_for_deployments(source, session, release_deployments(), || {
-        session.write_release_evidence(true)
-    });
-    run_granted_dispatch(
-        store,
-        catalog,
-        source,
-        session,
-        control,
-        grants,
-        DispatchOptions { authority: DispatchAuthority::Device(device), observe },
-    )
+) -> DispatchResult {
+    WriteDispatchJob { store, catalog, source, session, control, observe }.run_next(device)
 }
 
 /// Recovers a durably recorded create receipt without granting any NAS write permission.
@@ -441,16 +432,9 @@ pub fn recover_next_create_with_progress(
     session: &Session,
     control: &PullControl,
     observe: WriteObserver<'_>,
-) -> Result<WriteDispatchOutcome, Error> {
-    recover_next_create_in_scope_with_progress(
-        store,
-        catalog,
-        source,
-        session,
-        control,
-        &PullScope::Full,
-        observe,
-    )
+) -> DispatchResult {
+    WriteDispatchJob { store, catalog, source, session, control, observe }
+        .dispatch(DispatchAuthority::RecoverCreates(&PullScope::Full), Vec::new())
 }
 
 /// Reconciles at most one create by its stored remote object ID within the requested pull scope.
@@ -462,16 +446,9 @@ pub fn recover_next_create_in_scope_with_progress(
     control: &PullControl,
     scope: &PullScope,
     observe: WriteObserver<'_>,
-) -> Result<WriteDispatchOutcome, Error> {
-    run_granted_dispatch(
-        store,
-        catalog,
-        source,
-        session,
-        control,
-        Vec::new(),
-        DispatchOptions { authority: DispatchAuthority::RecoverCreates(scope), observe },
-    )
+) -> DispatchResult {
+    WriteDispatchJob { store, catalog, source, session, control, observe }
+        .dispatch(DispatchAuthority::RecoverCreates(scope), Vec::new())
 }
 
 /// Recovers a known create or bound write in scope using the authenticated read APIs.
@@ -483,16 +460,9 @@ pub fn recover_next_write_in_scope_with_progress(
     control: &PullControl,
     scope: &PullScope,
     observe: WriteObserver<'_>,
-) -> Result<WriteDispatchOutcome, Error> {
-    run_granted_dispatch(
-        store,
-        catalog,
-        source,
-        session,
-        control,
-        Vec::new(),
-        DispatchOptions { authority: DispatchAuthority::RecoverWrites(scope), observe },
-    )
+) -> DispatchResult {
+    WriteDispatchJob { store, catalog, source, session, control, observe }
+        .dispatch(DispatchAuthority::RecoverWrites(scope), Vec::new())
 }
 
 /// A submission request still needs a full scope and valid grants under the writer lease.
@@ -513,23 +483,27 @@ pub struct WriteDispatchJob<'a> {
 }
 
 impl WriteDispatchJob<'_> {
+    fn run_next(&self, device: &WriteDevice) -> DispatchResult {
+        if self.control.is_paused() {
+            return Ok(Idle);
+        }
+        self.dispatch(DispatchAuthority::Device(device), self.submission_grants())
+    }
+
+    fn submission_grants(&self) -> Vec<WriteGrant> {
+        grants_for_deployments(self.source, self.session, release_deployments(), || {
+            self.session.write_release_evidence(true)
+        })
+    }
+
     /// Dispatch only the reviewed save. Keep the device, notebook and version gates of a full sync.
     pub fn run_reviewed_locked(
         &self,
         operation: &Operation,
         device: &WriteDevice,
         lease: &WriterLease,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        if self.control.is_paused() || !self.session.matches_write_source(self.source) {
-            return Ok(WriteDispatchOutcome::Idle);
-        }
-        self.store.require_writer_lease(lease)?;
-        self.store.require_active(self.source)?;
-        let grants =
-            grants_for_deployments(self.source, self.session, release_deployments(), || {
-                self.session.write_release_evidence(true)
-            });
-        self.dispatch_locked(grants, DispatchAuthority::Reviewed(device, operation), lease)
+    ) -> DispatchResult {
+        self.run_authorized_locked(DispatchAuthority::Reviewed(device, operation), lease)
     }
 
     pub fn run_locked(
@@ -537,22 +511,50 @@ impl WriteDispatchJob<'_> {
         scope: &PullScope,
         mode: WriteDispatchMode<'_>,
         lease: &WriterLease,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        if self.control.is_paused() || !self.session.matches_write_source(self.source) {
-            return Ok(WriteDispatchOutcome::Idle);
+    ) -> DispatchResult {
+        let authority = match mode {
+            WriteDispatchMode::SubmitIfAuthorized(device) if scope.is_full() => {
+                DispatchAuthority::Device(device)
+            }
+            _ => DispatchAuthority::RecoverWrites(scope),
+        };
+        self.run_authorized_locked(authority, lease)
+    }
+
+    fn can_dispatch(&self) -> bool {
+        !self.control.is_paused() && self.session.matches_write_source(self.source)
+    }
+
+    fn run_authorized_locked(
+        &self,
+        authority: DispatchAuthority<'_>,
+        lease: &WriterLease,
+    ) -> DispatchResult {
+        if !self.can_dispatch() {
+            return Ok(Idle);
         }
         self.store.require_writer_lease(lease)?;
         self.store.require_active(self.source)?;
-        let (grants, authority) = match mode {
-            WriteDispatchMode::SubmitIfAuthorized(device) if scope.is_full() => (
-                grants_for_deployments(self.source, self.session, release_deployments(), || {
-                    self.session.write_release_evidence(true)
-                }),
-                DispatchAuthority::Device(device),
-            ),
-            _ => (Vec::new(), DispatchAuthority::RecoverWrites(scope)),
+        let grants = match authority {
+            DispatchAuthority::Device(_) | DispatchAuthority::Reviewed(..) => {
+                self.submission_grants()
+            }
+            _ => Vec::new(),
         };
         self.dispatch_locked(grants, authority, lease)
+    }
+
+    fn dispatch(
+        &self,
+        authority: DispatchAuthority<'_>,
+        grants: Vec<WriteGrant>,
+    ) -> DispatchResult {
+        if !self.can_dispatch() {
+            return Ok(Idle);
+        }
+        let lease = self.store.acquire_writer()?;
+        self.store.require_active(self.source)?;
+        self.dispatch_locked(grants, authority, &lease)
     }
 
     fn dispatch_locked(
@@ -560,28 +562,23 @@ impl WriteDispatchJob<'_> {
         grants: Vec<WriteGrant>,
         authority: DispatchAuthority<'_>,
         lease: &WriterLease,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        let Self { store, catalog, source, session, control, observe } = self;
+    ) -> DispatchResult {
+        let Self { store, source, session, control, .. } = *self;
         let mappings = store.mappings(source)?;
         let mut notebooks = None;
         let allowed =
             authorized_mappings(store, source, session, &mappings, &grants, &mut notebooks)?;
         if mappings.is_empty() || control.is_paused() {
-            return Ok(WriteDispatchOutcome::Idle);
+            return Ok(Idle);
         }
         let write_permit =
             if allowed.is_empty() { None } else { authority.permit(store, source, lease) };
-        WriteDispatch {
-            store,
-            catalog,
-            source,
-            session,
-            control,
-            lease,
-            write_permit,
-            observe: observe.clone(),
-        }
-        .run(&mappings, &allowed, authority, &mut notebooks)
+        WriteDispatch { job: self, lease, write_permit }.run(
+            &mappings,
+            &allowed,
+            authority,
+            &mut notebooks,
+        )
     }
 }
 
@@ -593,39 +590,9 @@ fn run_granted_write(
     session: &Session,
     control: &PullControl,
     grants: Vec<WriteGrant>,
-) -> Result<WriteDispatchOutcome, Error> {
-    run_granted_dispatch(
-        store,
-        catalog,
-        source,
-        session,
-        control,
-        grants,
-        DispatchOptions { authority: DispatchAuthority::Fixture, observe: WriteObserver::Silent },
-    )
-}
-
-fn run_granted_dispatch(
-    store: &Store,
-    catalog: &Catalog,
-    source: &Source,
-    session: &Session,
-    control: &PullControl,
-    grants: Vec<WriteGrant>,
-    options: DispatchOptions<'_>,
-) -> Result<WriteDispatchOutcome, Error> {
-    if control.is_paused() || !session.matches_write_source(source) {
-        return Ok(WriteDispatchOutcome::Idle);
-    }
-    let lease = store.acquire_writer()?;
-    store.require_active(source)?;
-    WriteDispatchJob { store, catalog, source, session, control, observe: options.observe }
-        .dispatch_locked(grants, options.authority, &lease)
-}
-
-struct DispatchOptions<'a> {
-    authority: DispatchAuthority<'a>,
-    observe: WriteObserver<'a>,
+) -> DispatchResult {
+    WriteDispatchJob { store, catalog, source, session, control, observe: WriteObserver::Silent }
+        .dispatch(DispatchAuthority::Fixture, grants)
 }
 
 #[derive(Clone, Copy)]
@@ -763,14 +730,9 @@ fn authorized_mappings<'a>(
 }
 
 struct WriteDispatch<'a> {
-    store: &'a Store,
-    catalog: &'a Catalog,
-    source: &'a Source,
-    session: &'a Session,
-    control: &'a PullControl,
+    job: &'a WriteDispatchJob<'a>,
     lease: &'a WriterLease,
     write_permit: Option<WritePermit<'a>>,
-    observe: WriteObserver<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -782,7 +744,7 @@ enum Destination<'a> {
 
 impl WriteDispatch<'_> {
     fn report_progress(&self, operation: &Operation, stage: WriteStage) {
-        self.observe.report(WriteProgress {
+        self.job.observe.report(WriteProgress {
             notebook_id: &operation.change.notebook_id,
             title: &operation.change.revision.title,
             kind: operation.change.kind,
@@ -796,11 +758,11 @@ impl WriteDispatch<'_> {
         allowed: &[GrantedMapping<'_>],
         authority: DispatchAuthority<'_>,
         notebooks: &mut Option<Vec<Notebook>>,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        let queue = Outbox::open(self.store)?;
-        let baselines = self.store.baselines(self.source)?;
-        let operations = queue.operations(self.source)?;
-        let mut deferred = WriteDispatchOutcome::Idle;
+    ) -> DispatchResult {
+        let queue = Outbox::open(self.job.store)?;
+        let baselines = self.job.store.baselines(self.job.source)?;
+        let operations = queue.operations(self.job.source)?;
+        let mut deferred = Idle;
         let mut changed_before_write = None;
         let mut readback_failure = None;
         let mut notes_waiting_for_checkpoint = HashSet::new();
@@ -816,10 +778,10 @@ impl WriteDispatch<'_> {
             {
                 continue;
             }
-            if self.control.is_paused() {
-                return Ok(WriteDispatchOutcome::Idle);
+            if self.job.control.is_paused() {
+                return Ok(Idle);
             }
-            let unsent = matches!(operation.phase, Phase::Queued | Phase::Preparing);
+            let unsent = operation.is_unsent();
             if unsent && notes_waiting_for_checkpoint.contains(&operation.note_id) {
                 continue;
             }
@@ -848,39 +810,28 @@ impl WriteDispatch<'_> {
                 }
                 result => result?,
             };
-            if !unsent
-                && matches!(
-                    outcome,
-                    WriteDispatchOutcome::LocalPending { .. }
-                        | WriteDispatchOutcome::AwaitingReadBack(_)
-                )
-            {
+            if !unsent && matches!(outcome, LocalPending { .. } | AwaitingReadBack(_)) {
                 notes_waiting_for_checkpoint.insert(operation.note_id);
             }
             match outcome {
-                WriteDispatchOutcome::Idle if !self.control.is_paused() => {}
-                WriteDispatchOutcome::LocalPending {
+                Idle if !self.job.control.is_paused() => {}
+                LocalPending {
                     reason:
-                        LocalPendingReason::CreateBindingUnavailable
-                        | LocalPendingReason::EditBindingUnavailable
-                        | LocalPendingReason::MoveBindingUnavailable,
+                        CreateBindingUnavailable | EditBindingUnavailable | MoveBindingUnavailable,
                     ..
                 } if unsent => return Ok(outcome),
-                WriteDispatchOutcome::LocalPending {
-                    operation_id,
-                    reason: LocalPendingReason::RemoteBaseChanged,
-                } => {
+                LocalPending { operation_id, reason: RemoteBaseChanged } => {
                     changed_before_write.get_or_insert(operation_id);
                 }
-                WriteDispatchOutcome::LocalPending { .. } => deferred = outcome,
-                WriteDispatchOutcome::AwaitingReadBack(_) if !unsent => {
+                LocalPending { .. } => deferred = outcome,
+                AwaitingReadBack(_) if !unsent => {
                     deferred = outcome;
                 }
                 outcome => return Ok(outcome),
             }
         }
         if let Some(operation_id) = changed_before_write {
-            return Ok(WriteDispatchOutcome::RemoteChanged(operation_id));
+            return Ok(RemoteChanged(operation_id));
         }
         readback_failure.map_or(Ok(deferred), Err)
     }
@@ -892,15 +843,12 @@ impl WriteDispatch<'_> {
         baselines: &[Baseline],
         operation: &Operation,
         readable: &mut Option<Vec<Notebook>>,
-    ) -> Result<WriteDispatchOutcome, Error> {
+    ) -> DispatchResult {
         if baselines.iter().any(|baseline| baseline.note_id == operation.note_id) {
-            return Ok(WriteDispatchOutcome::Idle);
+            return Ok(Idle);
         }
         if !mappings.iter().any(|mapping| operation.matches_create_mapping(mapping)) {
-            return Ok(WriteDispatchOutcome::local_pending(
-                operation.id,
-                LocalPendingReason::CreateMappingChanged,
-            ));
+            return Ok(WriteDispatchOutcome::local_pending(operation.id, CreateMappingChanged));
         }
         self.recover_known_write(queue, operation, readable)
     }
@@ -910,16 +858,16 @@ impl WriteDispatch<'_> {
         queue: &Outbox<'_>,
         operation: &Operation,
         notebooks: &mut Option<Vec<Notebook>>,
-    ) -> Result<WriteDispatchOutcome, Error> {
+    ) -> DispatchResult {
         if notebooks.is_none() {
-            *notebooks = Some(self.session.notebooks()?);
+            *notebooks = Some(self.job.session.notebooks()?);
         }
         if !notebooks.iter().flatten().any(|notebook| {
             notebook.object_id == operation.change.notebook_id
                 && notebook.kind == NotebookKind::Standard
                 && matches!(notebook.access, NotebookAccess::ReadOnly | NotebookAccess::ReadWrite)
         }) {
-            return Ok(WriteDispatchOutcome::AwaitingReadBack(operation.id));
+            return Ok(AwaitingReadBack(operation.id));
         }
         if matches!(operation.phase, Phase::Confirmed { .. }) {
             return self.checkpoint(operation);
@@ -933,16 +881,13 @@ impl WriteDispatch<'_> {
         allowed: &[GrantedMapping<'_>],
         baselines: &[Baseline],
         operation: &Operation,
-    ) -> Result<WriteDispatchOutcome, Error> {
+    ) -> DispatchResult {
         let Some((grant, destination)) = self.scope(allowed, baselines, operation)? else {
-            return Ok(WriteDispatchOutcome::Idle);
+            return Ok(Idle);
         };
-        let unsent = matches!(operation.phase, Phase::Queued | Phase::Preparing);
+        let unsent = operation.is_unsent();
         if unsent && self.write_permit.is_none_or(|permit| !permit.permits_operation(operation)) {
-            return Ok(WriteDispatchOutcome::local_pending(
-                operation.id,
-                LocalPendingReason::DeviceReviewRequired,
-            ));
+            return Ok(WriteDispatchOutcome::local_pending(operation.id, DeviceReviewRequired));
         }
         if let Destination::New(mapping) = destination
             && let Some(reason) = pending_create_reason(grant, mapping, operation)
@@ -950,10 +895,7 @@ impl WriteDispatch<'_> {
             return Ok(WriteDispatchOutcome::local_pending(operation.id, reason));
         }
         if matches!(destination, Destination::Bound { .. }) && unsent && !grant.allows_edit() {
-            return Ok(WriteDispatchOutcome::local_pending(
-                operation.id,
-                LocalPendingReason::EditCapability,
-            ));
+            return Ok(WriteDispatchOutcome::local_pending(operation.id, EditCapability));
         }
         match &operation.phase {
             Phase::Confirmed { .. } if needs_checkpoint(destination, operation) => {
@@ -964,11 +906,11 @@ impl WriteDispatch<'_> {
             | Phase::NeedsReconciliation { .. } => self.reconcile(queue, operation),
             Phase::Preparing => self.submit(queue, grant, destination, operation),
             Phase::Queued => {
-                let next = queue.claim_matching(self.source, |next| next.id == operation.id)?;
-                let Some(next) = next else { return Ok(WriteDispatchOutcome::Idle) };
+                let next = queue.claim_matching(self.job.source, |next| next.id == operation.id)?;
+                let Some(next) = next else { return Ok(Idle) };
                 self.submit(queue, grant, destination, &next)
             }
-            _ => Ok(WriteDispatchOutcome::Idle),
+            _ => Ok(Idle),
         }
     }
 
@@ -991,13 +933,8 @@ impl WriteDispatch<'_> {
         let attachment_readback =
             matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Create)
                 && !operation.change.revision.attachments.is_empty()
-                && matches!(
-                    operation.phase,
-                    Phase::Submitting { .. }
-                        | Phase::AwaitingReadBack { .. }
-                        | Phase::NeedsReconciliation { .. }
-                        | Phase::Confirmed { .. }
-                );
+                && (operation.in_flight_submission().is_some()
+                    || matches!(operation.phase, Phase::Confirmed { .. }));
         let permits_dispatch = match destination.access {
             MappingAccess::Writable => true,
             MappingAccess::ReadOnly => attachment_readback,
@@ -1011,14 +948,13 @@ impl WriteDispatch<'_> {
             let already_bound =
                 baselines.iter().any(|baseline| baseline.note_id == operation.note_id);
             if already_bound
-                || (matches!(operation.phase, Phase::Queued | Phase::Preparing)
-                    && !self.can_create_note(operation, mapping)?)
+                || (operation.is_unsent() && self.create_path(operation, mapping)?.is_none())
             {
                 return Ok(None);
             }
             return Ok(Some((grant, Destination::New(mapping))));
         }
-        let unsent = matches!(operation.phase, Phase::Queued | Phase::Preparing);
+        let unsent = operation.is_unsent();
         let baseline = if unsent {
             mapped_edit_baseline(operation, baselines, std::slice::from_ref(mapping))
         } else {
@@ -1027,7 +963,7 @@ impl WriteDispatch<'_> {
         let Some(baseline) = baseline else {
             return Ok(None);
         };
-        if unsent && !plain_bound_note(self.catalog, self.store, baseline, operation)? {
+        if unsent && !plain_bound_note(self.job.catalog, self.job.store, baseline, operation)? {
             return Ok(None);
         }
         Ok(Some((grant, Destination::Bound { baseline, mapping })))
@@ -1066,10 +1002,10 @@ impl WriteDispatch<'_> {
         }) else {
             return Ok(None);
         };
-        if matches!(operation.phase, Phase::Queued | Phase::Preparing)
+        if operation.is_unsent()
             && (!matches!(origin.access, MappingAccess::Writable)
                 || !matches!(destination.access, MappingAccess::Writable)
-                || !plain_move_note(self.catalog, self.store, operation.note_id, approval)?)
+                || !plain_move_note(self.job.catalog, self.job.store, operation.note_id, approval)?)
         {
             return Ok(None);
         }
@@ -1082,7 +1018,7 @@ impl WriteDispatch<'_> {
         grant: &WriteGrant,
         destination: Destination<'_>,
         operation: &Operation,
-    ) -> Result<WriteDispatchOutcome, Error> {
+    ) -> DispatchResult {
         use transport::WriteTarget;
 
         let pending = |reason| Ok(WriteDispatchOutcome::local_pending(operation.id, reason));
@@ -1094,8 +1030,8 @@ impl WriteDispatch<'_> {
                 .as_ref()
                 .is_none_or(|revision| revision.version != base.version)
         {
-            queue.mark_unsent_base_changed(self.source, operation.id)?;
-            return pending(LocalPendingReason::RemoteBaseChanged);
+            queue.mark_unsent_base_changed(self.job.source, operation.id)?;
+            return pending(RemoteBaseChanged);
         }
         let target = match destination {
             Destination::Bound { baseline, mapping } => {
@@ -1105,52 +1041,42 @@ impl WriteDispatch<'_> {
                 WriteTarget::Edit { baseline, mapping }
             }
             Destination::New(mapping) => {
-                let Some(path) = create_candidate_path(
-                    self.store,
-                    self.catalog,
-                    self.source,
-                    operation.note_id,
-                    mapping,
-                )?
-                else {
-                    return pending(LocalPendingReason::NotReady);
+                let Some(path) = self.create_path(operation, mapping)? else {
+                    return pending(NotReady);
                 };
                 WriteTarget::Create { mapping, path }
             }
             Destination::Move { baseline, origin_grant } => {
                 let Some(approval) = &operation.move_approval else {
-                    return pending(LocalPendingReason::NotReady);
+                    return pending(NotReady);
                 };
                 WriteTarget::Move { baseline, approval, origin: origin_grant }
             }
         };
-        let submission = match target.project(self.store, operation) {
+        let submission = match target.project(self.job.store, operation) {
             Ok(Some(submission)) => submission,
             Ok(None) => {
                 if let Destination::Bound { baseline, .. } = destination
-                    && queue.settle_equivalent_edit(self.source, operation, baseline)?
+                    && queue.settle_equivalent_edit(self.job.source, operation, baseline)?
                 {
-                    return Ok(WriteDispatchOutcome::Idle);
+                    return Ok(Idle);
                 }
                 return pending(LocalPendingReason::UnchangedContent);
             }
             Err(error) => return pending(error.into()),
         };
-        let expected = submission.expected.clone();
-        let transport = SessionWriteTransport::prepare(self, grant, target, submission)?
-            .with_readback_checkpoint(self.store, operation);
+        let (transport, expected) =
+            SessionWriteTransport::prepare(self, operation, grant, target, submission)?;
         self.submit_prepared(queue, operation, expected, transport)
     }
 
-    fn can_create_note(&self, operation: &Operation, mapping: &Mapping) -> Result<bool, Error> {
-        Ok(create_candidate_path(
-            self.store,
-            self.catalog,
-            self.source,
-            operation.note_id,
-            mapping,
-        )?
-        .is_some())
+    fn create_path(
+        &self,
+        operation: &Operation,
+        mapping: &Mapping,
+    ) -> Result<Option<std::path::PathBuf>, ConfirmedWriteError> {
+        let WriteDispatchJob { store, catalog, source, .. } = *self.job;
+        create_candidate_path(store, catalog, source, operation.note_id, mapping)
     }
 
     fn submit_prepared(
@@ -1158,54 +1084,41 @@ impl WriteDispatch<'_> {
         queue: &Outbox<'_>,
         operation: &Operation,
         expected: ExpectedReadBack,
-        transport: SessionWriteTransport<'_, '_>,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        let mut transport = transport
-            .with_write_permit(self.write_permit)
-            .with_upload_observer(self.observe.upload_observer());
+        mut transport: SessionWriteTransport<'_, '_>,
+    ) -> DispatchResult {
         let progress = |stage| self.report_progress(operation, stage);
         let result = Sender::new(queue)
             .with_progress(&progress)
-            .dispatch(self.source, operation.id, Some(expected), &mut transport)
+            .dispatch(self.job.source, operation.id, Some(expected), &mut transport)
             .and_then(|outcome| {
                 if matches!(outcome, SendOutcome::Waiting(_))
                     && let Some(error) = transport.take_unsent_error()
                 {
-                    return Err(crate::send_engine::Error::Preflight(error));
+                    return Err(Preflight(error));
                 }
                 Ok(outcome)
             });
         let outcome = match result {
-            Err(crate::send_engine::Error::Preflight(TransportError::Paused)) => {
-                return Ok(WriteDispatchOutcome::Idle);
+            Err(Preflight(TransportError::Paused)) => {
+                return Ok(Idle);
             }
-            Err(crate::send_engine::Error::Preflight(TransportError::WriteBlocked(reason))) => {
+            Err(Preflight(TransportError::WriteBlocked(reason))) => {
                 return Ok(WriteDispatchOutcome::local_pending(operation.id, reason));
             }
             result => result?,
         };
-        if self.control.is_paused() && matches!(outcome, SendOutcome::Waiting(_)) {
-            return Ok(WriteDispatchOutcome::Idle);
+        if self.job.control.is_paused() && matches!(outcome, SendOutcome::Waiting(_)) {
+            return Ok(Idle);
         }
         self.finish(outcome)
     }
 
-    fn reconcile(
-        &self,
-        queue: &Outbox<'_>,
-        operation: &Operation,
-    ) -> Result<WriteDispatchOutcome, Error> {
-        let mut transport = SessionWriteTransport::read_only(
-            self.session,
-            self.source,
-            &operation.change.notebook_id,
-            self.control,
-        )
-        .with_readback_checkpoint(self.store, operation)
-        .with_expected_tags(self.reconcile_path_tags(operation)?);
+    fn reconcile(&self, queue: &Outbox<'_>, operation: &Operation) -> DispatchResult {
+        let mut transport =
+            SessionWriteTransport::read_only(self, operation, self.reconcile_path_tags(operation)?);
         let progress = |stage| self.report_progress(operation, stage);
         let outcome = Sender::new(queue).with_progress(&progress).reconcile(
-            self.source,
+            self.job.source,
             operation.id,
             &mut transport,
         )?;
@@ -1219,78 +1132,67 @@ impl WriteDispatch<'_> {
         if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename) {
             return Ok(None);
         }
-        let mappings = self.store.mappings(self.source)?;
+        let mappings = self.job.store.mappings(self.job.source)?;
         let Some(mapping) = mappings.iter().find(|mapping| {
             mapping.notebook_id == operation.change.notebook_id
                 && mapping.directory.as_os_str().is_empty()
         }) else {
             return Ok(None);
         };
-        let baselines = self.store.baselines(self.source)?;
+        let baselines = self.job.store.baselines(self.job.source)?;
         let Some(baseline) = bound_edit_baseline(operation, &baselines).filter(|baseline| {
             operation.change.base.as_ref().is_some_and(|base| base.version == baseline.version)
         }) else {
             return Ok(None);
         };
-        operation.expected_path_tags(self.store, baseline, mapping)
+        operation.expected_path_tags(self.job.store, baseline, mapping)
     }
 
-    fn finish(&self, outcome: SendOutcome) -> Result<WriteDispatchOutcome, Error> {
+    fn finish(&self, outcome: SendOutcome) -> DispatchResult {
         Ok(match outcome {
             SendOutcome::Confirmed(operation) => return self.checkpoint(&operation),
-            SendOutcome::BaseChanged(operation) => WriteDispatchOutcome::local_pending(
-                operation.id,
-                LocalPendingReason::RemoteBaseChanged,
-            ),
-            SendOutcome::BaseRejected(operation) => {
-                WriteDispatchOutcome::RemoteChanged(operation.id)
+            SendOutcome::BaseChanged(operation) => {
+                WriteDispatchOutcome::local_pending(operation.id, RemoteBaseChanged)
             }
-            SendOutcome::NeedsReconciliation(operation) => {
-                WriteDispatchOutcome::AwaitingReadBack(operation.id)
-            }
+            SendOutcome::BaseRejected(operation) => RemoteChanged(operation.id),
+            SendOutcome::NeedsReconciliation(operation) => AwaitingReadBack(operation.id),
             SendOutcome::Waiting(operation) | SendOutcome::Unsupported(operation) => {
-                WriteDispatchOutcome::local_pending(operation.id, LocalPendingReason::NotReady)
+                WriteDispatchOutcome::local_pending(operation.id, NotReady)
             }
         })
     }
 
-    fn checkpoint(&self, operation: &Operation) -> Result<WriteDispatchOutcome, Error> {
-        if self.control.is_paused() {
-            return Ok(WriteDispatchOutcome::AwaitingReadBack(operation.id));
+    fn checkpoint(&self, operation: &Operation) -> DispatchResult {
+        let WriteDispatchJob { store, catalog, source, session, control, .. } = *self.job;
+        if control.is_paused() {
+            return Ok(AwaitingReadBack(operation.id));
         }
         let Phase::Confirmed { remote, content } = &operation.phase else {
-            return Ok(WriteDispatchOutcome::local_pending(
-                operation.id,
-                LocalPendingReason::NotReady,
-            ));
+            return Ok(WriteDispatchOutcome::local_pending(operation.id, NotReady));
         };
         if operation.change.kind == ChangeKind::Create {
-            let mapping = self
-                .store
-                .mappings(self.source)?
+            let mapping = store
+                .mappings(source)?
                 .into_iter()
                 .find(|mapping| operation.matches_create_mapping(mapping));
             let Some(mapping) = mapping else {
-                return Ok(WriteDispatchOutcome::local_pending(
-                    operation.id,
-                    LocalPendingReason::CreateMappingChanged,
-                ));
+                return Ok(WriteDispatchOutcome::local_pending(operation.id, CreateMappingChanged));
             };
-            if !self.can_create_note(operation, &mapping)? {
+            if self.create_path(operation, &mapping)?.is_none() {
                 return Ok(WriteDispatchOutcome::local_pending(
                     operation.id,
-                    LocalPendingReason::CreateBindingUnavailable,
+                    CreateBindingUnavailable,
                 ));
             }
         }
         self.report_progress(operation, WriteStage::Applying);
-        let reader = SessionReader::new(self.session);
+        let reader = SessionReader::new(session);
         let snapshot = if operation.change.kind == ChangeKind::Create
             && operation.change.revision.attachments.is_empty()
         {
-            create_checkpoint::load(self.store, self.source, operation)?
+            create_checkpoint::load(store, source, operation)?
         } else {
-            load_verified_snapshot(self.store, self.source, operation)?
+            load_verified_snapshot(store, source, operation)?
         };
         let use_archived_attachments = operation.change.kind != ChangeKind::Move
             && snapshot.is_some()
@@ -1301,17 +1203,17 @@ impl WriteDispatch<'_> {
         };
         let applied = advance_confirmed_write_locked(
             &ConfirmedWrite {
-                workspace: self.store.workspace(),
-                catalog: self.catalog,
-                store: self.store,
-                source: self.source,
+                workspace: store.workspace(),
+                catalog,
+                store,
+                source,
                 operation_id: operation.id,
                 reader: &reader,
                 detail: &detail,
             },
             self.lease,
             use_archived_attachments,
-            self.control,
+            control,
         );
         match applied {
             Err(
@@ -1321,18 +1223,16 @@ impl WriteDispatch<'_> {
                 | ConfirmedWriteError::EditorProtected),
             ) => {
                 let reason = match operation.change.kind {
-                    ChangeKind::Create => LocalPendingReason::CreateBindingUnavailable,
-                    ChangeKind::Edit | ChangeKind::Rename => {
-                        LocalPendingReason::EditBindingUnavailable
-                    }
-                    ChangeKind::Move => LocalPendingReason::MoveBindingUnavailable,
+                    ChangeKind::Create => CreateBindingUnavailable,
+                    ChangeKind::Edit | ChangeKind::Rename => EditBindingUnavailable,
+                    ChangeKind::Move => MoveBindingUnavailable,
                     ChangeKind::Recycle => return Err(error.into()),
                 };
                 Ok(WriteDispatchOutcome::local_pending(operation.id, reason))
             }
             result => {
                 result?;
-                Ok(WriteDispatchOutcome::Advanced(operation.id))
+                Ok(Advanced(operation.id))
             }
         }
     }
@@ -1382,9 +1282,9 @@ fn pending_create_reason(
         return Some(LocalPendingReason::CreateCapability);
     }
     if !operation.matches_create_mapping(mapping) {
-        return Some(LocalPendingReason::CreateMappingChanged);
+        return Some(CreateMappingChanged);
     }
-    (matches!(operation.phase, Phase::Queued | Phase::Preparing)
+    (operation.is_unsent()
         && !grant.allows_create_attachments()
         && !operation.change.revision.attachments.is_empty())
     .then_some(LocalPendingReason::AttachmentCapability)
@@ -1435,7 +1335,7 @@ pub fn bound_move_readback_object<'a>(
     baselines: &'a [Baseline],
 ) -> Option<&'a str> {
     baselines.iter().find_map(|baseline| {
-        PendingMove::for_binding(operation, baseline).map(|_| baseline.object_id.as_str())
+        pending_move(operation, baseline).then_some(baseline.object_id.as_str())
     })
 }
 
@@ -1445,13 +1345,9 @@ pub fn bound_edit_readback_object<'a>(
     baselines: &'a [Baseline],
 ) -> Option<&'a str> {
     let baseline = bound_edit_baseline(operation, baselines)?;
-    let pending = match operation.phase {
-        Phase::Submitting { .. }
-        | Phase::AwaitingReadBack { .. }
-        | Phase::NeedsReconciliation { pending: Reconciliation::Submission { .. }, .. } => true,
-        Phase::Confirmed { .. } => needs_edit_checkpoint(baseline, operation),
-        _ => false,
-    };
+    let pending = operation.in_flight_submission().is_some()
+        || (matches!(operation.phase, Phase::Confirmed { .. })
+            && needs_edit_checkpoint(baseline, operation));
     pending.then_some(baseline.object_id.as_str())
 }
 
@@ -1481,6 +1377,10 @@ fn bound_edit_baseline<'a>(
     if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename) {
         return None;
     }
+    original_binding(operation, baselines)
+}
+
+fn original_binding<'a>(operation: &Operation, baselines: &'a [Baseline]) -> Option<&'a Baseline> {
     let base = operation.change.base.as_ref()?;
     baselines.iter().find(|baseline| {
         baseline.note_id == operation.note_id
@@ -1497,10 +1397,10 @@ pub fn projection_blocking_reason(
     mappings: &[Mapping],
     operation: &Operation,
 ) -> Option<LocalPendingReason> {
-    if !matches!(operation.phase, Phase::Queued | Phase::Preparing) {
+    if !operation.is_unsent() {
         return None;
     }
-    match operation.change.kind {
+    let result = match operation.change.kind {
         ChangeKind::Create => {
             let mapping =
                 mappings.iter().find(|mapping| operation.matches_create_mapping(mapping))?;
@@ -1513,9 +1413,7 @@ pub fn projection_blocking_reason(
             let catalog = catalog_path.is_file().then(|| Catalog::open(&catalog_path).ok())??;
             let path = create_candidate_path(store, &catalog, source, operation.note_id, mapping)
                 .ok()??;
-            outbound_projection::prepare_multipart_create(store, operation, &path)
-                .err()
-                .map(LocalPendingReason::from)
+            outbound_projection::prepare_multipart_create(store, operation, &path).map(|_| ())
         }
         ChangeKind::Edit | ChangeKind::Rename => {
             let baseline = mapped_edit_baseline(operation, baselines, mappings)?;
@@ -1525,27 +1423,20 @@ pub fn projection_blocking_reason(
                 .as_ref()
                 .is_none_or(|revision| revision.version != baseline.version)
             {
-                return Some(LocalPendingReason::RemoteBaseChanged);
+                return Some(RemoteBaseChanged);
             }
             let mapping = mappings.iter().find(|mapping| {
                 mapping.notebook_id == baseline.notebook_id
                     && mapping.contains_note_path(&baseline.relative_path)
             })?;
             outbound_projection::prepare_mapped_edit(store, baseline, operation, mapping)
-                .err()
-                .map(LocalPendingReason::from)
+                .map(|_| ())
         }
         ChangeKind::Move => {
-            let base = operation.change.base.as_ref()?;
-            let baseline = baselines.iter().find(|baseline| {
-                baseline.note_id == operation.note_id
-                    && baseline.notebook_id == base.notebook_id
-                    && baseline.object_id == base.object_id
-            })?;
-            outbound_projection::prepare_move(store, baseline, operation)
-                .err()
-                .map(LocalPendingReason::from)
+            let baseline = original_binding(operation, baselines)?;
+            outbound_projection::prepare_move(store, baseline, operation).map(|_| ())
         }
-        ChangeKind::Recycle => None,
-    }
+        ChangeKind::Recycle => return None,
+    };
+    result.err().map(LocalPendingReason::from)
 }

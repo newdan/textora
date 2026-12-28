@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::engine::Detail;
 use crate::outbox::{
-    ChangeKind, ExpectedReadBack, Observation, Operation, Phase, Reconciliation, RemoteRevision,
-    SubmissionExpectation,
+    ChangeKind, ExpectedReadBack, Observation, Operation, Phase, RemoteRevision,
+    SubmissionExpectation, pending_submission,
 };
 use crate::store::{Error, Source, Store};
 
@@ -94,20 +94,10 @@ impl<'a> CreateReceipt<'a> {
         if !is_plain_create(operation) {
             return None;
         }
-        let (remote, content) = match &operation.phase {
-            Phase::AwaitingReadBack {
-                expected: SubmissionExpectation::ReceiptCreate(content),
-                response,
-            }
-            | Phase::NeedsReconciliation {
-                pending:
-                    Reconciliation::Submission {
-                        expected: SubmissionExpectation::ReceiptCreate(content),
-                        response: Some(response),
-                    },
-                ..
-            } => (response, content),
-            _ => return None,
+        let (SubmissionExpectation::ReceiptCreate(content), Some(remote)) =
+            pending_submission(&operation.phase)?
+        else {
+            return None;
         };
         Some(Self { remote, content })
     }

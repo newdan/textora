@@ -9,7 +9,8 @@ use std::time::Duration;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 
-use super::super::super::{Client, REQUEST_TIMEOUT, Session, is_https_loopback};
+use super::super::super::{Client, LoginOutcome, REQUEST_TIMEOUT, Session, is_https_loopback};
+use crate::store::Source;
 
 #[path = "../../../tests/synology_protocol/tls.rs"]
 mod tls;
@@ -19,6 +20,25 @@ const ASSERTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SID: &str = "fixture-write-session";
 pub(crate) const TOKEN: &str = "fixture-write-csrf";
 
+pub(super) struct WriteFixture {
+    pub(super) endpoint: HttpsFixture,
+    pub(super) session: Session,
+    pub(super) source: Source,
+}
+
+impl WriteFixture {
+    pub(super) fn start(
+        account: &str,
+        respond: impl Fn(Request) -> Reply + Send + 'static,
+    ) -> Self {
+        let endpoint = HttpsFixture::start(respond);
+        let source =
+            Source { id: uuid::Uuid::new_v4(), server: endpoint.url(), account: account.into() };
+        let session = endpoint.login(account);
+        Self { endpoint, session, source }
+    }
+}
+
 pub(crate) struct HttpsFixture {
     address: SocketAddr,
     ca: reqwest::Certificate,
@@ -27,6 +47,15 @@ pub(crate) struct HttpsFixture {
 }
 
 impl HttpsFixture {
+    pub(super) fn login(&self, account: &str) -> Session {
+        let LoginOutcome::Authenticated(session) =
+            self.client().login(account, "fixture password", None).expect("fixture login")
+        else {
+            panic!("fixture login should not require a challenge");
+        };
+        session
+    }
+
     pub(crate) fn start(handle: impl Fn(Request) -> Reply + Send + 'static) -> Self {
         Self::start_with_registry(
             json!({

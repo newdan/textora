@@ -3,8 +3,8 @@
 use uuid::Uuid;
 
 use crate::outbox::{
-    self, ChangeKind, ExpectedReadBack, Observation, Operation, Outbox, Phase, Reconciliation,
-    RemoteRevision,
+    self, ChangeKind, ExpectedReadBack, Observation, Operation, Outbox, Phase, RemoteRevision,
+    SubmissionMode,
 };
 use crate::store::Source;
 
@@ -167,20 +167,8 @@ impl<'queue, 'store> Sender<'queue, 'store> {
             }
             None => None,
         };
-        let attempt = match mode {
-            SubmissionMode::Prepared => {
-                self.queue.begin_submission(source, id, observed_base.as_ref(), expected)?
-            }
-            SubmissionMode::Atomic => {
-                self.queue.begin_atomic_submission(source, id, observed_base.as_ref(), expected)?
-            }
-            SubmissionMode::ReceiptCreate => {
-                self.queue.begin_acknowledged_create(source, id, expected)?
-            }
-            SubmissionMode::ReceiptCreateWithAttachments => {
-                self.queue.begin_acknowledged_multipart_create(source, id, expected)?
-            }
-        };
+        let attempt =
+            self.queue.start_submission(source, id, observed_base.as_ref(), expected, mode)?;
         if attempt.phase == Phase::BaseChanged {
             return Ok(SendOutcome::BaseChanged(attempt));
         }
@@ -279,13 +267,6 @@ fn require_source<T: Transport>(source: &Source, transport: &T) -> Result<(), Er
     Ok(())
 }
 
-enum SubmissionMode {
-    Prepared,
-    Atomic,
-    ReceiptCreate,
-    ReceiptCreateWithAttachments,
-}
-
 fn submission_mode(operation: &Operation, capability: WriteCapability) -> Option<SubmissionMode> {
     let attachments = match (operation.change.kind, capability) {
         (ChangeKind::Create, WriteCapability::AcknowledgedCreate)
@@ -310,20 +291,13 @@ fn submission_mode(operation: &Operation, capability: WriteCapability) -> Option
     let required = operation.change.revision.attachments.len();
     let uploaded = operation.uploaded_attachments.len();
     if uploaded == required {
-        return Some(SubmissionMode::Prepared);
+        return Some(SubmissionMode::Separate);
     }
     (uploaded == 0 && attachments == AttachmentCapability::Atomic).then_some(SubmissionMode::Atomic)
 }
 
 fn lookup(operation: &Operation, capability: WriteCapability) -> Option<Lookup<'_>> {
-    let (expected, receipt) = match &operation.phase {
-        Phase::AwaitingReadBack { expected, response } => (expected, Some(response)),
-        Phase::NeedsReconciliation {
-            pending: Reconciliation::Submission { expected, response },
-            ..
-        } => (expected, response.as_ref()),
-        _ => return None,
-    };
+    let (expected, receipt) = outbox::pending_submission(&operation.phase)?;
     if receipt.is_none() && expected.requires_create_receipt() {
         return None;
     }

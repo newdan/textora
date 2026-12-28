@@ -1,11 +1,9 @@
 use std::io::{self, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use notora_core::Catalog;
 use serde_json::Value;
-use uuid::Uuid;
 
-use crate::engine::{Baseline, PullControl, create_candidate_path};
+use crate::engine::{Baseline, create_candidate_path};
 use crate::outbound_projection::{PreparedSubmission, matches_path_tags};
 use crate::outbox::{
     ChangeKind, ExpectedReadBack, MoveApproval, Observation, Operation, RemoteDisposition,
@@ -13,16 +11,12 @@ use crate::outbox::{
 };
 use crate::send_engine::{Lookup, Submission, Transport, WriteCapability};
 use crate::store::{self, Mapping, Source, Store};
-use crate::synology::write_contract::TAG_FIELD;
+use crate::synology::write_contract::{CandidateRequest, TAG_FIELD};
 use crate::synology::{
-    self, ErrorKind, NoteDetail, NoteDisposition, NotebookAccess, NotebookKind, Session,
-    WriteAttachment,
+    self, ErrorKind, NoteDetail, NoteDisposition, NotebookAccess, NotebookKind, WriteAttachment,
 };
 
-use super::{
-    LocalPendingReason, SharedWriteObserver, WriteGrant, WritePermit, create_checkpoint,
-    move_checkpoint, upload_progress,
-};
+use super::{LocalPendingReason, WriteGrant, create_checkpoint, move_checkpoint, upload_progress};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -41,38 +35,19 @@ pub enum TransportError {
 }
 
 pub(super) struct SessionWriteTransport<'session, 'revision> {
-    session: &'session Session,
-    scope: SessionScope<'session>,
-    control: &'session PullControl,
+    dispatch: &'session super::WriteDispatch<'session>,
+    operation: &'session Operation,
+    grant: Option<&'session WriteGrant>,
     prepared: Option<PreparedWrite<'session, 'revision>>,
-    readback_checkpoint: Option<(&'session Store, Uuid, CheckpointKind)>,
     expected_tags: Option<Vec<String>>,
-    write_permit: Option<WritePermit<'session>>,
-    upload_observer: Option<SharedWriteObserver>,
     unsent_error: Option<TransportError>,
 }
 
 #[derive(Clone, Copy)]
-enum SessionScope<'a> {
-    Write(&'a WriteGrant),
-    ReadBack { source: &'a Source, notebook_id: &'a str },
-}
-
-impl<'a> SessionScope<'a> {
-    fn notebook_id(self) -> &'a str {
-        match self {
-            Self::Write(grant) => &grant.notebook_id,
-            Self::ReadBack { notebook_id, .. } => notebook_id,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 enum CheckpointKind {
-    Create,
-    MultipartCreate,
+    PlainCreate,
     Move,
-    BoundEdit,
+    Repairable,
 }
 
 pub(super) enum WriteTarget<'a> {
@@ -101,144 +76,78 @@ impl WriteTarget<'_> {
     }
 }
 
-enum PreparedWrite<'session, 'revision> {
-    Edit(PreparedEdit<'session, 'revision>),
-    Move {
-        snapshot: Value,
-        submission: PreparedSubmission<'revision>,
-        store: &'session Store,
-        catalog: &'session Catalog,
-        approval: &'session MoveApproval,
-        origin: &'session WriteGrant,
-    },
-    Create {
-        submission: PreparedSubmission<'revision>,
-        files: Vec<WriteAttachment>,
-        path: PathBuf,
-        store: &'session Store,
-        catalog: &'session Catalog,
-        mapping: &'session Mapping,
-    },
+struct PreparedWrite<'session, 'revision> {
+    target: PreparedTarget<'session>,
+    request: CandidateRequest<'revision>,
+    files: Vec<WriteAttachment>,
 }
 
-struct PreparedEdit<'session, 'revision> {
-    snapshot: Value,
-    submission: PreparedSubmission<'revision>,
-    files: Vec<WriteAttachment>,
-    store: &'session Store,
-    catalog: &'session Catalog,
-    baseline: &'session Baseline,
+enum PreparedTarget<'a> {
+    Edit { snapshot: Value, baseline: &'a Baseline },
+    Move { snapshot: Value, approval: &'a MoveApproval, origin: &'a WriteGrant },
+    Create { mapping: &'a Mapping, path: PathBuf },
 }
 
 impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
     pub(super) fn read_only(
-        session: &'session Session,
-        source: &'session Source,
-        notebook_id: &'session str,
-        control: &'session PullControl,
+        dispatch: &'session super::WriteDispatch<'session>,
+        operation: &'session Operation,
+        expected_tags: Option<Vec<String>>,
     ) -> Self {
-        Self::new(session, SessionScope::ReadBack { source, notebook_id }, control)
-    }
-
-    fn new(
-        session: &'session Session,
-        scope: SessionScope<'session>,
-        control: &'session PullControl,
-    ) -> Self {
-        Self {
-            session,
-            scope,
-            control,
-            prepared: None,
-            readback_checkpoint: None,
-            expected_tags: None,
-            write_permit: None,
-            upload_observer: None,
-            unsent_error: None,
-        }
+        Self { dispatch, operation, grant: None, prepared: None, expected_tags, unsent_error: None }
     }
 
     pub(super) fn prepare(
-        dispatch: &super::WriteDispatch<'session>,
+        dispatch: &'session super::WriteDispatch<'session>,
+        operation: &'session Operation,
         grant: &'session WriteGrant,
         target: WriteTarget<'session>,
         submission: PreparedSubmission<'revision>,
-    ) -> Result<Self, store::Error> {
-        let (store, catalog) = (dispatch.store, dispatch.catalog);
-        let mut transport =
-            Self::new(dispatch.session, SessionScope::Write(grant), dispatch.control);
-        transport.expected_tags = submission
-            .request
-            .parameters()
-            .get(TAG_FIELD)
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?;
+    ) -> Result<(Self, ExpectedReadBack), store::Error> {
+        let store = dispatch.job.store;
+        let PreparedSubmission { request, expected, file_digests } = submission;
+        let expected_tags =
+            request.parameters().get(TAG_FIELD).cloned().map(serde_json::from_value).transpose()?;
         let snapshot = |base: &Baseline| -> Result<Value, store::Error> {
             Ok(serde_json::from_slice(&store.object(&base.metadata)?)?)
         };
-        let files = || {
-            submission
-                .file_digests
-                .iter()
-                .map(|digest| stage_file(store, digest))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        transport.prepared = Some(match target {
-            WriteTarget::Edit { baseline, .. } => PreparedWrite::Edit(PreparedEdit {
-                snapshot: snapshot(baseline)?,
-                files: files()?,
-                submission,
-                store,
-                catalog,
-                baseline,
-            }),
-            WriteTarget::Create { mapping, path } => {
-                PreparedWrite::Create { files: files()?, submission, path, store, catalog, mapping }
+        let target = match target {
+            WriteTarget::Edit { baseline, .. } => {
+                PreparedTarget::Edit { snapshot: snapshot(baseline)?, baseline }
             }
-            WriteTarget::Move { baseline, approval, origin } => PreparedWrite::Move {
-                snapshot: snapshot(baseline)?,
-                submission,
-                store,
-                catalog,
-                approval,
-                origin,
-            },
-        });
-        Ok(transport)
-    }
-
-    pub(super) fn with_readback_checkpoint(
-        mut self,
-        store: &'session Store,
-        operation: &Operation,
-    ) -> Self {
-        let kind = match operation.change.kind {
-            ChangeKind::Create if !operation.change.revision.attachments.is_empty() => {
-                CheckpointKind::MultipartCreate
+            WriteTarget::Create { mapping, path } => PreparedTarget::Create { mapping, path },
+            WriteTarget::Move { baseline, approval, origin } => {
+                PreparedTarget::Move { snapshot: snapshot(baseline)?, approval, origin }
             }
-            ChangeKind::Create => CheckpointKind::Create,
-            ChangeKind::Move => CheckpointKind::Move,
-            ChangeKind::Edit | ChangeKind::Rename => CheckpointKind::BoundEdit,
-            _ => return self,
         };
-        self.readback_checkpoint = Some((store, operation.id, kind));
-        self
+        let files = file_digests
+            .into_iter()
+            .map(|digest| stage_file(store, digest))
+            .collect::<Result<_, _>>()?;
+        let transport = Self {
+            grant: Some(grant),
+            prepared: Some(PreparedWrite { target, request, files }),
+            ..Self::read_only(dispatch, operation, expected_tags)
+        };
+        Ok((transport, expected))
     }
 
-    pub(super) fn with_expected_tags(mut self, expected_tags: Option<Vec<String>>) -> Self {
-        self.expected_tags = expected_tags;
-        self
+    fn checkpoint(&self) -> Option<CheckpointKind> {
+        let change = &self.operation.change;
+        match change.kind {
+            ChangeKind::Create if change.revision.attachments.is_empty() => {
+                Some(CheckpointKind::PlainCreate)
+            }
+            ChangeKind::Move => Some(CheckpointKind::Move),
+            ChangeKind::Edit | ChangeKind::Rename | ChangeKind::Create => {
+                Some(CheckpointKind::Repairable)
+            }
+            _ => None,
+        }
     }
 
-    pub(super) fn with_write_permit(mut self, permit: Option<WritePermit<'session>>) -> Self {
-        self.write_permit = permit;
-        self
-    }
-
-    pub(super) fn with_upload_observer(mut self, observe: Option<SharedWriteObserver>) -> Self {
-        self.upload_observer = observe;
-        self
+    fn notebook_id(&self) -> &str {
+        self.grant.map_or(&self.operation.change.notebook_id, |grant| &grant.notebook_id)
     }
 
     pub(super) fn take_unsent_error(&mut self) -> Option<TransportError> {
@@ -250,17 +159,19 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         prepared: &PreparedWrite<'session, 'revision>,
         operation: &Operation,
     ) -> Result<(), TransportError> {
-        let (store, local_path_matches) = match prepared {
-            PreparedWrite::Edit(edit) => {
-                if !super::plain_bound_note(edit.catalog, edit.store, edit.baseline, operation)? {
+        let job = self.dispatch.job;
+        let (store, catalog) = (job.store, job.catalog);
+        let local_path_matches = match &prepared.target {
+            PreparedTarget::Edit { baseline, .. } => {
+                if !super::plain_bound_note(catalog, store, baseline, operation)? {
                     return Err(TransportError::WriteBlocked(LocalPendingReason::LocalNoteChanged));
                 }
-                (edit.store, true)
+                true
             }
-            PreparedWrite::Move { store, catalog, approval, .. } => {
-                (*store, super::plain_move_note(catalog, store, operation.note_id, approval)?)
+            PreparedTarget::Move { approval, .. } => {
+                super::plain_move_note(catalog, store, operation.note_id, approval)?
             }
-            PreparedWrite::Create { files, path, store, catalog, mapping, .. } => {
+            PreparedTarget::Create { path, mapping } => {
                 self.check_write_permissions(
                     &mapping.notebook_id,
                     None,
@@ -274,21 +185,21 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
                     mapping,
                 )
                 .map_err(io::Error::other)?;
-                (
-                    *store,
-                    current.is_some_and(|path_now| {
-                        files.is_empty() || path_now.parent() == path.parent()
-                    }),
-                )
+                current.is_some_and(|path_now| {
+                    prepared.files.is_empty() || path_now.parent() == path.parent()
+                })
             }
         };
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Err(TransportError::Paused);
         }
         if !local_path_matches {
             return Err(TransportError::WriteBlocked(LocalPendingReason::NotReady));
         }
-        if self.write_permit.is_none_or(|permit| !permit.authorize_submission(store, self.source()))
+        if self
+            .dispatch
+            .write_permit
+            .is_none_or(|permit| !permit.authorize_submission(store, self.source()))
         {
             return Err(TransportError::WriteBlocked(LocalPendingReason::DeviceReviewRequired));
         }
@@ -304,7 +215,7 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         if notebook_id != allowed_notebook {
             return Ok(None);
         }
-        match self.session.note(object_id, notebook_id) {
+        match self.dispatch.job.session.note(object_id, notebook_id) {
             Ok(note) if note.summary.disposition == NoteDisposition::Active => Ok(Some(note)),
             Ok(_) => Ok(None),
             Err(error) if error.kind() == ErrorKind::RemoteChanged => Ok(None),
@@ -318,8 +229,8 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         additional_notebook: Option<&str>,
         denied_reason: LocalPendingReason,
     ) -> Result<(), TransportError> {
-        let notebooks = self.session.notebooks()?;
-        if self.control.is_paused() {
+        let notebooks = self.dispatch.job.session.notebooks()?;
+        if self.dispatch.job.control.is_paused() {
             return Err(TransportError::Paused);
         }
         let writable = |notebook_id: &str| {
@@ -339,30 +250,26 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         &self,
         note: &NoteDetail,
     ) -> Result<Option<Vec<UploadedAttachment>>, TransportError> {
-        let mut repair = match self.readback_checkpoint {
-            Some((store, id, CheckpointKind::BoundEdit | CheckpointKind::MultipartCreate)) => {
-                Some((
-                    store,
-                    move_checkpoint::missing_submission_originals(
-                        store,
-                        self.source(),
-                        id,
-                        &revision(note),
-                    )?,
-                ))
-            }
-            _ => None,
+        let store = self.dispatch.job.store;
+        let mut missing = if matches!(self.checkpoint(), Some(CheckpointKind::Repairable)) {
+            move_checkpoint::missing_submission_originals(
+                store,
+                self.source(),
+                self.operation.id,
+                &revision(note),
+            )?
+        } else {
+            Default::default()
         };
         let mut attachments = Vec::with_capacity(note.attachments.len());
         for file in &note.attachments {
-            if self.control.is_paused() {
+            if self.dispatch.job.control.is_paused() {
                 return Ok(None);
             }
-            let transfer = if let Some((store, missing)) = &mut repair
-                && !missing.is_empty()
-            {
+            let transfer = if !missing.is_empty() {
                 let mut staged = store.stage_object()?;
-                let transfer = self.session.download_attachment(note, file, &mut staged)?;
+                let transfer =
+                    self.dispatch.job.session.download_attachment(note, file, &mut staged)?;
                 // Only restore an immutable object with a digest from the durable submission.
                 if missing.remove(&transfer.digest) {
                     let (digest, _) = store.commit_object(staged)?;
@@ -372,7 +279,7 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
                 }
                 transfer
             } else {
-                self.session.download_attachment(note, file, &mut io::sink())?
+                self.dispatch.job.session.download_attachment(note, file, &mut io::sink())?
             };
             attachments.push(UploadedAttachment {
                 file_id: file.file_id.clone(),
@@ -382,31 +289,17 @@ impl<'session, 'revision> SessionWriteTransport<'session, 'revision> {
         }
         Ok(Some(attachments))
     }
-
-    fn track_files(
-        &mut self,
-        files: Vec<WriteAttachment>,
-        operation: &Operation,
-    ) -> Vec<WriteAttachment> {
-        match self.upload_observer.take() {
-            Some(observe) => upload_progress::track(files, operation, observe),
-            None => files,
-        }
-    }
 }
 
 impl Transport for SessionWriteTransport<'_, '_> {
     type Failure = TransportError;
 
     fn source(&self) -> &Source {
-        match self.scope {
-            SessionScope::Write(grant) => &grant.source,
-            SessionScope::ReadBack { source, .. } => source,
-        }
+        self.grant.map_or(self.dispatch.job.source, |grant| &grant.source)
     }
 
     fn capability(&self, operation: &Operation) -> WriteCapability {
-        let SessionScope::Write(grant) = self.scope else {
+        let Some(grant) = self.grant else {
             return WriteCapability::Unavailable;
         };
         if operation.change.notebook_id != grant.notebook_id {
@@ -435,18 +328,19 @@ impl Transport for SessionWriteTransport<'_, '_> {
         &mut self,
         baseline: &RemoteRevision,
     ) -> Result<Option<RemoteRevision>, Self::Failure> {
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Err(TransportError::Paused);
         }
-        let (notebook_id, snapshot, move_destination) = match self.prepared.as_ref() {
-            Some(PreparedWrite::Edit(edit)) => (self.scope.notebook_id(), &edit.snapshot, None),
-            Some(PreparedWrite::Move { origin, snapshot, approval, .. }) => (
-                origin.notebook_id.as_str(),
-                snapshot,
-                Some(approval.destination.notebook_id.as_str()),
-            ),
-            _ => return Err(TransportError::NoPreparedWrite),
-        };
+        let (notebook_id, snapshot, move_destination) =
+            match self.prepared.as_ref().map(|write| &write.target) {
+                Some(PreparedTarget::Edit { snapshot, .. }) => (self.notebook_id(), snapshot, None),
+                Some(PreparedTarget::Move { origin, snapshot, approval, .. }) => (
+                    origin.notebook_id.as_str(),
+                    snapshot,
+                    Some(approval.destination.notebook_id.as_str()),
+                ),
+                _ => return Err(TransportError::NoPreparedWrite),
+            };
         let current =
             match self.active_detail(notebook_id, &baseline.object_id, &baseline.notebook_id) {
                 Err(TransportError::Session(error))
@@ -462,7 +356,7 @@ impl Transport for SessionWriteTransport<'_, '_> {
                 }
                 result => result?,
             };
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Err(TransportError::Paused);
         }
         let Some(current) = current else { return Ok(None) };
@@ -484,11 +378,10 @@ impl Transport for SessionWriteTransport<'_, '_> {
     }
 
     fn submit(&mut self, operation: &Operation) -> Result<Submission, Self::Failure> {
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Ok(Submission::NotSent);
         }
-        let (SessionScope::Write(grant), Some(prepared)) = (self.scope, self.prepared.take())
-        else {
+        let (Some(grant), Some(prepared)) = (self.grant, self.prepared.take()) else {
             self.unsent_error = Some(TransportError::NoPreparedWrite);
             return Ok(Submission::NotSent);
         };
@@ -496,48 +389,42 @@ impl Transport for SessionWriteTransport<'_, '_> {
             self.unsent_error = Some(error);
             return Ok(Submission::NotSent);
         }
-        let edit = match prepared {
-            PreparedWrite::Edit(edit) => edit,
-            PreparedWrite::Move { submission, approval, origin, .. } => {
-                let sent = self.session.submit_conditional_move_with_gate(
+        let PreparedWrite { target, request, mut files } = prepared;
+        let job = self.dispatch.job;
+        if let Some(observe) = job.observe.upload_observer() {
+            files = upload_progress::track(files, operation, observe);
+        }
+        let gate = || !job.control.is_paused();
+        let sent = match target {
+            PreparedTarget::Move { approval, origin, .. } => {
+                let sent = job.session.submit_conditional_move_with_gate(
                     (origin, &approval.origin.notebook_id),
                     (grant, &approval.destination.notebook_id),
                     self.source(),
-                    &submission.request,
-                    || !self.control.is_paused(),
+                    &request,
+                    gate,
                 )?;
                 return Ok(if sent { Submission::Acknowledged } else { Submission::NotSent });
             }
-            PreparedWrite::Create { submission, files, mapping, .. } => {
-                if files.is_empty() {
-                    return Ok(self.session.submit_create_with_gate(
-                        grant,
-                        self.source(),
-                        &mapping.notebook_id,
-                        &submission.request,
-                        || !self.control.is_paused(),
-                    )?);
-                }
-                let files = self.track_files(files, operation);
-                return Ok(self.session.submit_multipart_create_with_gate(
+            PreparedTarget::Create { mapping, .. } => {
+                return Ok(job.session.submit_create_with_gate(
                     grant,
                     self.source(),
                     &mapping.notebook_id,
-                    &submission.request,
+                    &request,
                     files,
-                    || !self.control.is_paused(),
+                    gate,
                 )?);
             }
+            PreparedTarget::Edit { .. } => job.session.submit_conditional_edit_with_gate(
+                grant,
+                self.source(),
+                &operation.change.notebook_id,
+                &request,
+                files,
+                gate,
+            ),
         };
-        let files = self.track_files(edit.files, operation);
-        let sent = self.session.submit_conditional_edit_with_gate(
-            grant,
-            self.source(),
-            &operation.change.notebook_id,
-            &edit.submission.request,
-            files,
-            || !self.control.is_paused(),
-        );
         match sent {
             Ok(true) => Ok(Submission::Acknowledged),
             Ok(false) => Ok(Submission::NotSent),
@@ -552,35 +439,26 @@ impl Transport for SessionWriteTransport<'_, '_> {
     }
 
     fn read_back(&mut self, lookup: Lookup<'_>) -> Result<Option<Observation>, Self::Failure> {
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Ok(None);
         }
         let Lookup::Object { notebook_id, object_id } = lookup else { return Ok(None) };
-        let allowed_notebook = self.scope.notebook_id();
+        let allowed_notebook = self.notebook_id();
         if notebook_id != allowed_notebook {
             return Ok(None);
         }
-        if let Some((store, id, kind)) = self.readback_checkpoint {
-            let cached = match kind {
-                CheckpointKind::Create => create_checkpoint::pending_observation(
-                    store,
-                    self.source(),
-                    id,
-                    notebook_id,
-                    object_id,
-                )?,
-                CheckpointKind::Move
-                | CheckpointKind::BoundEdit
-                | CheckpointKind::MultipartCreate => move_checkpoint::pending_observation(
-                    store,
-                    self.source(),
-                    id,
-                    notebook_id,
-                    object_id,
-                )?,
+        let store = self.dispatch.job.store;
+        let id = self.operation.id;
+        let checkpoint = self.checkpoint();
+        if let Some(kind) = checkpoint {
+            let load = match kind {
+                CheckpointKind::PlainCreate => create_checkpoint::pending_observation,
+                CheckpointKind::Move | CheckpointKind::Repairable => {
+                    move_checkpoint::pending_observation
+                }
             };
-            if cached.is_some() {
-                return Ok(cached);
+            if let Some(cached) = load(store, self.source(), id, notebook_id, object_id)? {
+                return Ok(Some(cached));
             }
         }
         let Some(note) = self.active_detail(allowed_notebook, object_id, notebook_id)? else {
@@ -591,10 +469,10 @@ impl Transport for SessionWriteTransport<'_, '_> {
         }
         let attachment_names = synology::read_attachment_names(&note.raw)?;
         let Some(attachments) = self.download_readback_files(&note)? else { return Ok(None) };
-        if self.control.is_paused() {
+        if self.dispatch.job.control.is_paused() {
             return Ok(None);
         }
-        self.session.confirm_detail(&note)?;
+        self.dispatch.job.session.confirm_detail(&note)?;
         let observation = Observation {
             remote: revision(&note),
             content: ExpectedReadBack {
@@ -607,28 +485,17 @@ impl Transport for SessionWriteTransport<'_, '_> {
             located_by_operation: None,
             attachment_names,
         };
-        if let Some((store, id, kind)) = self.readback_checkpoint {
-            match kind {
-                CheckpointKind::Create if observation.content.attachments.is_empty() => {
-                    create_checkpoint::persist_verified(
-                        store,
-                        self.source(),
-                        id,
-                        &note.raw,
-                        &observation,
-                    )?;
+        if let Some(kind) = checkpoint {
+            let persist = match kind {
+                CheckpointKind::PlainCreate if observation.content.attachments.is_empty() => {
+                    create_checkpoint::persist_verified
                 }
-                CheckpointKind::Move
-                | CheckpointKind::BoundEdit
-                | CheckpointKind::MultipartCreate => move_checkpoint::persist_verified(
-                    store,
-                    self.source(),
-                    id,
-                    &note.raw,
-                    &observation,
-                )?,
-                CheckpointKind::Create => {}
-            }
+                CheckpointKind::PlainCreate => return Ok(Some(observation)),
+                CheckpointKind::Move | CheckpointKind::Repairable => {
+                    move_checkpoint::persist_verified
+                }
+            };
+            persist(store, self.source(), id, &note.raw, &observation)?;
         }
         Ok(Some(observation))
     }

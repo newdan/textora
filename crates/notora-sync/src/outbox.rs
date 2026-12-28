@@ -12,7 +12,7 @@ pub(crate) use matching_pull::{
 pub use recycle_batch::RecycleApproval;
 pub(crate) use recycle_batch::RecycleQueueEntry;
 pub(crate) use transition::{
-    matches_atomic_readback, matches_named_atomic_readback, pending_submission,
+    SubmissionMode, matches_atomic_readback, matches_named_atomic_readback, pending_submission,
     verifies_pending_atomic_readback,
 };
 
@@ -250,6 +250,23 @@ pub struct Operation {
 }
 
 impl Operation {
+    fn queued(id: Uuid, note_id: NoteId, change: Change, reviewed_epoch: Option<Uuid>) -> Self {
+        Self {
+            id,
+            note_id,
+            change,
+            phase: Phase::Queued,
+            uploaded_attachments: Vec::new(),
+            confirmed_atomic_uploads: Vec::new(),
+            create_directory: None,
+            edit_path: None,
+            move_approval: None,
+            recycle_approval: None,
+            reviewed_epoch,
+            modified_seconds: None,
+        }
+    }
+
     /// A queued creation can use only the notebook and directory recorded during approval.
     pub fn matches_create_mapping(&self, mapping: &Mapping) -> bool {
         self.change.kind == ChangeKind::Create
@@ -263,13 +280,18 @@ impl Operation {
             return None;
         }
         match &self.phase {
-            Phase::AwaitingReadBack { response, .. }
-            | Phase::NeedsReconciliation {
-                pending: Reconciliation::Submission { response: Some(response), .. },
-                ..
-            }
-            | Phase::Confirmed { remote: response, .. } => Some(response),
-            _ => None,
+            Phase::Confirmed { remote, .. } => Some(remote),
+            phase => pending_submission(phase)?.1,
+        }
+    }
+
+    /// Pull must also recognize writes interrupted before the sender recorded a response.
+    pub(crate) fn in_flight_submission(
+        &self,
+    ) -> Option<(&SubmissionExpectation, Option<&RemoteRevision>)> {
+        match &self.phase {
+            Phase::Submitting { expected } => Some((expected, None)),
+            phase => pending_submission(phase),
         }
     }
 
@@ -324,7 +346,7 @@ impl Operation {
         self.is_unsent() && epoch.is_some_and(|epoch| !self.can_submit_in_epoch(epoch))
     }
 
-    fn is_unsent(&self) -> bool {
+    pub(crate) fn is_unsent(&self) -> bool {
         matches!(self.phase, Phase::Queued | Phase::Preparing)
     }
 }
@@ -449,19 +471,10 @@ impl<'a> Outbox<'a> {
             Some(latest) if latest.change == change => return Ok(latest),
             _ => None,
         };
+        let id = replacing.unwrap_or_else(Uuid::new_v4);
         let operation = Operation {
-            id: replacing.unwrap_or_else(Uuid::new_v4),
-            note_id,
-            change,
-            phase: Phase::Queued,
-            uploaded_attachments: Vec::new(),
-            confirmed_atomic_uploads: Vec::new(),
-            create_directory: None,
-            edit_path: None,
             move_approval: Some(approval),
-            recycle_approval: None,
-            reviewed_epoch,
-            modified_seconds: None,
+            ..Operation::queued(id, note_id, change, reviewed_epoch)
         };
         archive_move_predecessors(&journal, &operation)?;
         if replacing.is_some() {
@@ -580,18 +593,10 @@ impl<'a> Outbox<'a> {
             }
         }
         let operation = Operation {
-            id: Uuid::new_v4(),
-            note_id,
-            change,
-            phase: Phase::Queued,
-            uploaded_attachments: vec![],
-            confirmed_atomic_uploads: Vec::new(),
             create_directory,
             edit_path,
-            move_approval: None,
-            recycle_approval: None,
-            reviewed_epoch,
             modified_seconds,
+            ..Operation::queued(Uuid::new_v4(), note_id, change, reviewed_epoch)
         };
         journal.insert(&operation)?;
         journal.commit()?;
@@ -628,28 +633,19 @@ impl<'a> Outbox<'a> {
             return Ok(());
         }
         let revision = &creation.change.revision;
-        let edit = Operation {
-            id: Uuid::new_v4(),
-            note_id: creation.note_id,
-            change: Change {
-                kind: ChangeKind::Edit,
-                notebook_id: remote.notebook_id.clone(),
-                base: Some(remote.clone()),
-                revision: SavedRevision {
-                    title: revision.title.clone(),
-                    markdown_digest: revision.markdown_digest.clone(),
-                    attachments: Vec::new(),
-                },
+        let change = Change {
+            kind: ChangeKind::Edit,
+            notebook_id: remote.notebook_id.clone(),
+            base: Some(remote.clone()),
+            revision: SavedRevision {
+                title: revision.title.clone(),
+                markdown_digest: revision.markdown_digest.clone(),
+                attachments: Vec::new(),
             },
-            phase: Phase::Queued,
-            uploaded_attachments: Vec::new(),
-            confirmed_atomic_uploads: Vec::new(),
-            create_directory: None,
-            edit_path: None,
-            move_approval: None,
-            recycle_approval: None,
-            reviewed_epoch: creation.reviewed_epoch,
+        };
+        let edit = Operation {
             modified_seconds: creation.modified_seconds,
+            ..Operation::queued(Uuid::new_v4(), creation.note_id, change, creation.reviewed_epoch)
         };
         Journal::insert_in(transaction, &source_id, &edit)
     }
@@ -749,7 +745,7 @@ impl<'a> Outbox<'a> {
         }
         if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename)
             || operation.change.base.as_ref() != Some(expected)
-            || !matches!(operation.phase, Phase::Queued | Phase::Preparing)
+            || !operation.is_unsent()
             || !operation.uploaded_attachments.is_empty()
         {
             return Ok(None);
@@ -811,14 +807,7 @@ impl<'a> Outbox<'a> {
         observed_base: Option<&RemoteRevision>,
         expected: ExpectedReadBack,
     ) -> Result<Operation, Error> {
-        self.change_operation(source, id, SourceScope::Active, |operation| {
-            transition::begin_submission(
-                operation,
-                observed_base,
-                expected,
-                transition::SubmissionMode::Separate,
-            )
-        })
+        self.start_submission(source, id, observed_base, expected, SubmissionMode::Separate)
     }
 
     /// Persists a create whose server-assigned identity must come from an acknowledged receipt.
@@ -828,14 +817,7 @@ impl<'a> Outbox<'a> {
         id: Uuid,
         expected: ExpectedReadBack,
     ) -> Result<Operation, Error> {
-        self.change_operation(source, id, SourceScope::Active, |operation| {
-            transition::begin_submission(
-                operation,
-                None,
-                expected,
-                transition::SubmissionMode::ReceiptCreate,
-            )
-        })
+        self.start_submission(source, id, None, expected, SubmissionMode::ReceiptCreate)
     }
 
     /// Persists one body-and-attachment submission whose identity must come from its create receipt.
@@ -845,14 +827,13 @@ impl<'a> Outbox<'a> {
         id: Uuid,
         expected: ExpectedReadBack,
     ) -> Result<Operation, Error> {
-        self.change_operation(source, id, SourceScope::Active, |operation| {
-            transition::begin_submission(
-                operation,
-                None,
-                expected,
-                transition::SubmissionMode::ReceiptCreateWithAttachments,
-            )
-        })
+        self.start_submission(
+            source,
+            id,
+            None,
+            expected,
+            SubmissionMode::ReceiptCreateWithAttachments,
+        )
     }
 
     /// Persists a submission that carries new attachments alongside the body.
@@ -864,13 +845,19 @@ impl<'a> Outbox<'a> {
         observed_base: Option<&RemoteRevision>,
         retained: ExpectedReadBack,
     ) -> Result<Operation, Error> {
+        self.start_submission(source, id, observed_base, retained, SubmissionMode::Atomic)
+    }
+
+    pub(crate) fn start_submission(
+        &self,
+        source: &Source,
+        id: Uuid,
+        observed_base: Option<&RemoteRevision>,
+        expected: ExpectedReadBack,
+        mode: SubmissionMode,
+    ) -> Result<Operation, Error> {
         self.change_operation(source, id, SourceScope::Active, |operation| {
-            transition::begin_submission(
-                operation,
-                observed_base,
-                retained,
-                transition::SubmissionMode::Atomic,
-            )
+            transition::begin_submission(operation, observed_base, expected, mode)
         })
     }
 
@@ -959,14 +946,9 @@ impl<'a> Outbox<'a> {
     ) -> Result<Operation, Error> {
         let journal = Journal::begin(self.store, source, SourceScope::Known)?;
         let mut operation = journal.load(id)?;
-        let create_expected = match &operation.phase {
-            Phase::AwaitingReadBack { expected, .. }
-            | Phase::NeedsReconciliation {
-                pending: Reconciliation::Submission { expected, .. },
-                ..
-            } if operation.change.kind == ChangeKind::Create => Some(expected.clone()),
-            _ => None,
-        };
+        let create_expected = pending_submission(&operation.phase)
+            .filter(|_| operation.change.kind == ChangeKind::Create)
+            .map(|(expected, _)| expected.clone());
         transition::confirm(&mut operation, observation)?;
         if let Phase::Confirmed { remote, .. } = &operation.phase
             && let Some(expected) = create_expected

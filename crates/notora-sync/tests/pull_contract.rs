@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use notora_core::{Catalog, Workspace};
 use notora_sync::engine::{
-    Attachment, Baseline, ConflictRemoteState, Detail, Disposition, ItemState, Listing, NoteStage,
-    Progress, PullControl, PullJob, Reader, Resource, pull,
+    Attachment, Baseline, ConflictRemoteState, ConflictResolutionJob, Detail, Disposition,
+    ItemState, Listing, NoteStage, Progress, PullControl, PullJob, Reader, Report, Resource, pull,
 };
 use notora_sync::store::{Mapping, Source, Store};
 
@@ -44,6 +44,16 @@ impl Reader for FixtureReader {
 }
 
 impl FixtureReader {
+    fn new(title: &str, body: &str) -> Self {
+        Self {
+            version: Cell::new(1),
+            detail_requests: Cell::new(0),
+            title: RefCell::new(title.to_owned()),
+            body: RefCell::new(body.to_owned()),
+            disposition: Cell::new(Disposition::Active),
+        }
+    }
+
     fn listing(&self) -> Listing {
         Listing {
             object_id: "note-1".to_owned(),
@@ -83,36 +93,21 @@ fn a_removed_note_conflict_never_reads_a_different_note_at_its_former_path() {
     use notora_core::{
         move_to_trash, permanently_delete_trashed_note, restore_from_trash_with_renamed_path,
     };
-    use notora_sync::engine::{ConflictResolution, ConflictResolutionJob};
+    use notora_sync::engine::ConflictResolution;
 
-    let directory = tempfile::tempdir().expect("创建测试工作区");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("打开笔记目录");
-    let store = Store::open(&workspace).expect("打开同步库");
-    let source = store.select_source("https://nas.example", "reader").expect("登记合成来源");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        title: RefCell::new("纪要".into()),
-        body: RefCell::new("<p>原正文</p>".into()),
-        disposition: Cell::new(Disposition::Active),
-    };
-    let mapping = Mapping { notebook_id: reader.listing().notebook_id, directory: "会议".into() };
-    store.save_mapping(&source, &mapping).expect("登记初始映射");
-    let control = PullControl::default();
-    let run = || {
-        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {}).expect("执行拉取")
-    };
+    let fixture = PullFixture::mapped("reader", "会议");
+    let PullFixture { workspace, catalog, store, source, .. } = &fixture;
+    let reader = FixtureReader::new("纪要", "<p>原正文</p>");
+    let run = || fixture.pull(&reader);
     assert_eq!(run().items[0].state, ItemState::Applied);
-    let original = store.baselines(&source).expect("读取共同基线").remove(0);
+    let original = store.baselines(source).expect("读取共同基线").remove(0);
     let former_path = workspace.root().join(&original.relative_path);
     let original_edit = "移入回收站前保存的本机正文\n";
     fs::write(&former_path, original_edit).expect("编辑原笔记");
-    let trashed = move_to_trash(&workspace, &catalog, original.note_id).expect("本机回收原笔记");
+    let trashed = move_to_trash(workspace, catalog, original.note_id).expect("本机回收原笔记");
     let replacement = "另一篇笔记的独立正文\n";
     fs::write(&former_path, replacement).expect("旧路径被另一篇笔记使用");
-    scan_workspace(&workspace, &catalog).expect("索引另一篇笔记");
+    scan_workspace(workspace, catalog).expect("索引另一篇笔记");
     let other_note = catalog.active_notes().expect("读取当前活动笔记").remove(0);
     assert_eq!(other_note.relative_path, original.relative_path);
     assert_ne!(other_note.note_id, original.note_id);
@@ -120,18 +115,11 @@ fn a_removed_note_conflict_never_reads_a_different_note_at_its_former_path() {
     let pull_conflict = || {
         assert_eq!(run().items[0].state, ItemState::Conflict);
         store
-            .conflict_snapshot(&source, &original.object_id)
+            .conflict_snapshot(source, &original.object_id)
             .expect("读取冲突快照")
             .expect("保留本机删除与远端修改的冲突")
     };
-    let resolve = ConflictResolutionJob {
-        workspace: &workspace,
-        catalog: &catalog,
-        store: &store,
-        source: &source,
-        reader: &reader,
-        control: &control,
-    };
+    let resolve = fixture.resolution(&reader);
     for version in [2, 3] {
         reader.version.set(version);
         reader.body.replace(format!("<p>远端第 {version} 版正文</p>"));
@@ -148,9 +136,9 @@ fn a_removed_note_conflict_never_reads_a_different_note_at_its_former_path() {
     let trash_path = workspace.root().join(trashed.trash_relative_path);
     assert_eq!(fs::read_to_string(trash_path).expect("已回收正文仍可读取"), original_edit);
     assert_eq!(fs::read_to_string(&former_path).expect("另一篇笔记未被改动"), replacement);
-    assert_eq!(store.baselines(&source).expect("共同基线仍保留"), std::slice::from_ref(&original));
+    assert_eq!(store.baselines(source).expect("共同基线仍保留"), std::slice::from_ref(&original));
 
-    restore_from_trash_with_renamed_path(&workspace, &catalog, original.note_id)
+    restore_from_trash_with_renamed_path(workspace, catalog, original.note_id)
         .expect("从回收站恢复原笔记到不同路径");
     let restored = pull_conflict();
     let restored_path =
@@ -159,11 +147,11 @@ fn a_removed_note_conflict_never_reads_a_different_note_at_its_former_path() {
     assert_eq!(restored.local.expect("恢复后可读取原 note_id 的正文").markdown, original_edit);
     assert_eq!(fs::read_to_string(&former_path).expect("另一篇笔记仍在原路径"), replacement);
 
-    move_to_trash(&workspace, &catalog, original.note_id).expect("再次回收原笔记");
-    permanently_delete_trashed_note(&workspace, &catalog, original.note_id)
+    move_to_trash(workspace, catalog, original.note_id).expect("再次回收原笔记");
+    permanently_delete_trashed_note(workspace, catalog, original.note_id)
         .expect("永久删除原笔记及其回收记录");
     fs::write(&restored_path, replacement).expect("另一篇笔记复用冲突所指向的恢复路径");
-    scan_workspace(&workspace, &catalog).expect("索引占用恢复路径的笔记");
+    scan_workspace(workspace, catalog).expect("索引占用恢复路径的笔记");
     reader.version.set(4);
     reader.body.replace("<p>永久删除之后的远端版本</p>".into());
     let after_deletion = pull_conflict();
@@ -182,27 +170,13 @@ fn a_removed_note_conflict_never_reads_a_different_note_at_its_former_path() {
 fn assert_pull_preserves_note_outside_mapping(change: ScopeChange) {
     use notora_core::note_command::{MoveNoteRequest, NoteCommand, execute_note_command};
 
-    let directory = tempfile::tempdir().expect("创建测试工作区");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开测试工作区");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("打开笔记目录");
-    let store = Store::open(&workspace).expect("打开同步库");
-    let source = store.select_source("https://nas.example", "reader").expect("使用合成来源");
-    let original_mapping = Mapping { notebook_id: "notebook-1".into(), directory: "会议".into() };
-    store.save_mapping(&source, &original_mapping).expect("登记初始映射");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        body: RefCell::new("<p>原正文</p>".into()),
-        title: RefCell::new("纪要".into()),
-        disposition: Cell::new(Disposition::Active),
-    };
-    let control = PullControl::default();
-    let run = || {
-        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {}).expect("执行拉取")
-    };
+    let fixture = PullFixture::open("https://nas.example", "reader");
+    let original_mapping = fixture.map("notebook-1", "会议");
+    let PullFixture { workspace, catalog, store, source, control, .. } = &fixture;
+    let reader = FixtureReader::new("纪要", "<p>原正文</p>");
+    let run = || fixture.pull(&reader);
     assert_eq!(run().items[0].state, ItemState::Applied);
-    let original = store.baselines(&source).expect("读取共同基线").remove(0);
+    let original = store.baselines(source).expect("读取共同基线").remove(0);
     reader.version.set(2);
     reader.body.replace("<p>远端新版</p>".into());
     if !matches!(change, ScopeChange::RemapBeforeDownload) {
@@ -215,8 +189,8 @@ fn assert_pull_preserves_note_outside_mapping(change: ScopeChange) {
         ScopeChange::MoveAfterStaging => {
             fs::create_dir(workspace.root().join("归档")).expect("创建映射外目录");
             execute_note_command(
-                &workspace,
-                &catalog,
+                workspace,
+                catalog,
                 NoteCommand::Move(MoveNoteRequest {
                     note_id: original.note_id,
                     target_directory: "归档".into(),
@@ -228,7 +202,7 @@ fn assert_pull_preserves_note_outside_mapping(change: ScopeChange) {
         }
         ScopeChange::RemapAfterStaging | ScopeChange::RemapBeforeDownload => {
             let remapped = Mapping { directory: "新会议".into(), ..original_mapping };
-            store.save_mapping(&source, &remapped).expect("将映射改到新目录");
+            store.save_mapping(source, &remapped).expect("将映射改到新目录");
             original.relative_path.clone()
         }
     };
@@ -245,8 +219,8 @@ fn assert_pull_preserves_note_outside_mapping(change: ScopeChange) {
     }
     assert_eq!(run().items[0].state, ItemState::Conflict);
     assert_eq!(fs::read(outside).expect("读取未被覆盖的正文"), original_bytes);
-    assert_eq!(store.baselines(&source).expect("保留共同基线"), std::slice::from_ref(&original));
-    let conflict = store.conflicts(&source).expect("保留远端新版").remove(0);
+    assert_eq!(store.baselines(source).expect("保留共同基线"), std::slice::from_ref(&original));
+    let conflict = store.conflicts(source).expect("保留远端新版").remove(0);
     assert_eq!(
         store
             .object(conflict.local.as_deref().expect("归档移动后的本机原文"))
@@ -429,7 +403,7 @@ impl StoragePressureReader {
     }
 }
 
-struct AttachmentFixture {
+struct PullFixture {
     workspace: Workspace,
     catalog: Catalog,
     store: Store,
@@ -438,43 +412,55 @@ struct AttachmentFixture {
     _directory: tempfile::TempDir,
 }
 
-impl AttachmentFixture {
-    fn new() -> Self {
+impl PullFixture {
+    fn open(endpoint: &str, account: &str) -> Self {
         let directory = tempfile::tempdir().expect("创建临时工作区");
         let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
         let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
             .expect("打开笔记目录");
         let store = Store::open(&workspace).expect("打开同步库");
-        let source = store.select_source("https://nas.example", "tester").expect("设置测试来源");
-        store
-            .save_mapping(
-                &source,
-                &Mapping { notebook_id: "book".into(), directory: "会议".into() },
-            )
-            .expect("建立测试映射");
-        let control = PullControl::default();
-
-        Self { workspace, catalog, store, source, control, _directory: directory }
-    }
-
-    fn job<'a>(&'a self, reader: &'a StoragePressureReader) -> PullJob<'a, StoragePressureReader> {
-        let Self { workspace, catalog, store, source, control, .. } = self;
-        PullJob { workspace, catalog, store, source, reader, control }
-    }
-
-    fn resolution<'a>(
-        &'a self,
-        reader: &'a StoragePressureReader,
-    ) -> notora_sync::engine::ConflictResolutionJob<'a, StoragePressureReader> {
-        let Self { workspace, catalog, store, source, control, .. } = self;
-        notora_sync::engine::ConflictResolutionJob {
+        let source = store.select_source(endpoint, account).expect("选择测试来源");
+        Self {
             workspace,
             catalog,
             store,
             source,
-            reader,
-            control,
+            control: PullControl::default(),
+            _directory: directory,
         }
+    }
+
+    fn map(&self, notebook_id: &str, directory: &str) -> Mapping {
+        let mapping = Mapping { notebook_id: notebook_id.into(), directory: directory.into() };
+        self.store.save_mapping(&self.source, &mapping).expect("保存测试映射");
+        mapping
+    }
+
+    fn mapped(account: &str, directory: &str) -> Self {
+        let fixture = Self::open("https://nas.example", account);
+        fixture.map("notebook-1", directory);
+        fixture
+    }
+
+    fn with_attachments() -> Self {
+        let fixture = Self::open("https://nas.example", "tester");
+        fixture.map("book", "会议");
+        fixture
+    }
+
+    fn pull(&self, reader: &impl Reader) -> Report {
+        let Self { workspace, catalog, store, source, control, .. } = self;
+        pull(workspace, catalog, store, source, reader, control, |_| {}).expect("执行拉取")
+    }
+
+    fn job<'a, R: Reader>(&'a self, reader: &'a R) -> PullJob<'a, R> {
+        let Self { workspace, catalog, store, source, control, .. } = self;
+        PullJob { workspace, catalog, store, source, reader, control }
+    }
+
+    fn resolution<'a, R: Reader>(&'a self, reader: &'a R) -> ConflictResolutionJob<'a, R> {
+        let Self { workspace, catalog, store, source, control, .. } = self;
+        ConflictResolutionJob { workspace, catalog, store, source, reader, control }
     }
 
     fn pull_note(&self, reader: &StoragePressureReader) -> ItemState {
@@ -490,8 +476,8 @@ impl AttachmentFixture {
 
 #[test]
 fn full_attachment_staging_keeps_the_old_revision_and_retries_only_that_note() {
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, catalog, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, catalog, store, source, .. } = &fixture;
 
     let first = StoragePressureReader::new(StoragePressureRevision::Original);
     let mut note_progress = Vec::new();
@@ -558,8 +544,8 @@ fn full_attachment_staging_keeps_the_old_revision_and_retries_only_that_note() {
 
 #[test]
 fn retrying_a_missing_attachment_keeps_a_local_only_body_edit() {
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, store, source, .. } = &fixture;
     let reader = StoragePressureReader::new(StoragePressureRevision::Original);
     let job = fixture.job(&reader);
     job.run(|_| {}).expect("导入含附件的笔记");
@@ -623,8 +609,8 @@ fn changing_only_remote_timestamps_preserves_local_edits_and_refreshes_metadata(
             self.0.download(note, attachment, output)
         }
     }
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, catalog, store, source, control, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, catalog, store, source, control, .. } = &fixture;
     let original = StoragePressureReader::new(StoragePressureRevision::Original);
     assert_eq!(fixture.pull_note(&original), ItemState::Applied);
     let baseline = || store.baselines(source).expect("读取共同基线").remove(0);
@@ -647,8 +633,8 @@ fn changing_only_remote_timestamps_preserves_local_edits_and_refreshes_metadata(
 fn resolving_an_attachment_conflict_rejects_a_same_version_replacement() {
     use notora_sync::engine::{ConflictResolution, Error};
 
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, store, source, .. } = &fixture;
 
     let original = StoragePressureReader::new(StoragePressureRevision::Original);
     fixture.job(&original).retry(ATTACHED_NOTE, |_| {}).expect("导入含附件的共同基线");
@@ -697,7 +683,7 @@ fn resolving_an_attachment_conflict_rejects_a_same_version_replacement() {
 fn applying_a_merge_with_an_archived_image_recovers_it_without_changing_the_remote_manifest() {
     use notora_sync::engine::{ConflictResolution, recover_published, restore_cached_attachment};
 
-    let fixture = AttachmentFixture::new();
+    let fixture = PullFixture::with_attachments();
     let (workspace, store, source) = (&fixture.workspace, &fixture.store, &fixture.source);
 
     let original = StoragePressureReader::new(StoragePressureRevision::Original);
@@ -862,8 +848,8 @@ fn a_later_conflict_keeps_and_can_reapply_an_image_from_an_earlier_merge() {
     use notora_sync::conflict::ConflictSide;
     use notora_sync::engine::{ConflictResolution, preserve_local_conflict_copy};
 
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, catalog, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, catalog, store, source, .. } = &fixture;
 
     let read_conflict = || {
         store.conflict_snapshot(source, ATTACHED_NOTE).expect("读取冲突快照").expect("已记录冲突")
@@ -942,8 +928,8 @@ fn a_later_conflict_keeps_and_can_reapply_an_image_from_an_earlier_merge() {
 fn remote_attachment_removal_preserves_a_local_replacement_and_rejects_a_stale_choice() {
     use notora_sync::engine::{ConflictResolution, Error};
 
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, store, source, .. } = &fixture;
 
     let original = StoragePressureReader::new(StoragePressureRevision::Original);
     fixture.job(&original).retry(ATTACHED_NOTE, |_| {}).expect("导入原附件和正文");
@@ -1018,8 +1004,8 @@ fn simultaneous_attachment_additions_require_a_unique_match_to_the_saved_files()
             ItemState::Conflict,
         ),
     ] {
-        let fixture = AttachmentFixture::new();
-        let AttachmentFixture { workspace, catalog, store, source, control, .. } = &fixture;
+        let fixture = PullFixture::with_attachments();
+        let PullFixture { workspace, catalog, store, source, control, .. } = &fixture;
 
         assert_eq!(
             fixture.pull_revision(StoragePressureRevision::BeforeSimultaneousAddition),
@@ -1108,8 +1094,8 @@ fn simultaneous_attachment_replacement_rebinds_the_existing_local_path() {
             false,
         ),
     ] {
-        let fixture = AttachmentFixture::new();
-        let AttachmentFixture { workspace, catalog, store, source, .. } = &fixture;
+        let fixture = PullFixture::with_attachments();
+        let PullFixture { workspace, catalog, store, source, .. } = &fixture;
 
         assert_eq!(
             fixture.pull_revision(StoragePressureRevision::BeforeSimultaneousAddition),
@@ -1174,8 +1160,8 @@ fn simultaneous_attachment_replacement_rebinds_the_existing_local_path() {
 
 #[test]
 fn identical_saved_images_keep_repeated_references_and_archived_bytes() {
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, store, source, .. } = &fixture;
 
     assert_eq!(fixture.pull_revision(StoragePressureRevision::Original), ItemState::Applied);
     let base = store.baselines(source).expect("读取基线").remove(0);
@@ -1203,8 +1189,8 @@ fn identical_saved_images_keep_repeated_references_and_archived_bytes() {
 
 #[test]
 fn identical_markdown_does_not_adopt_a_different_standalone_attachment() {
-    let fixture = AttachmentFixture::new();
-    let AttachmentFixture { workspace, store, source, .. } = &fixture;
+    let fixture = PullFixture::with_attachments();
+    let PullFixture { workspace, store, source, .. } = &fixture;
 
     let run = |revision| {
         fixture
@@ -1245,39 +1231,20 @@ fn activation_only_revision_preserves_the_local_edit_and_advances_its_queue() {
 
 fn exercise_saved_content(activation_only: bool) {
     use notora_sync::outbox::{Change, ChangeKind, Outbox, RemoteRevision, SavedRevision};
-    let directory = tempfile::tempdir().expect("创建临时工作区");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("打开笔记目录");
-    let store = Store::open(&workspace).expect("打开同步库");
-    let source = store.select_source("https://nas.example", "tester").expect("保存测试来源");
-    store
-        .save_mapping(
-            &source,
-            &Mapping { notebook_id: "notebook-1".into(), directory: "会议".into() },
-        )
-        .expect("建立映射");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        title: RefCell::new("周会".into()),
-        disposition: Cell::new(Disposition::Active),
-        body: RefCell::new("<p>旧正文</p>".into()),
-    };
-    let control = PullControl::default();
-    let run = || {
-        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {}).expect("完成拉取")
-    };
+    let fixture = PullFixture::mapped("tester", "会议");
+    let PullFixture { workspace, store, source, control, .. } = &fixture;
+    let reader = FixtureReader::new("周会", "<p>旧正文</p>");
+    let run = || fixture.pull(&reader);
     assert_eq!(run().items[0].state, ItemState::Applied);
-    let base = store.baselines(&source).expect("读取基线").remove(0);
+    let base = store.baselines(source).expect("读取基线").remove(0);
     let path = workspace.root().join(&base.relative_path);
     let local_markdown = "两端都保存的 __加粗__ 正文\n";
     fs::write(&path, local_markdown).expect("保存带下划线定界符的 Markdown");
-    let outbox = Outbox::open(&store).expect("打开本机发送队列");
+    let outbox = Outbox::open(store).expect("打开本机发送队列");
     let queue = |binding: &notora_sync::engine::Baseline, markdown: &str| {
         outbox
             .enqueue(
-                &source,
+                source,
                 binding.note_id,
                 Change {
                     kind: ChangeKind::Edit,
@@ -1302,11 +1269,11 @@ fn exercise_saved_content(activation_only: bool) {
     reader.version.set(2);
     if activation_only {
         assert_eq!(run().items[0].state, ItemState::LocalOnly);
-        assert!(store.conflicts(&source).expect("读取冲突").is_empty());
-        let refreshed = store.baselines(&source).expect("刷新远端版本").remove(0);
+        assert!(store.conflicts(source).expect("读取冲突").is_empty());
+        let refreshed = store.baselines(source).expect("刷新远端版本").remove(0);
         assert_eq!(refreshed.version, "2");
         assert_eq!(refreshed.markdown, base.markdown);
-        let pending = outbox.operations(&source).expect("保留本地保存").remove(0);
+        let pending = outbox.operations(source).expect("保留本地保存").remove(0);
         assert_eq!(pending.id, queued.id);
         assert_eq!(pending.change.base.expect("新版本").version, "2");
         assert_eq!(fs::read_to_string(&path).expect("本机正文"), local_markdown);
@@ -1316,15 +1283,15 @@ fn exercise_saved_content(activation_only: bool) {
         reader.version.set(4);
         reader.body.replace("<p>旧正文</p>".into());
         assert_eq!(run().items[0].state, ItemState::LocalOnly);
-        assert!(store.conflicts(&source).expect("误报不再保留").is_empty());
+        assert!(store.conflicts(source).expect("误报不再保留").is_empty());
         reader.version.set(5);
         reader.body.replace("<p>又一处远端编辑</p>".into());
         assert_eq!(run().items[0].state, ItemState::Conflict);
         reader.version.set(6);
         reader.body.replace("<p>两端都保存的 <strong>加粗</strong> 正文</p>".into());
         assert_eq!(run().items[0].state, ItemState::Applied);
-        assert!(store.conflicts(&source).expect("内容一致后解除冲突").is_empty());
-        assert!(outbox.operations(&source).expect("结清相同内容").is_empty());
+        assert!(store.conflicts(source).expect("内容一致后解除冲突").is_empty());
+        assert!(outbox.operations(source).expect("结清相同内容").is_empty());
         assert_eq!(fs::read_to_string(&path).expect("保留 Markdown 写法"), local_markdown);
         return;
     }
@@ -1332,8 +1299,8 @@ fn exercise_saved_content(activation_only: bool) {
     reader.body.replace(remote_html.into());
     control.protect([base.note_id]);
     assert_eq!(run().items[0].state, ItemState::Deferred);
-    assert_eq!(outbox.operations(&source).expect("暂存不结清队列"), std::slice::from_ref(&queued));
-    assert_eq!(store.baselines(&source).expect("保持旧基线"), std::slice::from_ref(&base));
+    assert_eq!(outbox.operations(source).expect("暂存不结清队列"), std::slice::from_ref(&queued));
+    assert_eq!(store.baselines(source).expect("保持旧基线"), std::slice::from_ref(&base));
     control.protect([]);
 
     let database =
@@ -1347,14 +1314,14 @@ fn exercise_saved_content(activation_only: bool) {
         .expect("模拟基线提交失败");
     assert!(matches!(run().items[0].state, ItemState::Failed(_)));
     assert_eq!(
-        outbox.operations(&source).expect("发布失败回滚队列结清"),
+        outbox.operations(source).expect("发布失败回滚队列结清"),
         std::slice::from_ref(&queued)
     );
-    assert_eq!(store.baselines(&source).expect("发布失败保持旧基线"), std::slice::from_ref(&base));
+    assert_eq!(store.baselines(source).expect("发布失败保持旧基线"), std::slice::from_ref(&base));
     database.execute_batch("DROP TRIGGER reject_new_binding").expect("恢复正常提交");
 
     assert_eq!(run().items[0].state, ItemState::Applied);
-    let confirmed = store.baselines(&source).expect("读取更新后的基线").remove(0);
+    let confirmed = store.baselines(source).expect("读取更新后的基线").remove(0);
     assert_eq!(confirmed.version, "2");
     assert_eq!(confirmed.note_id, base.note_id);
     assert_eq!(confirmed.relative_path, base.relative_path);
@@ -1365,8 +1332,8 @@ fn exercise_saved_content(activation_only: bool) {
     );
     assert_eq!(fs::read_to_string(&path).expect("读取活动笔记"), local_markdown);
     assert_eq!(run().items[0].state, ItemState::Unchanged);
-    assert!(store.conflicts(&source).expect("检查冲突记录").is_empty());
-    assert!(outbox.operations(&source).expect("共同基线发布后结清队列").is_empty());
+    assert!(store.conflicts(source).expect("检查冲突记录").is_empty());
+    assert!(outbox.operations(source).expect("共同基线发布后结清队列").is_empty());
 
     let next_markdown = "后来两端都保存的 __加粗__ 正文\n";
     let next = queue(&confirmed, next_markdown);
@@ -1379,43 +1346,24 @@ fn exercise_saved_content(activation_only: bool) {
     assert_eq!(different.id, next.id, "连续保存可复用同一操作 ID");
     control.protect([]);
     assert_eq!(run().items[0].state, ItemState::Applied);
-    let confirmed = store.baselines(&source).expect("读取再次推进的基线").remove(0);
-    assert_eq!(outbox.operations(&source).expect("另一份批准正文仍保留"), [different]);
+    let confirmed = store.baselines(source).expect("读取再次推进的基线").remove(0);
+    assert_eq!(outbox.operations(source).expect("另一份批准正文仍保留"), [different]);
 
     fs::write(&path, "第三次都保存的 __加粗__ 正文\n").expect("保存更新的正文");
     reader.version.set(4);
     reader.title.replace("只在远端修改的标题".into());
     reader.body.replace("<p>第三次都保存的 <strong>加粗</strong> 正文</p>".into());
     assert_eq!(run().items[0].state, ItemState::Conflict);
-    assert_eq!(store.baselines(&source).expect("标题有分歧时保持旧基线"), [confirmed]);
+    assert_eq!(store.baselines(source).expect("标题有分歧时保持旧基线"), [confirmed]);
 }
 
 #[test]
 fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
-    let directory = tempfile::tempdir().expect("workspace fixture should exist");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("workspace opens");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("catalog opens");
-    let store = Store::open(&workspace).expect("store opens");
-    let source = store.select_source("https://nas.example:5001", "reader").expect("source selects");
-    store
-        .save_mapping(
-            &source,
-            &Mapping { notebook_id: "notebook-1".to_owned(), directory: PathBuf::from("会议") },
-        )
-        .expect("mapping is saved");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        title: RefCell::new("周会".to_owned()),
-        disposition: Cell::new(Disposition::Active),
-        body: RefCell::new("<h1>议程</h1><p>第一版</p>".to_owned()),
-    };
-    let control = PullControl::default();
-    let run = || {
-        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {})
-            .expect("pull completes")
-    };
+    let fixture = PullFixture::open("https://nas.example:5001", "reader");
+    fixture.map("notebook-1", "会议");
+    let PullFixture { workspace, catalog, store, source, control, .. } = &fixture;
+    let reader = FixtureReader::new("周会", "<h1>议程</h1><p>第一版</p>");
+    let run = || fixture.pull(&reader);
 
     assert_eq!(run().items[0].state, ItemState::Applied);
     let notes = catalog.active_notes().expect("catalog loads");
@@ -1432,7 +1380,7 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     control.protect([note.note_id]);
     assert_eq!(run().items[0].state, ItemState::Deferred);
     assert_eq!(
-        notora_sync::engine::recover_published(&workspace, &catalog)
+        notora_sync::engine::recover_published(workspace, catalog)
             .expect("recovery finds no applied body"),
         0
     );
@@ -1458,10 +1406,10 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     reader.body.replace("<p>远端也修改</p>".to_owned());
     assert_eq!(run().items[0].state, ItemState::Conflict);
     assert_eq!(fs::read_to_string(&path).expect("local version remains"), "本地改过\n");
-    let conflict = store.conflicts(&source).expect("conflicts load").pop().expect("conflict saved");
+    let conflict = store.conflicts(source).expect("conflicts load").pop().expect("conflict saved");
     let remote = store.object(&conflict.remote.markdown).expect("remote version preserved");
     let export = store
-        .export_conflict(&source, &conflict.remote.object_id)
+        .export_conflict(source, &conflict.remote.object_id)
         .expect("conflict snapshots export");
     assert_eq!(
         fs::read_to_string(export.join("本地.md")).expect("local snapshot exports"),
@@ -1474,7 +1422,7 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     reader.version.set(5);
     reader.body.replace("<p>远端第三次修改</p>".to_owned());
     assert_eq!(run().items[0].state, ItemState::Conflict);
-    let current = store.conflicts(&source).expect("conflicts load").pop().expect("conflict saved");
+    let current = store.conflicts(source).expect("conflicts load").pop().expect("conflict saved");
     assert_eq!(current.remote.version, "5");
     assert_eq!(current.base, conflict.base);
     assert_eq!(current.local, conflict.local);
@@ -1482,7 +1430,7 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     let details_before = reader.detail_requests.get();
     assert_eq!(run().items[0].state, ItemState::Conflict);
     assert_eq!(reader.detail_requests.get(), details_before, "本地新修订无需重新请求相同版本");
-    let local_update = store.conflicts(&source).expect("冲突可读取").remove(0);
+    let local_update = store.conflicts(source).expect("冲突可读取").remove(0);
     let local_digest = local_update.local.as_deref().expect("已存新的本地版本");
     assert_eq!(
         store.object(local_digest).expect("可读取最新本地快照"),
@@ -1490,18 +1438,9 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     );
 
     reader.body.replace("<p>同版本号下的新远端正文</p>".to_owned());
-    let report = notora_sync::engine::PullJob {
-        workspace: &workspace,
-        catalog: &catalog,
-        store: &store,
-        source: &source,
-        reader: &reader,
-        control: &control,
-    }
-    .retry("note-1", |_| {})
-    .expect("可重新核对相同版本号的冲突");
+    let report = fixture.job(&reader).retry("note-1", |_| {}).expect("可重新核对相同版本号的冲突");
     assert_eq!(report.items[0].state, ItemState::Conflict);
-    let current = store.conflicts(&source).expect("冲突可读取").remove(0);
+    let current = store.conflicts(source).expect("冲突可读取").remove(0);
     assert!(
         String::from_utf8(store.object(&current.remote.markdown).expect("读取当前远端正文"))
             .expect("正文为 UTF-8")
@@ -1511,7 +1450,7 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     reader.version.set(6);
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let recycled =
-        store.conflicts(&source).expect("conflicts load").pop().expect("recycle conflict retained");
+        store.conflicts(source).expect("conflicts load").pop().expect("recycle conflict retained");
     assert_eq!(recycled.remote_state, ConflictRemoteState::Recycled);
     assert_eq!(recycled.remote.version, "6");
     assert_eq!(recycled.remote.markdown, current.remote.markdown);
@@ -1519,37 +1458,30 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     assert_eq!(fs::read_to_string(&path).expect("local version remains"), "冲突后继续保存\n");
     assert_eq!(catalog.active_notes().expect("catalog loads").len(), 1);
 
-    use notora_sync::engine::{ConflictResolution, ConflictResolutionJob};
+    use notora_sync::engine::ConflictResolution;
     reader.disposition.set(Disposition::Active);
     reader.version.set(7);
     reader.body.replace("<p>恢复后的正文</p>".to_owned());
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let latest = store
-        .conflict_snapshot(&source, "note-1")
+        .conflict_snapshot(source, "note-1")
         .expect("冲突可读取")
         .expect("存在活动冲突")
         .version;
-    let job = ConflictResolutionJob {
-        workspace: &workspace,
-        catalog: &catalog,
-        store: &store,
-        source: &source,
-        reader: &reader,
-        control: &control,
-    };
+    let job = fixture.resolution(&reader);
     let draft =
-        store.save_merge_draft(&source, &latest, None, "人工合并后的正文\n").expect("可保存草稿");
+        store.save_merge_draft(source, &latest, None, "人工合并后的正文\n").expect("可保存草稿");
     reader.version.set(8);
     assert!(job.resolve(&latest, ConflictResolution::UseMergeDraft(draft.revision)).is_err());
     assert_eq!(fs::read_to_string(&path).expect("内容仍在"), "冲突后继续保存\n");
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let latest = store
-        .conflict_snapshot(&source, "note-1")
+        .conflict_snapshot(source, "note-1")
         .expect("冲突可读取")
         .expect("存在活动冲突")
         .version;
     let draft = store
-        .save_merge_draft(&source, &latest, None, "人工合并后的正文\n")
+        .save_merge_draft(source, &latest, None, "人工合并后的正文\n")
         .expect("可保存新版草稿");
     assert_eq!(
         job.resolve(&latest, ConflictResolution::UseMergeDraft(draft.revision))
@@ -1558,13 +1490,13 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     );
     assert_eq!(fs::read_to_string(&path).expect("合并后的正文仍在"), "人工合并后的正文\n");
     assert_eq!(run().items[0].state, ItemState::LocalOnly);
-    assert!(store.conflict_history(&source, "note-1").expect("历史可读取").contains(&latest));
+    assert!(store.conflict_history(source, "note-1").expect("历史可读取").contains(&latest));
 
     reader.version.set(9);
     reader.body.replace("<p>选择采用的远端正文</p>".to_owned());
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let latest = store
-        .conflict_snapshot(&source, "note-1")
+        .conflict_snapshot(source, "note-1")
         .expect("冲突可读取")
         .expect("存在活动冲突")
         .version;
@@ -1580,7 +1512,7 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     );
     assert!(fs::read_to_string(&path).expect("正文仍在").contains("选择采用的远端正文"));
     assert_eq!(catalog.active_notes().expect("目录可读取")[0].note_id, note.note_id);
-    assert_eq!(store.conflict_history_ids(&source).expect("历史可查到"), ["note-1"]);
+    assert_eq!(store.conflict_history_ids(source).expect("历史可查到"), ["note-1"]);
 
     reader.title.replace("同版本号下的新标题".to_owned());
     assert_eq!(run().items[0].state, ItemState::Applied);
@@ -1596,8 +1528,8 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     };
     fs::create_dir(workspace.root().join("归档")).expect("创建映射外目录");
     let moved = execute_note_command(
-        &workspace,
-        &catalog,
+        workspace,
+        catalog,
         NoteCommand::Move(MoveNoteRequest {
             note_id: note.note_id,
             target_directory: PathBuf::from("归档"),
@@ -1608,24 +1540,24 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
     reader.body.replace("<p>移动后保存的远端正文</p>".to_owned());
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let before_detach = store
-        .conflict_snapshot(&source, "note-1")
+        .conflict_snapshot(source, "note-1")
         .expect("能读取冲突")
         .expect("移动冲突仍有效")
         .version;
-    store.remove_mapping(&source, "notebook-1").expect("移除映射");
+    store.remove_mapping(source, "notebook-1").expect("移除映射");
     assert!(job.resolve(&before_detach, ConflictResolution::AdoptRemote).is_err());
     store
         .save_mapping(
-            &source,
+            source,
             &Mapping { notebook_id: "notebook-1".to_owned(), directory: PathBuf::from("会议") },
         )
         .expect("重新保存映射");
-    let baseline = store.baselines(&source).expect("绑定可读取").remove(0);
+    let baseline = store.baselines(source).expect("绑定可读取").remove(0);
     let policy = LifecyclePolicy::default();
     let request = || LifecycleRequest {
-        store: &store,
-        catalog: &catalog,
-        source: &source,
+        store,
+        catalog,
+        source,
         baseline: &baseline,
         policy: &policy,
         remote: RemoteEvidence::NotListed,
@@ -1642,10 +1574,8 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
         DetachOutcome::AlreadyDetached
     );
     assert!(run().items.is_empty(), "后续拉取不能重新导入已解除的远端对象");
-    assert!(store.conflicts(&source).expect("能查询活动冲突").is_empty());
-    assert!(
-        store.conflict_history(&source, "note-1").expect("能查询历史").contains(&before_detach)
-    );
+    assert!(store.conflicts(source).expect("能查询活动冲突").is_empty());
+    assert!(store.conflict_history(source, "note-1").expect("能查询历史").contains(&before_detach));
     assert!(job.resolve(&before_detach, ConflictResolution::AdoptRemote).is_err());
     assert!(
         fs::read_to_string(workspace.root().join(moved.note.relative_path))
@@ -1657,25 +1587,10 @@ fn pulls_incrementally_preserve_note_identity_and_both_sides_of_conflict() {
 
 #[test]
 fn recovery_finishes_a_published_note_before_indexing_can_assign_a_different_id() {
-    let directory = tempfile::tempdir().expect("workspace fixture should exist");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("workspace opens");
+    let PullFixture { workspace, catalog, store, source, _directory, .. } =
+        PullFixture::mapped("reader", "会议");
     let catalog_path = workspace.metadata_directory().join("catalog.sqlite3");
-    let catalog = Catalog::open(&catalog_path).expect("catalog opens");
-    let store = Store::open(&workspace).expect("store opens");
-    let source = store.select_source("https://nas.example", "reader").expect("source selects");
-    store
-        .save_mapping(
-            &source,
-            &Mapping { notebook_id: "notebook-1".to_owned(), directory: PathBuf::from("会议") },
-        )
-        .expect("mapping is saved");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        title: RefCell::new("周会".to_owned()),
-        disposition: Cell::new(Disposition::Active),
-        body: RefCell::new("<p>正文</p>".to_owned()),
-    };
+    let reader = FixtureReader::new("周会", "<p>正文</p>");
     let database =
         rusqlite::Connection::open(workspace.metadata_directory().join("sync/state.sqlite3"))
             .expect("sync database opens for the interruption fixture");
@@ -1724,35 +1639,9 @@ fn retrying_one_object_does_not_download_another_object() {
             self.0.download(note, attachment, output)
         }
     }
-    let directory = tempfile::tempdir().expect("workspace fixture should exist");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("workspace opens");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("catalog opens");
-    let store = Store::open(&workspace).expect("store opens");
-    let source = store.select_source("https://nas.example", "reader").expect("source selects");
-    store
-        .save_mapping(
-            &source,
-            &Mapping { notebook_id: "notebook-1".to_owned(), directory: PathBuf::from("Notes") },
-        )
-        .expect("mapping is saved");
-    let reader = TwoNotes(FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        title: RefCell::new("周会".to_owned()),
-        disposition: Cell::new(Disposition::Active),
-        body: RefCell::new("<p>正文</p>".to_owned()),
-    });
-    let report = notora_sync::engine::PullJob {
-        workspace: &workspace,
-        catalog: &catalog,
-        store: &store,
-        source: &source,
-        reader: &reader,
-        control: &PullControl::default(),
-    }
-    .retry("note-1", |_| {})
-    .expect("one item retries");
+    let fixture = PullFixture::mapped("reader", "Notes");
+    let reader = TwoNotes(FixtureReader::new("周会", "<p>正文</p>"));
+    let report = fixture.job(&reader).retry("note-1", |_| {}).expect("one item retries");
     assert_eq!(report.items.len(), 1);
     assert_eq!(report.items[0].state, ItemState::Applied);
     assert_eq!(reader.0.detail_requests.get(), 1);
@@ -1761,24 +1650,13 @@ fn retrying_one_object_does_not_download_another_object() {
 #[test]
 fn root_mapping_publishes_into_root_and_updates_a_note_moved_to_a_child_directory() {
     use notora_core::note_command::{MoveNoteRequest, NoteCommand, execute_note_command};
-    use notora_sync::engine::{ConflictResolution, ConflictResolutionJob};
+    use notora_sync::engine::ConflictResolution;
 
-    let directory = tempfile::tempdir().expect("创建测试工作区");
-    let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
-    let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-        .expect("打开笔记目录");
-    let store = Store::open(&workspace).expect("打开同步库");
-    let source = store.select_source("https://nas.example", "reader").expect("登记合成来源");
-    let reader = FixtureReader {
-        version: Cell::new(1),
-        detail_requests: Cell::new(0),
-        body: RefCell::new("<p>初始正文</p>".into()),
-        title: RefCell::new("纪要".into()),
-        disposition: Cell::new(Disposition::Active),
-    };
-    store.select_root_mapping(&source, &reader.listing().notebook_id).expect("选择根笔记本");
-    let control = PullControl::default();
-    let interrupted = pull(&workspace, &catalog, &store, &source, &reader, &control, |progress| {
+    let fixture = PullFixture::open("https://nas.example", "reader");
+    let PullFixture { workspace, catalog, store, source, control, .. } = &fixture;
+    let reader = FixtureReader::new("纪要", "<p>初始正文</p>");
+    store.select_root_mapping(source, &reader.listing().notebook_id).expect("选择根笔记本");
+    let interrupted = pull(workspace, catalog, store, source, &reader, control, |progress| {
         if let Progress::Note { stage: NoteStage::Applying, .. } = progress {
             control.pause();
         }
@@ -1787,19 +1665,17 @@ fn root_mapping_publishes_into_root_and_updates_a_note_moved_to_a_child_director
     assert_eq!(interrupted.items[0].state, ItemState::Deferred);
     let requests_at_pause = reader.detail_requests.get();
     control.resume();
-    let run = || {
-        pull(&workspace, &catalog, &store, &source, &reader, &control, |_| {}).expect("执行拉取")
-    };
+    let run = || fixture.pull(&reader);
     assert_eq!(run().items[0].state, ItemState::Applied);
     assert_eq!(reader.detail_requests.get(), requests_at_pause, "恢复时应复用根目录的暂存版本");
-    let original = store.baselines(&source).expect("读取共同基线").remove(0);
+    let original = store.baselines(source).expect("读取共同基线").remove(0);
     assert_eq!(original.relative_path, PathBuf::from("纪要.md"));
 
     let child = PathBuf::from("归档");
     fs::create_dir(workspace.root().join(&child)).expect("创建子目录");
     let moved = execute_note_command(
-        &workspace,
-        &catalog,
+        workspace,
+        catalog,
         NoteCommand::Move(MoveNoteRequest { note_id: original.note_id, target_directory: child }),
     )
     .expect("将同一笔记移到子目录")
@@ -1808,17 +1684,10 @@ fn root_mapping_publishes_into_root_and_updates_a_note_moved_to_a_child_director
     reader.body.replace("<p>更新后的正文</p>".into());
     assert_eq!(run().items[0].state, ItemState::Conflict);
     let conflict = store
-        .conflict_snapshot(&source, &original.object_id)
+        .conflict_snapshot(source, &original.object_id)
         .expect("读取移动后的冲突")
         .expect("需要核对笔记位置变化");
-    let resolution = ConflictResolutionJob {
-        workspace: &workspace,
-        catalog: &catalog,
-        store: &store,
-        source: &source,
-        reader: &reader,
-        control: &control,
-    };
+    let resolution = fixture.resolution(&reader);
     assert_eq!(
         resolution
             .resolve(&conflict.version, ConflictResolution::AdoptRemote)
@@ -1835,7 +1704,7 @@ fn root_mapping_publishes_into_root_and_updates_a_note_moved_to_a_child_director
         "随后自动更新的正文\n"
     );
     assert_eq!(
-        store.baselines(&source).expect("读取更新后的基线")[0].relative_path,
+        store.baselines(source).expect("读取更新后的基线")[0].relative_path,
         moved.relative_path
     );
 }
@@ -1862,28 +1731,12 @@ impl Reader for TaggedNote {
 fn only_workspace_root_binding_restores_tagged_directories_on_first_pull() {
     for (mapped, expected) in [("", "项目/会议/纪要.md"), ("原目录", "原目录/纪要.md")]
     {
-        let directory = tempfile::tempdir().expect("创建工作区");
-        let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
-        let catalog = Catalog::open(&workspace.metadata_directory().join("catalog.sqlite3"))
-            .expect("打开目录索引");
-        let store = Store::open(&workspace).expect("打开同步库");
-        let source = store.select_source("https://nas.example", "reader").expect("选择来源");
-        let reader = TaggedNote(FixtureReader {
-            version: Cell::new(1),
-            detail_requests: Cell::new(0),
-            body: RefCell::new("<p>正文</p>".into()),
-            title: RefCell::new("纪要".into()),
-            disposition: Cell::new(Disposition::Active),
-        });
-        let mapping =
-            Mapping { notebook_id: reader.0.listing().notebook_id, directory: mapped.into() };
-        store.save_mapping(&source, &mapping).expect("保存映射");
-        let run = || {
-            pull(&workspace, &catalog, &store, &source, &reader, &PullControl::default(), |_| {})
-                .expect("拉取带路径标签的笔记")
-        };
+        let fixture = PullFixture::mapped("reader", mapped);
+        let PullFixture { workspace, store, source, .. } = &fixture;
+        let reader = TaggedNote(FixtureReader::new("纪要", "<p>正文</p>"));
+        let run = || fixture.pull(&reader);
         assert_eq!(run().items[0].state, ItemState::Applied);
-        let binding = store.baselines(&source).expect("读取基线").remove(0);
+        let binding = store.baselines(source).expect("读取基线").remove(0);
         assert_eq!(binding.relative_path, PathBuf::from(expected));
         assert_eq!(binding.title, "纪要");
         assert_eq!(run().items[0].state, ItemState::Unchanged);

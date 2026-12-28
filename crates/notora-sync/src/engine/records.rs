@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 
 use notora_core::NoteId;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::outbox::{Outbox, QueuedSaveProof, settle_conflict_adoption, settle_matching_save};
@@ -122,6 +122,18 @@ pub(super) struct MergedContent {
 }
 
 impl Intent {
+    pub(super) fn new(target: Baseline) -> Self {
+        Self {
+            target,
+            expected_body: None,
+            expected_title: None,
+            expected_local_attachments: Vec::new(),
+            merged: None,
+            matched_queued_save: None,
+            discarded_queued_saves: Vec::new(),
+        }
+    }
+
     pub fn published_markdown(&self) -> &str {
         self.merged
             .as_ref()
@@ -136,7 +148,7 @@ impl Intent {
 impl Store {
     pub fn baselines(&self, source: &Source) -> Result<Vec<Baseline>, Error> {
         self.read_sync_records(
-            source,
+            [source.id.to_string()],
             "SELECT baseline FROM bindings WHERE source_id = ?1 ORDER BY object_id",
         )
     }
@@ -147,7 +159,7 @@ impl Store {
     ) -> Result<Vec<Baseline>, Error> {
         self.require_active(source)?;
         self.read_sync_records(
-            source,
+            [source.id.to_string()],
             "SELECT detached.baseline FROM detached_bindings AS detached
              WHERE detached.source_id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM bindings WHERE bindings.note_id = detached.note_id
@@ -157,7 +169,7 @@ impl Store {
 
     pub fn conflicts(&self, source: &Source) -> Result<Vec<Conflict>, Error> {
         self.read_sync_records(
-            source,
+            [source.id.to_string()],
             "SELECT record FROM conflicts WHERE source_id = ?1 ORDER BY object_id",
         )
     }
@@ -166,9 +178,7 @@ impl Store {
         let _lease = self.acquire_writer()?;
         self.require_active(source)?;
         let conflict = self
-            .conflicts(source)?
-            .into_iter()
-            .find(|conflict| conflict.remote.object_id == object_id)
+            .conflict(source, object_id)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到该项目的冲突快照"))?;
         let parent =
             self.workspace().root().join(notora_core::scan::NOTE_STATION_RESOURCES_DIRECTORY);
@@ -211,21 +221,31 @@ impl Store {
     }
 
     pub(super) fn intent(&self, source: &Source, object_id: &str) -> Result<Option<Intent>, Error> {
-        let stored: Option<String> = self
-            .connection()
-            .query_row(
-                "SELECT record FROM intents WHERE source_id = ?1 AND object_id = ?2",
+        Ok(self
+            .read_sync_records(
                 params![source.id.to_string(), object_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        stored.map(|record| serde_json::from_str(&record).map_err(Error::from)).transpose()
+                "SELECT record FROM intents WHERE source_id = ?1 AND object_id = ?2",
+            )?
+            .pop())
     }
 
     pub(super) fn stage(&self, source: &Source, intent: &Intent) -> Result<(), Error> {
-        self.connection().execute(
+        self.write_intent(
+            source,
+            intent,
             "INSERT INTO intents VALUES (?1, ?2, ?3)
              ON CONFLICT(source_id, object_id) DO UPDATE SET record = excluded.record",
+        )
+    }
+
+    pub(super) fn write_intent(
+        &self,
+        source: &Source,
+        intent: &Intent,
+        sql: &'static str,
+    ) -> Result<(), Error> {
+        self.connection().execute(
+            sql,
             params![source.id.to_string(), intent.target.object_id, serde_json::to_string(intent)?],
         )?;
         Ok(())
@@ -298,15 +318,11 @@ impl Store {
         source: &Source,
         baseline: &Baseline,
     ) -> Result<Vec<Resource>, Error> {
-        let mut statement = self.connection().prepare(
+        self.read_sync_records(
+            params![source.id.to_string(), baseline.object_id, baseline.note_id.to_string()],
             "SELECT record FROM restored_merge_resources
              WHERE source_id = ?1 AND object_id = ?2 AND note_id = ?3 ORDER BY relative_path",
-        )?;
-        let rows = statement.query_map(
-            params![source.id.to_string(), baseline.object_id, baseline.note_id.to_string()],
-            |row| row.get::<_, String>(0),
-        )?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        )
     }
 
     /// Local originals restored by an applied merge, grouped by their current binding.
@@ -348,15 +364,20 @@ impl Store {
                 serde_json::to_string(baseline)?
             ],
         )?;
-        transaction.execute(
-            "DELETE FROM intents WHERE source_id = ?1 AND object_id = ?2",
-            params![source.id.to_string(), baseline.object_id],
-        )?;
-        crate::conflict::archive_current_snapshot(transaction, source, &baseline.object_id)?;
-        transaction.execute(
-            "DELETE FROM conflicts WHERE source_id = ?1 AND object_id = ?2",
-            params![source.id.to_string(), baseline.object_id],
-        )?;
+        Self::finish_sync_record(transaction, source, &baseline.object_id)
+    }
+
+    pub(super) fn finish_sync_record(
+        transaction: &Transaction<'_>,
+        source: &Source,
+        object_id: &str,
+    ) -> Result<(), Error> {
+        let source_id = source.id.to_string();
+        let key = [source_id.as_str(), object_id];
+        transaction.execute("DELETE FROM intents WHERE source_id = ?1 AND object_id = ?2", key)?;
+        crate::conflict::archive_current_snapshot(transaction, source, object_id)?;
+        transaction
+            .execute("DELETE FROM conflicts WHERE source_id = ?1 AND object_id = ?2", key)?;
         Ok(())
     }
 
@@ -407,13 +428,13 @@ impl Store {
         Ok(())
     }
 
-    fn read_sync_records<T: DeserializeOwned>(
+    pub(super) fn read_sync_records<T: DeserializeOwned>(
         &self,
-        source: &Source,
-        sql: &str,
+        bindings: impl rusqlite::Params,
+        sql: &'static str,
     ) -> Result<Vec<T>, Error> {
         let mut statement = self.connection().prepare(sql)?;
-        let rows = statement.query_map([source.id.to_string()], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map(bindings, |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 }

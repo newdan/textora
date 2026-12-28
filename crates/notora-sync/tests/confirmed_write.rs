@@ -1334,3 +1334,53 @@ fn confirmed_create_refuses_a_local_note_outside_the_current_mapping() {
     ));
     assert_eq!(fixture.store.baselines(&fixture.source).expect("同步绑定保持原样"), [fixture.base]);
 }
+
+#[test]
+fn pending_move_takes_precedence_over_historical_receipts_until_a_conflict_exists() {
+    for kind in [ChangeKind::Create, ChangeKind::Edit] {
+        let fixture = Fixture::new();
+        let (mut previous, destination, mut content, path) = fixture.prepare_move();
+        previous.id = uuid::Uuid::new_v4();
+        previous.change.kind = kind;
+        previous.move_approval = None;
+        let mut remote = destination.revision();
+        if kind == ChangeKind::Create {
+            previous.note_id = notora_core::NoteId::generate();
+            previous.change.base = None;
+        } else {
+            remote.notebook_id.clone_from(&fixture.base.notebook_id);
+            content.notebook_id.clone_from(&remote.notebook_id);
+            previous.change.notebook_id.clone_from(&remote.notebook_id);
+        }
+        previous.phase = Phase::Confirmed { remote, content };
+        let db = rusqlite::Connection::open(
+            fixture.workspace.metadata_directory().join("sync/state.sqlite3"),
+        )
+        .expect("打开历史库");
+        let record = serde_json::to_string(&previous).expect("编码早期确认记录");
+        db.execute(
+            "INSERT INTO outbox_operations (operation_id, source_id, note_id, state, record)
+             VALUES (?1, ?2, ?3, 'confirmed', ?4)",
+            rusqlite::params![
+                previous.id.to_string(),
+                fixture.source.id.to_string(),
+                previous.note_id.to_string(),
+                record,
+            ],
+        )
+        .expect("模拟历史操作");
+        let saved = "移动后的未同步编辑";
+        fs::write(fixture.workspace.root().join(&path), saved).expect("移动后保存");
+        assert_eq!(fixture.pull(&destination), ItemState::Deferred);
+        let mut newer = Remote::new(3, "原标题", "<p>其他客户端的编辑</p>");
+        newer.0.listing.notebook_id = DESTINATION.into();
+        newer.0.metadata["parent_id"] = json!(DESTINATION);
+        assert_eq!(fixture.pull(&newer), ItemState::Conflict);
+        assert_eq!(fixture.pull(&destination), ItemState::Conflict);
+        assert_eq!(fixture.current(), fixture.base);
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.root().join(path)).expect("检查本地正文"),
+            saved
+        );
+    }
+}

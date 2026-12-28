@@ -600,6 +600,10 @@ impl Store {
         self.commit_object(pending).map(|(digest, _)| digest)
     }
 
+    pub(crate) fn text_object(&self, digest: &str) -> Result<String, Error> {
+        String::from_utf8(self.object(digest)?).map_err(|_| Error::InvalidObject)
+    }
+
     pub fn object(&self, digest: &str) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
         self.copy_object(digest, &mut bytes)?;
@@ -641,14 +645,14 @@ impl Store {
     pub(crate) fn copy_object(
         &self,
         digest: &str,
-        destination: &mut impl Write,
-    ) -> Result<(), Error> {
+        destination: &mut dyn Write,
+    ) -> Result<u64, Error> {
         let path = self.object_path(digest)?;
-        let (actual, _) = digest_reader(&mut File::open(path)?, destination)?;
+        let (actual, size) = digest_reader(&mut File::open(path)?, destination)?;
         if actual != digest {
             return Err(Error::InvalidObject);
         }
-        Ok(())
+        Ok(size)
     }
 
     fn object_path(&self, digest: &str) -> Result<PathBuf, Error> {
@@ -936,8 +940,8 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn digest_reader(
-    reader: &mut impl Read,
-    destination: &mut impl Write,
+    reader: &mut dyn Read,
+    destination: &mut dyn Write,
 ) -> io::Result<(String, u64)> {
     let mut hasher = blake3::Hasher::new();
     let mut size = 0;

@@ -136,7 +136,9 @@ pub(super) fn missing_submission_originals(
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 missing.insert(digest.clone());
             }
-            result => result?,
+            result => {
+                result?;
+            }
         }
     }
     Ok(missing)
@@ -177,7 +179,7 @@ pub(super) fn load(
         listing: checkpoint::listing(remote, content),
         html: html.to_owned(),
         metadata: snapshot.metadata,
-        attachments: attachments.into_iter().map(Into::into).collect(),
+        attachments,
     }))
 }
 

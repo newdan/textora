@@ -1,15 +1,13 @@
 use notora_core::{Catalog, DocumentKind};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::store::{Error as StoreError, Source, Store};
 use crate::writeback_lifecycle::DetachIntent;
 use crate::writeback_review::files::read_markdown;
 
-use super::super::confirmed_write::move_links::{
-    AttachmentPaths, has_current_link_target, relocate_later_save,
-};
+use super::super::confirmed_write::move_links::{AttachmentPaths, has_current_link_target};
 use super::super::publication::{publication_started, publish_local_links};
-use super::super::records::{Baseline, Intent, MergedContent};
+use super::super::records::{Baseline, Intent};
 use super::super::{Error, ItemState, PullControl};
 use super::DetachError;
 
@@ -20,7 +18,12 @@ pub(super) fn prepare(
     baseline: &Baseline,
     expected: &DetachIntent,
 ) -> Result<Option<Intent>, DetachError> {
-    if let Some(intent) = pending(store.connection(), source, &baseline.object_id)?
+    if let Some(intent) = store
+        .read_sync_records::<Intent>(
+            params![source.id.to_string(), baseline.object_id],
+            "SELECT record FROM detach_link_repairs WHERE source_id = ?1 AND object_id = ?2",
+        )?
+        .pop()
         && publication_started(store.workspace(), catalog, &intent)?
     {
         if intent.target.note_id != expected.note_id
@@ -30,28 +33,6 @@ pub(super) fn prepare(
         }
         return Ok(Some(intent));
     }
-    let Some(intent) = new_repair(store, catalog, source, baseline, expected)? else {
-        return Ok(None);
-    };
-    let record = serde_json::to_string(&intent).map_err(StoreError::from)?;
-    store
-        .connection()
-        .execute(
-            "INSERT INTO detach_link_repairs VALUES (?1, ?2, ?3)
-         ON CONFLICT(source_id, object_id) DO UPDATE SET record = excluded.record",
-            params![source.id.to_string(), baseline.object_id, record],
-        )
-        .map_err(StoreError::from)?;
-    Ok(Some(intent))
-}
-
-fn new_repair(
-    store: &Store,
-    catalog: &Catalog,
-    source: &Source,
-    baseline: &Baseline,
-    expected: &DetachIntent,
-) -> Result<Option<Intent>, DetachError> {
     if baseline.relative_path.parent() == expected.local_path.parent() {
         return Ok(None);
     }
@@ -70,34 +51,26 @@ fn new_repair(
     let Ok(saved) = read_markdown(store.workspace(), &note.relative_path) else {
         return Ok(None);
     };
-    let original = String::from_utf8(store.object(baseline.expected_local_markdown())?)
-        .map_err(|_| StoreError::InvalidObject)?;
-    let Some(markdown) = relocate_later_save(
-        &original,
+    let mut target = baseline.clone();
+    target.relative_path = note.relative_path;
+    let Some(intent) = Intent::new(target).relocate_save(
+        store,
+        baseline,
         &saved,
-        &baseline.relative_path,
-        &note.relative_path,
+        &note.title,
         &paths,
         |path| has_current_link_target(store.workspace(), path),
     )?
     else {
         return Ok(None);
     };
-    let mut target = baseline.clone();
-    target.relative_path = note.relative_path;
-    Ok(Some(Intent {
-        expected_body: Some(store.put_object(saved.as_bytes())?),
-        expected_title: Some(note.title.clone()),
-        expected_local_attachments: Vec::new(),
-        target,
-        merged: Some(MergedContent {
-            markdown_digest: store.put_object(markdown.as_bytes())?,
-            title: note.title,
-            archived_resources: Vec::new(),
-        }),
-        matched_queued_save: None,
-        discarded_queued_saves: Vec::new(),
-    }))
+    store.write_intent(
+        source,
+        &intent,
+        "INSERT INTO detach_link_repairs VALUES (?1, ?2, ?3)
+         ON CONFLICT(source_id, object_id) DO UPDATE SET record = excluded.record",
+    )?;
+    Ok(Some(intent))
 }
 
 pub(super) fn finish(
@@ -153,21 +126,6 @@ fn pending_repairs(store: &Store) -> Result<Vec<(String, String, Intent)>, Store
         Ok((source, object, serde_json::from_str(&record)?))
     })
     .collect()
-}
-
-fn pending(
-    connection: &Connection,
-    source: &Source,
-    object_id: &str,
-) -> Result<Option<Intent>, StoreError> {
-    let record: Option<String> = connection
-        .query_row(
-            "SELECT record FROM detach_link_repairs WHERE source_id = ?1 AND object_id = ?2",
-            params![source.id.to_string(), object_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    record.map(|record| serde_json::from_str(&record).map_err(StoreError::from)).transpose()
 }
 
 fn discard(connection: &Connection, source_id: &str, object_id: &str) -> Result<(), StoreError> {

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{
     Error, Inspector, QueuedSelection, ReviewChange, ReviewEntry, ReviewState, ReviewedChange,
-    SelectionOrigin, WritebackReview, is_mapped_note, latest_operations, preview, queue_changes,
+    SelectionOrigin, WritebackReview, latest_operations, preview, queue_changes,
 };
 use crate::engine::Baseline;
 use crate::outbox::{
@@ -170,7 +170,7 @@ fn capture_mapping(
     let inspector = Inspector::new(store, catalog, source, mapping)?;
     let mut candidates = notes
         .iter()
-        .filter(|note| is_mapped_note(mapping, &note.relative_path))
+        .filter(|note| mapping.contains_note_path(&note.relative_path))
         .filter_map(|note| {
             let observations =
                 by_path.get(note.relative_path.as_path()).map_or(&[][..], Vec::as_slice);
@@ -371,7 +371,7 @@ impl RestoredBaseline {
         let markdown_digest = baseline.expected_local_markdown();
         let title_changed = previous.change.revision.title != baseline.expected_local_title();
         let returned_to_directory = previous.edit_path.is_some()
-            && matches!(previous.phase, Phase::Queued | Phase::Preparing)
+            && previous.is_unsent()
             && note.relative_path.parent() == baseline.relative_path.parent()
             && observations.iter().any(|observation| {
                 matches!(observation, SavedObservation::Watcher(_))

@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
 
+use super::super::attachments::ManifestDigests;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::{Attachment, attachment_rows, read_attachments, reported_name};
 
@@ -23,11 +22,6 @@ pub(crate) struct ArchiveEvidence<'a> {
     md5: Option<&'a str>,
 }
 
-pub(crate) struct ArchiveDigests {
-    sha256: Option<Sha256>,
-    md5: Option<md5::Context>,
-}
-
 impl ArchiveEvidence<'_> {
     fn is_empty(&self) -> bool {
         self.size.is_none() && self.sha256.is_none() && self.md5.is_none()
@@ -36,7 +30,7 @@ impl ArchiveEvidence<'_> {
     pub(crate) fn matches(
         self,
         archived_size: u64,
-        copy: impl FnOnce(&mut ArchiveDigests) -> bool,
+        copy: impl FnOnce(&mut ManifestDigests<'_>) -> bool,
     ) -> bool {
         if self.size.is_some_and(|expected| expected != archived_size) {
             return false;
@@ -44,35 +38,8 @@ impl ArchiveEvidence<'_> {
         if self.sha256.is_none() && self.md5.is_none() {
             return true;
         }
-        let mut actual = ArchiveDigests {
-            sha256: self.sha256.map(|_| Sha256::new()),
-            md5: self.md5.map(|_| md5::Context::new()),
-        };
-        copy(&mut actual)
-            && self
-                .sha256
-                .zip(actual.sha256)
-                .is_none_or(|(expected, digest)| expected == format!("{:x}", digest.finalize()))
-            && self
-                .md5
-                .zip(actual.md5)
-                .is_none_or(|(expected, digest)| expected == format!("{:x}", digest.finalize()))
-    }
-}
-
-impl Write for ArchiveDigests {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Some(digest) = &mut self.sha256 {
-            digest.update(bytes);
-        }
-        if let Some(digest) = &mut self.md5 {
-            digest.consume(bytes);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        let mut actual = ManifestDigests::new(self.sha256, self.md5);
+        copy(&mut actual) && actual.verify().is_ok()
     }
 }
 

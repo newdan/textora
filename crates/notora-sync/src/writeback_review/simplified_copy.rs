@@ -18,7 +18,7 @@ use crate::outbox::{Change, ChangeKind, Outbox};
 use crate::send_engine::AttachmentCapability;
 use crate::store::{self, Source, Store};
 
-use super::{Error, Inspector, ReviewedChange, WritebackReview, files, is_mapped_note};
+use super::{Error, Inspector, ReviewedChange, WritebackReview, files};
 
 /// Preserve a saved edit that overlaps protected source formatting as an independent local note.
 pub fn preserve_simplified_copy(
@@ -80,7 +80,7 @@ fn save_reviewed_copy(
     let changed = || Error::CandidateChanged(note_id);
     let note = catalog
         .active_note(note_id)?
-        .filter(|note| is_mapped_note(&review.mapping, &note.relative_path))
+        .filter(|note| review.mapping.contains_note_path(&note.relative_path))
         .ok_or_else(changed)?;
     let inspector = Inspector::for_explicit_review(
         store,

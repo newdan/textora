@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::engine::Baseline;
 
-use super::{ChangeKind, Error, Operation, Phase, Reconciliation, RemoteRevision, Source, Store};
+use super::{Error, Operation, Phase, RemoteRevision, Source, Store};
 
 const CREATE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS outbox_operations (
@@ -283,7 +283,7 @@ impl<'a> Journal<'a> {
         let mut rows = claims.query(params![self.source_id, claimant])?;
         while let Some(row) = rows.next()? {
             let operation: Operation = serde_json::from_str(&row.get::<_, String>(0)?)?;
-            if claimed_create_object(&operation) == Some(object_id) {
+            if operation.create_receipt().is_some_and(|receipt| receipt.object_id == object_id) {
                 return Ok(true);
             }
         }
@@ -440,21 +440,6 @@ fn require_known(connection: &Connection, source: &Source) -> Result<(), Error> 
 
 fn decode(record: Option<String>) -> Result<Option<Operation>, Error> {
     record.map(|record| serde_json::from_str(&record).map_err(Error::from)).transpose()
-}
-
-fn claimed_create_object(operation: &Operation) -> Option<&str> {
-    if operation.change.kind != ChangeKind::Create {
-        return None;
-    }
-    match &operation.phase {
-        Phase::AwaitingReadBack { response, .. }
-        | Phase::NeedsReconciliation {
-            pending: Reconciliation::Submission { response: Some(response), .. },
-            ..
-        }
-        | Phase::Confirmed { remote: response, .. } => Some(&response.object_id),
-        _ => None,
-    }
 }
 
 fn state(phase: &Phase) -> &'static str {

@@ -3,7 +3,6 @@
 pub(super) mod move_links;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use notora_core::scan::is_workspace_resource_path;
@@ -16,15 +15,21 @@ use crate::outbound_projection::{
 };
 use crate::outbox::{
     self, ChangeKind, ExpectedReadBack, MoveApproval, Operation, Outbox, Phase, RemoteDisposition,
-    RemoteRevision, UploadedAttachment,
+    RemoteRevision,
 };
 use crate::store::{self, Mapping, Source, Store};
 
-use super::publication::{prepare_at, publication_started, publish_resource};
+use super::local_attachments;
+use super::publication::{Local, prepare_snapshot, publication_started, publish_resource};
+use ConfirmedWriteError::{BindingChanged, PendingPull, ReadBackMismatch};
+use move_links::AttachmentPaths;
+
 use super::{
-    Attachment, AttachmentGuard, Baseline, Detail, Disposition, Intent, ItemState, Listing,
-    LocalAttachmentAlias, PullContext, PullControl, Reader, records::MergedContent,
+    AttachmentGuard, Baseline, Detail, Disposition, Intent, ItemState, LocalAttachmentAlias,
+    PullContext, PullControl, Reader, records::MergedContent,
 };
+
+type ConfirmationResult<T> = Result<T, ConfirmedWriteError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmedWriteOutcome {
@@ -69,7 +74,7 @@ pub struct ConfirmedWrite<'a, R> {
 /// Apply the read-back checkpoint without publishing a new local note file or catalog title.
 pub fn advance_confirmed_write(
     request: &ConfirmedWrite<'_, impl Reader>,
-) -> Result<ConfirmedWriteOutcome, ConfirmedWriteError> {
+) -> ConfirmationResult<ConfirmedWriteOutcome> {
     let lease = request.store.acquire_writer()?;
     advance_confirmed_write_locked(request, &lease, false, &PullControl::default())
 }
@@ -79,54 +84,33 @@ pub(crate) fn advance_confirmed_write_locked(
     _lease: &store::WriterLease,
     use_archived_attachments: bool,
     control: &PullControl,
-) -> Result<ConfirmedWriteOutcome, ConfirmedWriteError> {
+) -> ConfirmationResult<ConfirmedWriteOutcome> {
     request.store.require_active(request.source)?;
-    if request.store.workspace().descriptor() != request.workspace.descriptor() {
-        return Err(store::Error::ForeignStore.into());
-    }
+    request.store.require_workspace(request.workspace)?;
     let operation = Outbox::open(request.store)?
         .operations(request.source)?
         .into_iter()
         .find(|operation| operation.id == request.operation_id)
         .ok_or(outbox::Error::MissingOperation)?;
-    let confirmation = Confirmation::read(&operation)?;
-    confirmation.check_detail(request.detail)?;
+    let confirmation = Confirmation::read(&operation, request.detail)?;
     let mapping = request.mapping(&confirmation.remote.notebook_id)?;
-
-    let Some(binding) = request.binding(&confirmation, &operation)? else {
-        if operation.change.kind != ChangeKind::Create {
-            return Err(ConfirmedWriteError::BindingChanged);
+    let binding = request.binding(&confirmation)?;
+    match binding {
+        Some(base) if operation.change.kind == ChangeKind::Move => {
+            return request.advance_move(base, &confirmation, &mapping, control);
         }
-        return request.bind_created_note(
-            &confirmation,
-            &operation,
-            &mapping,
-            use_archived_attachments,
-        );
-    };
-    if operation.change.kind == ChangeKind::Move {
-        return request.advance_move(binding, &operation, &confirmation, &mapping, control);
+        Some(base) if base.version == confirmation.remote.version => {
+            request.reconcile_applied_binding(base, &confirmation, &mapping)?;
+            return Ok(ConfirmedWriteOutcome::AlreadyApplied);
+        }
+        Some(ref base) if confirmation.base.is_none_or(|origin| base.version != origin.version) => {
+            return Err(BindingChanged);
+        }
+        None if operation.change.kind != ChangeKind::Create => return Err(BindingChanged),
+        _ => {}
     }
-    if binding.version == confirmation.remote.version {
-        request.reconcile_applied_binding(binding, &confirmation, &operation, &mapping)?;
-        return Ok(ConfirmedWriteOutcome::AlreadyApplied);
-    }
-    if confirmation.base.is_none_or(|base| binding.version != base.version) {
-        return Err(ConfirmedWriteError::BindingChanged);
-    }
-    request.ensure_no_pending_pull(&binding.object_id)?;
-    if operation.expected_path_tags(request.store, &binding, &mapping)?.is_some_and(|tags| {
-        !outbound_projection::matches_path_tags(&request.detail.metadata, &tags)
-    }) {
-        return Err(ConfirmedWriteError::ReadBackMismatch);
-    }
-    let prepared = confirmation.rebuild_candidate(
-        request.store,
-        ConfirmedOrigin::Bound(&binding),
-        &operation,
-        &mapping,
-    )?;
-    request.advance_binding(&binding, prepared, &confirmation, &mapping, use_archived_attachments)
+    request.advance_content(binding.as_ref(), &confirmation, &mapping, use_archived_attachments)?;
+    Ok(ConfirmedWriteOutcome::Advanced)
 }
 
 pub(crate) fn create_candidate_path(
@@ -135,7 +119,7 @@ pub(crate) fn create_candidate_path(
     source: &Source,
     note_id: NoteId,
     mapping: &Mapping,
-) -> Result<Option<PathBuf>, ConfirmedWriteError> {
+) -> ConfirmationResult<Option<PathBuf>> {
     let has_sync_history: bool = store
         .connection()
         .query_row(
@@ -212,19 +196,20 @@ fn eligible_path(
     Ok(Some(note.relative_path))
 }
 
+enum WriteOrigin<'a> {
+    Created(PathBuf),
+    Bound(&'a Baseline),
+}
+
 struct Confirmation<'a> {
+    operation: &'a Operation,
     base: Option<&'a RemoteRevision>,
     remote: &'a RemoteRevision,
     content: &'a ExpectedReadBack,
 }
 
-enum ConfirmedOrigin<'a> {
-    Bound(&'a Baseline),
-    Created(&'a Path),
-}
-
 impl<'a> Confirmation<'a> {
-    fn read(operation: &'a Operation) -> Result<Self, ConfirmedWriteError> {
+    fn read(operation: &'a Operation, detail: &Detail) -> ConfirmationResult<Self> {
         let Phase::Confirmed { remote, content } = &operation.phase else {
             return Err(ConfirmedWriteError::Unconfirmed);
         };
@@ -254,80 +239,63 @@ impl<'a> Confirmation<'a> {
             || remote.notebook_id != operation.change.notebook_id
             || content.notebook_id != remote.notebook_id
             || content.disposition != RemoteDisposition::Active
-        {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
-        }
-        Ok(Self { remote, base, content })
-    }
-
-    fn check_detail(&self, detail: &Detail) -> Result<(), ConfirmedWriteError> {
-        if detail.listing.object_id != self.remote.object_id
-            || detail.listing.notebook_id != self.remote.notebook_id
-            || detail.listing.version != self.remote.version
+            || detail.listing.object_id != remote.object_id
+            || detail.listing.notebook_id != remote.notebook_id
+            || detail.listing.version != remote.version
             || detail.listing.disposition != Disposition::Active
-            || detail.listing.title != self.content.title
-            || blake3::hash(detail.html.as_bytes()).to_hex().as_str() != self.content.body_digest
-            || (self.content.attachments.is_empty() && !detail.attachments.is_empty())
+            || detail.listing.title != content.title
+            || blake3::hash(detail.html.as_bytes()).to_hex().as_str() != content.body_digest
+            || (content.attachments.is_empty() && !detail.attachments.is_empty())
         {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
+            return Err(ReadBackMismatch);
         }
-        Ok(())
+        Ok(Self { operation, remote, base, content })
     }
 
-    fn rebuild_candidate(
+    fn verify_request(
         &self,
         store: &Store,
-        origin: ConfirmedOrigin<'_>,
-        operation: &Operation,
+        origin: &WriteOrigin<'_>,
         mapping: &Mapping,
-    ) -> Result<ConfirmedCandidate, ConfirmedWriteError> {
-        let mut preparing = operation.clone();
+    ) -> ConfirmationResult<Option<String>> {
+        let mut preparing = self.operation.clone();
         preparing.phase = Phase::Preparing;
-        let (prepared, binding) = match origin {
-            ConfirmedOrigin::Bound(binding) => (
-                prepare_mapped_edit(store, binding, &preparing, mapping)?
-                    .ok_or(ConfirmedWriteError::ReadBackMismatch)?,
-                Some(binding),
-            ),
-            ConfirmedOrigin::Created(_) if preparing.change.revision.attachments.is_empty() => {
-                (prepare_create(store, &preparing)?, None)
+        let prepared = match origin {
+            WriteOrigin::Bound(base) if preparing.change.kind == ChangeKind::Move => {
+                prepare_move(store, base, &preparing)?
             }
-            ConfirmedOrigin::Created(path) => (
-                prepare_multipart_create(store, &preparing, path).map_err(|error| match error {
-                    outbound_projection::Error::UnverifiedAttachment => {
-                        ConfirmedWriteError::BindingChanged
-                    }
+            WriteOrigin::Bound(base) => {
+                prepare_mapped_edit(store, base, &preparing, mapping)?.ok_or(ReadBackMismatch)?
+            }
+            WriteOrigin::Created(_) if preparing.change.revision.attachments.is_empty() => {
+                prepare_create(store, &preparing)?
+            }
+            WriteOrigin::Created(path) => prepare_multipart_create(store, &preparing, path)
+                .map_err(|error| match error {
+                    outbound_projection::Error::UnverifiedAttachment => BindingChanged,
                     cause => cause.into(),
                 })?,
-                None,
-            ),
         };
         let matches = if prepared.file_digests.is_empty() {
             &prepared.expected == self.content
         } else {
-            outbox::matches_atomic_readback(operation, &prepared.expected, self.content)
+            outbox::matches_atomic_readback(self.operation, &prepared.expected, self.content)
         };
         if !matches {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
+            return Err(ReadBackMismatch);
         }
-        Ok(ConfirmedCandidate {
-            edit_path: operation.edit_path.clone(),
-            kind: operation.change.kind,
-            title: prepared
-                .request
-                .parameters()
-                .contains_key("title")
-                .then(|| operation.change.revision.title.clone()),
-            local_attachment_aliases: self.attachment_aliases(binding, operation)?,
-            markdown_digest: preparing.change.revision.markdown_digest,
-        })
+        Ok(prepared
+            .request
+            .parameters()
+            .contains_key("title")
+            .then(|| preparing.change.revision.title.clone()))
     }
 
     fn attachment_aliases(
         &self,
         binding: Option<&Baseline>,
-        operation: &Operation,
-    ) -> Result<Vec<LocalAttachmentAlias>, ConfirmedWriteError> {
+    ) -> ConfirmationResult<Vec<LocalAttachmentAlias>> {
+        let operation = self.operation;
         let mut aliases = BTreeMap::new();
         if let Some(binding) = binding {
             for alias in &binding.local_attachment_aliases {
@@ -348,12 +316,12 @@ impl<'a> Confirmation<'a> {
                 .filter(|remote| {
                     self.content.attachments.contains(remote) && remote.digest == asset.digest
                 })
-                .ok_or(ConfirmedWriteError::ReadBackMismatch)?;
+                .ok_or(ReadBackMismatch)?;
             if path.as_os_str().is_empty()
                 || path.components().any(|part| !matches!(part, Component::Normal(_)))
                 || !updated_paths.insert(path)
             {
-                return Err(ConfirmedWriteError::ReadBackMismatch);
+                return Err(ReadBackMismatch);
             }
             aliases.insert(
                 path.clone(),
@@ -369,95 +337,20 @@ impl<'a> Confirmation<'a> {
     }
 }
 
-struct ConfirmedCandidate {
-    edit_path: Option<PathBuf>,
-    kind: ChangeKind,
-    title: Option<String>,
-    markdown_digest: String,
-    local_attachment_aliases: Vec<LocalAttachmentAlias>,
-}
-
-struct ArchivedAttachmentReader<'a> {
-    store: &'a Store,
-    detail: &'a Detail,
-    attachment_digests: BTreeMap<(&'a str, &'a str), &'a str>,
-}
-
-impl<'a> ArchivedAttachmentReader<'a> {
-    fn new(
-        store: &'a Store,
-        detail: &'a Detail,
-        expected: &'a [UploadedAttachment],
-    ) -> Result<Self, ConfirmedWriteError> {
-        let attachment_digests = expected
-            .iter()
-            .map(|attachment| {
-                (
-                    (attachment.file_id.as_str(), attachment.reference.as_str()),
-                    attachment.digest.as_str(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let listed = detail.attachments.iter().map(attachment_identity).collect::<BTreeSet<_>>();
-        if attachment_digests.len() != expected.len()
-            || !attachment_digests.keys().copied().eq(listed)
-        {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
-        }
-        Ok(Self { store, detail, attachment_digests })
-    }
-}
-
-impl Reader for ArchivedAttachmentReader<'_> {
-    fn list(&self) -> io::Result<Vec<Listing>> {
-        Ok(vec![self.detail.listing.clone()])
-    }
-
-    fn detail(&self, listing: &Listing) -> io::Result<Detail> {
-        if *listing != self.detail.listing {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "写入检查点的远端身份不一致"));
-        }
-        Ok(self.detail.clone())
-    }
-
-    fn download(
-        &self,
-        note: &Detail,
-        attachment: &Attachment,
-        mut output: &mut dyn Write,
-    ) -> io::Result<()> {
-        if note.listing != self.detail.listing {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "写入检查点的远端身份不一致"));
-        }
-        let digest =
-            self.attachment_digests.get(&attachment_identity(attachment)).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "写入检查点缺少已核对的附件")
-            })?;
-        self.store.copy_object(digest, &mut output).map_err(io::Error::other)
-    }
-}
-
-fn attachment_identity(attachment: &Attachment) -> (&str, &str) {
-    (&attachment.file_id, &attachment.reference)
-}
-
 impl<R: Reader> ConfirmedWrite<'_, R> {
-    fn mapping(&self, notebook_id: &str) -> Result<Mapping, ConfirmedWriteError> {
+    fn mapping(&self, notebook_id: &str) -> ConfirmationResult<Mapping> {
         let mapping = self
             .store
             .mappings(self.source)?
             .into_iter()
             .find(|mapping| mapping.notebook_id == notebook_id)
-            .ok_or(ConfirmedWriteError::BindingChanged)?;
+            .ok_or(BindingChanged)?;
         self.store.validate_mapping_path(&mapping.directory)?;
         Ok(mapping)
     }
 
-    fn binding(
-        &self,
-        confirmation: &Confirmation<'_>,
-        operation: &Operation,
-    ) -> Result<Option<Baseline>, ConfirmedWriteError> {
+    fn binding(&self, confirmation: &Confirmation<'_>) -> ConfirmationResult<Option<Baseline>> {
+        let operation = confirmation.operation;
         let binding = self.store.baselines(self.source)?.into_iter().find(|binding| {
             binding.object_id == confirmation.remote.object_id
                 || binding.note_id == operation.note_id
@@ -471,26 +364,16 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
                             .base
                             .is_some_and(|base| base.notebook_id == binding.notebook_id)))
         }) {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
         Ok(binding)
     }
 
-    fn ensure_no_pending_pull(&self, object_id: &str) -> Result<(), ConfirmedWriteError> {
-        if self.store.intent(self.source, object_id)?.is_some() {
-            return Err(ConfirmedWriteError::PendingPull);
-        }
-        self.ensure_no_conflict(object_id)
-    }
-
-    fn ensure_no_conflict(&self, object_id: &str) -> Result<(), ConfirmedWriteError> {
-        if self
-            .store
-            .conflicts(self.source)?
-            .iter()
-            .any(|conflict| conflict.remote.object_id == object_id)
+    fn ensure_available(&self, object_id: &str, kind: ChangeKind) -> ConfirmationResult<()> {
+        if (kind != ChangeKind::Move && self.store.intent(self.source, object_id)?.is_some())
+            || self.store.conflict(self.source, object_id)?.is_some()
         {
-            return Err(ConfirmedWriteError::PendingPull);
+            return Err(PendingPull);
         }
         Ok(())
     }
@@ -498,52 +381,34 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
     fn advance_move(
         &self,
         binding: Baseline,
-        operation: &Operation,
         confirmation: &Confirmation<'_>,
         destination: &Mapping,
         control: &PullControl,
-    ) -> Result<ConfirmedWriteOutcome, ConfirmedWriteError> {
-        let base = confirmation.base.ok_or(ConfirmedWriteError::BindingChanged)?;
+    ) -> ConfirmationResult<ConfirmedWriteOutcome> {
+        let operation = confirmation.operation;
+        let base = confirmation.base.ok_or(BindingChanged)?;
         let approval = self.current_move_approval(operation, base, destination)?;
         if binding.notebook_id == destination.notebook_id
             && binding.version == confirmation.remote.version
         {
-            if binding.html != confirmation.content.body_digest
-                || binding.title != super::publication::note_title(&self.detail.listing.title)
-                || self.store.object(&binding.html)? != self.detail.html.as_bytes()
-            {
-                return Err(ConfirmedWriteError::BindingChanged);
-            }
-            self.check_snapshot(&binding, confirmation.content)?;
+            self.check_applied(&binding, confirmation)?;
             return Ok(ConfirmedWriteOutcome::AlreadyApplied);
         }
         if binding.notebook_id != base.notebook_id
             || binding.version != base.version
             || !approval.origin.contains_note_path(&binding.relative_path)
         {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
-        self.ensure_no_conflict(&binding.object_id)?;
+        self.ensure_available(&binding.object_id, ChangeKind::Move)?;
         let local_path = self.confirmed_move_path(binding.note_id, approval)?;
-        let mut preparing = operation.clone();
-        preparing.phase = Phase::Preparing;
-        let prepared = prepare_move(self.store, &binding, &preparing)?;
-        if &prepared.expected != confirmation.content {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
-        }
-        let reader =
-            ArchivedAttachmentReader::new(self.store, self.detail, &prepared.expected.attachments)?;
-        let mut target = self.prepare_target(&reader, binding.note_id, local_path, confirmation)?;
-        if target.resources.len() != binding.resources.len()
-            || binding.resources.iter().any(|resource| !target.resources.contains(resource))
-        {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
-        }
+        confirmation.verify_request(self.store, &WriteOrigin::Bound(&binding), destination)?;
+        let mut target = self.prepare_target(confirmation, local_path, true, &binding.resources)?;
         target.local_attachment_aliases.clone_from(&binding.local_attachment_aliases);
         target.title.clone_from(&binding.title);
         target.local_title.clone_from(&binding.local_title);
         if self.confirmed_move_path(target.note_id, approval)? != target.relative_path {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
         self.complete_moved_binding(&binding, target, control)?;
         Ok(ConfirmedWriteOutcome::Advanced)
@@ -554,17 +419,17 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         binding: &Baseline,
         mut target: Baseline,
         control: &PullControl,
-    ) -> Result<(), ConfirmedWriteError> {
+    ) -> ConfirmationResult<()> {
         let staged = self.store.intent(self.source, &binding.object_id)?;
         let old_markdown = binding.expected_local_markdown();
         let archived = self.store.restored_merge_resources(self.source, binding)?;
-        let paths = move_links::AttachmentPaths::for_binding(binding, &archived);
+        let paths = AttachmentPaths::for_binding(binding, &archived);
         if let Some(intent) = self.move_link_intent(binding, &target, &paths)? {
             if self.publish_moved_links(binding, &intent, staged.as_ref(), control, &paths)? {
                 return Ok(());
             }
         } else if staged.is_some() {
-            return Err(ConfirmedWriteError::PendingPull);
+            return Err(PendingPull);
         }
         if old_markdown != target.markdown {
             target.local_markdown = Some(old_markdown.to_owned());
@@ -574,7 +439,7 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             .as_ref()
             != Some(&target.relative_path)
         {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
         self.store.complete(self.source, &target)?;
         Ok(())
@@ -584,14 +449,13 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         &self,
         binding: &Baseline,
         target: &Baseline,
-        paths: &move_links::AttachmentPaths<'_>,
-    ) -> Result<Option<Intent>, ConfirmedWriteError> {
+        paths: &AttachmentPaths<'_>,
+    ) -> ConfirmationResult<Option<Intent>> {
         if paths.is_empty() || binding.relative_path.parent() == target.relative_path.parent() {
             return Ok(None);
         }
         let old_markdown = binding.expected_local_markdown();
-        let original = String::from_utf8(self.store.object(old_markdown)?)
-            .map_err(|_| store::Error::InvalidObject)?;
+        let original = self.store.text_object(old_markdown)?;
         let rebased = move_links::relocate(
             &original,
             &binding.relative_path,
@@ -617,47 +481,10 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             .collect();
         let mut target = target.clone();
         target.local_markdown = (digest != target.markdown).then_some(digest);
-        Ok(Some(Intent {
-            expected_body: Some(old_markdown.to_owned()),
-            expected_title: Some(binding.expected_local_title().to_owned()),
-            expected_local_attachments,
-            target,
-            merged: None,
-            matched_queued_save: None,
-            discarded_queued_saves: Vec::new(),
-        }))
-    }
-
-    fn move_link_intent_for_saved_body(
-        &self,
-        binding: &Baseline,
-        intent: &Intent,
-        saved: &str,
-        saved_title: &str,
-        paths: &move_links::AttachmentPaths<'_>,
-        preserve_target: impl Fn(&Path) -> bool,
-    ) -> Result<Option<Intent>, ConfirmedWriteError> {
-        let original = String::from_utf8(self.store.object(binding.expected_local_markdown())?)
-            .map_err(|_| store::Error::InvalidObject)?;
-        let Some(relocated) = move_links::relocate_later_save(
-            &original,
-            saved,
-            &binding.relative_path,
-            &intent.target.relative_path,
-            paths,
-            preserve_target,
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut intent = intent.clone();
-        intent.expected_body = Some(self.store.put_object(saved.as_bytes())?);
-        intent.expected_title = Some(saved_title.to_owned());
-        intent.merged = Some(MergedContent {
-            markdown_digest: self.store.put_object(relocated.as_bytes())?,
-            title: saved_title.to_owned(),
-            archived_resources: Vec::new(),
-        });
+        let mut intent = Intent::new(target);
+        intent.expected_body = Some(old_markdown.to_owned());
+        intent.expected_title = Some(binding.expected_local_title().to_owned());
+        intent.expected_local_attachments = expected_local_attachments;
         Ok(Some(intent))
     }
 
@@ -667,16 +494,15 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         plan: &Intent,
         staged: Option<&Intent>,
         control: &PullControl,
-        paths: &move_links::AttachmentPaths<'_>,
-    ) -> Result<bool, ConfirmedWriteError> {
+        paths: &AttachmentPaths<'_>,
+    ) -> ConfirmationResult<bool> {
         let staged = self.current_move_link_intent(binding, plan, staged, paths)?;
         let mut intent = staged.unwrap_or(plan).clone();
         let advanced =
             staged.is_some() && publication_started(self.workspace, self.catalog, &intent)?;
-        let local =
-            super::publication::Local::read(self.workspace, self.catalog, Some(&intent.target))?;
+        let local = Local::read(self.workspace, self.catalog, Some(&intent.target))?;
         if local.path.as_ref() != Some(&intent.target.relative_path) {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
         if !advanced && local.digest.as_deref() == Some(intent.published_markdown()) {
             self.store.complete(self.source, &intent.target)?;
@@ -691,30 +517,26 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             else {
                 return Ok(false);
             };
-            let saved = super::local_attachments::verified_markdown(
+            let saved = local_attachments::verified_markdown(
                 self.workspace,
                 &intent.target.relative_path,
                 digest,
             )
             .map_err(super::Error::from)?;
-            let Some(relocated) = self.move_link_intent_for_saved_body(
-                binding,
-                plan,
-                &saved,
-                title,
-                paths,
-                |path| move_links::has_current_link_target(self.workspace, path),
-            )?
+            let Some(relocated) =
+                plan.clone().relocate_save(self.store, binding, &saved, title, paths, |path| {
+                    move_links::has_current_link_target(self.workspace, path)
+                })?
             else {
                 return Ok(false);
             };
             intent = relocated;
         }
         if !advanced
-            && !super::local_attachments::verify(self.workspace, &intent.expected_local_attachments)
+            && !local_attachments::verify(self.workspace, &intent.expected_local_attachments)
                 .map_err(super::Error::from)?
         {
-            let Some(observed) = super::local_attachments::capture_present_guards(
+            let Some(observed) = local_attachments::capture_present_guards(
                 self.workspace,
                 &intent.expected_local_attachments,
             )
@@ -730,20 +552,12 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         if staged != Some(&intent) {
             self.store.stage(self.source, &intent)?;
         }
-        let context = PullContext {
-            workspace: self.workspace,
-            catalog: self.catalog,
-            store: self.store,
-            source: self.source,
-            reader: self.reader,
-            control,
-            emit: &|_| {},
-            attachment_hints: None,
-        };
+        let Self { workspace, catalog, store, source, reader, .. } = *self;
+        let context = PullContext::silent(workspace, catalog, store, source, reader, control);
         match context.apply_staged(&intent, Some(binding))? {
             ItemState::Applied => Ok(true),
             ItemState::Deferred => Err(ConfirmedWriteError::EditorProtected),
-            _ => Err(ConfirmedWriteError::PendingPull),
+            _ => Err(PendingPull),
         }
     }
 
@@ -752,23 +566,24 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         binding: &Baseline,
         intent: &Intent,
         staged: Option<&'a Intent>,
-        paths: &move_links::AttachmentPaths<'_>,
-    ) -> Result<Option<&'a Intent>, ConfirmedWriteError> {
+        paths: &AttachmentPaths<'_>,
+    ) -> ConfirmationResult<Option<&'a Intent>> {
         let Some(staged) = staged else { return Ok(None) };
         let planned_paths =
             intent.expected_local_attachments.iter().map(|guard| &guard.relative_path);
         let staged_paths =
             staged.expected_local_attachments.iter().map(|guard| &guard.relative_path);
         if !planned_paths.eq(staged_paths) {
-            return Err(ConfirmedWriteError::PendingPull);
+            return Err(PendingPull);
         }
         let mut previous = if staged.merged.is_some() {
-            let digest = staged.expected_body.as_deref().ok_or(ConfirmedWriteError::PendingPull)?;
-            let title = staged.expected_title.as_deref().ok_or(ConfirmedWriteError::PendingPull)?;
-            let saved = String::from_utf8(self.store.object(digest)?)
-                .map_err(|_| store::Error::InvalidObject)?;
-            self.move_link_intent_for_saved_body(binding, intent, &saved, title, paths, |_| false)?
-                .ok_or(ConfirmedWriteError::PendingPull)?
+            let digest = staged.expected_body.as_deref().ok_or(PendingPull)?;
+            let title = staged.expected_title.as_deref().ok_or(PendingPull)?;
+            let saved = self.store.text_object(digest)?;
+            intent
+                .clone()
+                .relocate_save(self.store, binding, &saved, title, paths, |_| false)?
+                .ok_or(PendingPull)?
         } else {
             intent.clone()
         };
@@ -778,11 +593,11 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         }
         let old_path = &staged.target.relative_path;
         if old_path.parent() != intent.target.relative_path.parent() {
-            return Err(ConfirmedWriteError::PendingPull);
+            return Err(PendingPull);
         }
         previous.target.relative_path.clone_from(old_path);
         if &previous != staged || publication_started(self.workspace, self.catalog, staged)? {
-            return Err(ConfirmedWriteError::PendingPull);
+            return Err(PendingPull);
         }
         Ok(None)
     }
@@ -792,14 +607,13 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         operation: &'a Operation,
         base: &RemoteRevision,
         destination: &Mapping,
-    ) -> Result<&'a MoveApproval, ConfirmedWriteError> {
-        let approval =
-            operation.move_approval.as_ref().ok_or(ConfirmedWriteError::BindingChanged)?;
+    ) -> ConfirmationResult<&'a MoveApproval> {
+        let approval = operation.move_approval.as_ref().ok_or(BindingChanged)?;
         if approval.origin != self.mapping(&base.notebook_id)?
             || approval.destination != *destination
             || !destination.contains_note_path(&approval.local_path)
         {
-            return Err(ConfirmedWriteError::BindingChanged);
+            return Err(BindingChanged);
         }
         Ok(approval)
     }
@@ -808,28 +622,23 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         &self,
         note_id: NoteId,
         approval: &MoveApproval,
-    ) -> Result<PathBuf, ConfirmedWriteError> {
+    ) -> ConfirmationResult<PathBuf> {
         checked_note_path(self.workspace, self.catalog, note_id, |path| {
             !is_workspace_resource_path(path) && path.parent() == approval.local_path.parent()
         })
         .map_err(super::Error::from)?
-        .ok_or(ConfirmedWriteError::BindingChanged)
+        .ok_or(BindingChanged)
     }
 
     fn reconcile_applied_binding(
         &self,
         mut baseline: Baseline,
         confirmation: &Confirmation<'_>,
-        operation: &Operation,
         mapping: &Mapping,
-    ) -> Result<(), ConfirmedWriteError> {
-        if baseline.html != confirmation.content.body_digest
-            || self.store.object(&baseline.html)? != self.detail.html.as_bytes()
-        {
-            return Err(ConfirmedWriteError::BindingChanged);
-        }
-        self.check_snapshot(&baseline, confirmation.content)?;
-        let aliases = confirmation.attachment_aliases(Some(&baseline), operation)?;
+    ) -> ConfirmationResult<()> {
+        let operation = confirmation.operation;
+        self.check_applied(&baseline, confirmation)?;
+        let aliases = confirmation.attachment_aliases(Some(&baseline))?;
         let current_path =
             self.bound_note_path(&baseline, mapping, operation.edit_path.as_deref())?;
         let path_changed =
@@ -840,53 +649,99 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
                 baseline.relative_path = path;
             }
             if !self.store.update_binding_metadata(self.source, &baseline)? {
-                return Err(ConfirmedWriteError::BindingChanged);
+                return Err(BindingChanged);
             }
         }
         Ok(())
     }
 
-    fn advance_binding(
+    fn check_applied(
         &self,
-        binding: &Baseline,
-        prepared: ConfirmedCandidate,
+        base: &Baseline,
+        confirmation: &Confirmation<'_>,
+    ) -> ConfirmationResult<()> {
+        if base.html != confirmation.content.body_digest
+            || (confirmation.operation.change.kind == ChangeKind::Move
+                && base.title != super::publication::note_title(&self.detail.listing.title))
+            || self.store.object(&base.html)? != self.detail.html.as_bytes()
+        {
+            return Err(BindingChanged);
+        }
+        self.check_snapshot(base, confirmation.content)
+    }
+
+    fn advance_content(
+        &self,
+        base: Option<&Baseline>,
         confirmation: &Confirmation<'_>,
         mapping: &Mapping,
-        use_archived_attachments: bool,
-    ) -> Result<ConfirmedWriteOutcome, ConfirmedWriteError> {
-        let mut baseline_for_identity = binding.clone();
-        baseline_for_identity.version.clone_from(&confirmation.remote.version);
-        self.check_metadata(&baseline_for_identity)?;
-        let current_path = self
-            .bound_note_path(binding, mapping, prepared.edit_path.as_deref())?
-            .ok_or(ConfirmedWriteError::BindingChanged)?;
-        let mut target = self.publish_target(
-            binding.note_id,
-            current_path,
-            confirmation,
-            use_archived_attachments,
-            &binding.resources,
-        )?;
-        target.local_attachment_aliases = prepared.local_attachment_aliases;
-        if let Some(title) = prepared.title {
+        archived: bool,
+    ) -> ConfirmationResult<()> {
+        let operation = confirmation.operation;
+        let kind = operation.change.kind;
+        let Self { store, source, catalog, .. } = *self;
+        self.ensure_available(&confirmation.remote.object_id, kind)?;
+        if let Some(base) = base
+            && let Some(tags) = operation.expected_path_tags(store, base, mapping)?
+            && !outbound_projection::matches_path_tags(&self.detail.metadata, &tags)
+        {
+            return Err(ReadBackMismatch);
+        }
+        let current_path = || match base {
+            Some(base) => self
+                .bound_note_path(base, mapping, operation.edit_path.as_deref())?
+                .ok_or(BindingChanged),
+            None => create_candidate_path(store, catalog, source, operation.note_id, mapping)?
+                .ok_or(BindingChanged),
+        };
+        let origin = match base {
+            Some(base) => WriteOrigin::Bound(base),
+            None => WriteOrigin::Created(current_path()?),
+        };
+        let title = confirmation.verify_request(store, &origin, mapping)?;
+        let aliases = confirmation.attachment_aliases(base)?;
+        if let Some(base) = base {
+            let mut identity = base.clone();
+            identity.version.clone_from(&confirmation.remote.version);
+            self.check_metadata(&identity)?;
+        }
+        let path = match origin {
+            WriteOrigin::Bound(_) => current_path()?,
+            WriteOrigin::Created(path) => path,
+        };
+        let retained = base.map_or(&[][..], |base| base.resources.as_slice());
+        let mut target = self.prepare_target(confirmation, path, archived, retained)?;
+        for resource in &target.resources {
+            publish_resource(self.workspace, store, resource, target.note_id)?;
+        }
+        if current_path()? != target.relative_path {
+            return Err(BindingChanged);
+        }
+        target.local_attachment_aliases = aliases;
+        if let Some(title) = title {
             target.title = title;
         } else {
-            target.title.clone_from(&binding.title);
-            target.local_title.clone_from(&binding.local_title);
+            let base = base.ok_or(ReadBackMismatch)?;
+            target.title.clone_from(&base.title);
+            target.local_title.clone_from(&base.local_title);
         }
-        if prepared.kind == ChangeKind::Rename {
-            target.markdown.clone_from(&binding.markdown);
-            target.local_markdown.clone_from(&binding.local_markdown);
+        if kind == ChangeKind::Rename {
+            let base = base.ok_or(BindingChanged)?;
+            target.markdown.clone_from(&base.markdown);
+            target.local_markdown.clone_from(&base.local_markdown);
         } else {
-            target.local_markdown = Some(prepared.markdown_digest);
+            target.local_markdown = Some(operation.change.revision.markdown_digest.clone());
         }
-        if self.bound_note_path(binding, mapping, prepared.edit_path.as_deref())?.as_ref()
-            != Some(&target.relative_path)
-        {
-            return Err(ConfirmedWriteError::BindingChanged);
+        if base.is_none() && operation.expected_path_tags(store, &target, mapping)?.is_some() {
+            let transaction =
+                store.connection().unchecked_transaction().map_err(store::Error::from)?;
+            Store::publish_baseline(&transaction, source, &target)?;
+            Outbox::enqueue_created_path_tag(&transaction, source, operation)?;
+            transaction.commit().map_err(store::Error::from)?;
+        } else {
+            store.complete(source, &target)?;
         }
-        self.store.complete(self.source, &target)?;
-        Ok(ConfirmedWriteOutcome::Advanced)
+        Ok(())
     }
 
     fn bound_note_path(
@@ -894,7 +749,7 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         binding: &Baseline,
         mapping: &Mapping,
         approved_path: Option<&Path>,
-    ) -> Result<Option<PathBuf>, ConfirmedWriteError> {
+    ) -> ConfirmationResult<Option<PathBuf>> {
         if approved_path.is_some_and(|path| {
             !mapping.directory.as_os_str().is_empty() || !mapping.contains_note_path(path)
         }) || binding.notebook_id != mapping.notebook_id
@@ -907,102 +762,49 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
             .map_err(super::Error::from)?)
     }
 
-    fn bind_created_note(
-        &self,
-        confirmation: &Confirmation<'_>,
-        operation: &Operation,
-        mapping: &Mapping,
-        use_archived_attachments: bool,
-    ) -> Result<ConfirmedWriteOutcome, ConfirmedWriteError> {
-        self.ensure_no_pending_pull(&confirmation.remote.object_id)?;
-        let path = self.created_note_path(operation.note_id, mapping)?;
-        let prepared = confirmation.rebuild_candidate(
-            self.store,
-            ConfirmedOrigin::Created(&path),
-            operation,
-            mapping,
-        )?;
-        let mut target = self.publish_target(
-            operation.note_id,
-            path,
-            confirmation,
-            use_archived_attachments,
-            &[],
-        )?;
-        if self.created_note_path(operation.note_id, mapping)? != target.relative_path {
-            return Err(ConfirmedWriteError::BindingChanged);
-        }
-        target.title = prepared.title.ok_or(ConfirmedWriteError::ReadBackMismatch)?;
-        target.local_markdown = Some(prepared.markdown_digest);
-        target.local_attachment_aliases = prepared.local_attachment_aliases;
-        if operation.expected_path_tags(self.store, &target, mapping)?.is_some() {
-            let transaction =
-                self.store.connection().unchecked_transaction().map_err(store::Error::from)?;
-            Store::publish_baseline(&transaction, self.source, &target)?;
-            Outbox::enqueue_created_path_tag(&transaction, self.source, operation)?;
-            transaction.commit().map_err(store::Error::from)?;
-        } else {
-            self.store.complete(self.source, &target)?;
-        }
-        Ok(ConfirmedWriteOutcome::Advanced)
-    }
-
-    fn created_note_path(
-        &self,
-        note_id: NoteId,
-        mapping: &Mapping,
-    ) -> Result<PathBuf, ConfirmedWriteError> {
-        create_candidate_path(self.store, self.catalog, self.source, note_id, mapping)?
-            .ok_or(ConfirmedWriteError::BindingChanged)
-    }
-
-    fn publish_target(
-        &self,
-        note_id: NoteId,
-        path: PathBuf,
-        confirmation: &Confirmation<'_>,
-        use_archived_attachments: bool,
-        retained: &[super::Resource],
-    ) -> Result<Baseline, ConfirmedWriteError> {
-        let target = if use_archived_attachments {
-            let reader = ArchivedAttachmentReader::new(
-                self.store,
-                self.detail,
-                &confirmation.content.attachments,
-            )?;
-            self.prepare_target(&reader, note_id, path, confirmation)?
-        } else {
-            self.prepare_target(self.reader, note_id, path, confirmation)?
-        };
-        if retained.iter().any(|entry| !target.resources.contains(entry)) {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
-        }
-        for resource in &target.resources {
-            publish_resource(self.workspace, self.store, resource, target.note_id)?;
-        }
-        Ok(target)
-    }
-
     fn prepare_target(
         &self,
-        reader: &impl Reader,
-        note_id: NoteId,
-        path: PathBuf,
         confirmation: &Confirmation<'_>,
-    ) -> Result<Baseline, ConfirmedWriteError> {
+        path: PathBuf,
+        archived: bool,
+        retained: &[super::Resource],
+    ) -> ConfirmationResult<Baseline> {
+        let Self { workspace, catalog, store, source, reader, detail, .. } = *self;
         let control = PullControl::default();
-        let context = PullContext {
-            workspace: self.workspace,
-            catalog: self.catalog,
-            store: self.store,
-            source: self.source,
-            reader,
-            control: &control,
-            emit: &|_| {},
-            attachment_hints: None,
+        let context = PullContext::silent(workspace, catalog, store, source, reader, &control);
+        let archive = if archived {
+            let expected = &confirmation.content.attachments;
+            let archive = expected
+                .iter()
+                .map(|a| ((&a.file_id, &a.reference), a.digest.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            let listed = detail
+                .attachments
+                .iter()
+                .map(|a| (&a.file_id, &a.reference))
+                .collect::<BTreeSet<_>>();
+            if archive.len() != expected.len() || !archive.keys().copied().eq(listed) {
+                return Err(ReadBackMismatch);
+            }
+            Some(archive)
+        } else {
+            None
         };
-        let target = prepare_at(&context, self.detail, note_id, path)?;
+        let target = prepare_snapshot(
+            &context,
+            detail,
+            confirmation.operation.note_id,
+            path,
+            &[],
+            archive.as_ref(),
+        )?;
         self.check_snapshot(&target, confirmation.content)?;
+        if (confirmation.operation.change.kind == ChangeKind::Move
+            && target.resources.len() != retained.len())
+            || retained.iter().any(|entry| !target.resources.contains(entry))
+        {
+            return Err(ReadBackMismatch);
+        }
         Ok(target)
     }
 
@@ -1010,22 +812,55 @@ impl<R: Reader> ConfirmedWrite<'_, R> {
         &self,
         baseline: &Baseline,
         content: &ExpectedReadBack,
-    ) -> Result<(), ConfirmedWriteError> {
+    ) -> ConfirmationResult<()> {
         self.check_metadata(baseline)?;
-        let manifest = Manifest::load(&self.detail.metadata, baseline)
-            .map_err(|_| ConfirmedWriteError::ReadBackMismatch)?;
+        let manifest =
+            Manifest::load(&self.detail.metadata, baseline).map_err(|_| ReadBackMismatch)?;
         if manifest.retained != content.attachments {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
+            return Err(ReadBackMismatch);
         }
         Ok(())
     }
 
-    fn check_metadata(&self, baseline: &Baseline) -> Result<(), ConfirmedWriteError> {
+    fn check_metadata(&self, baseline: &Baseline) -> ConfirmationResult<()> {
         let (title, _) = remote_identity(&self.detail.metadata, baseline, &self.detail.html)
-            .map_err(|_| ConfirmedWriteError::ReadBackMismatch)?;
+            .map_err(|_| ReadBackMismatch)?;
         if title != self.detail.listing.title {
-            return Err(ConfirmedWriteError::ReadBackMismatch);
+            return Err(ReadBackMismatch);
         }
         Ok(())
+    }
+}
+
+impl Intent {
+    pub(in crate::engine) fn relocate_save(
+        mut self,
+        store: &Store,
+        base: &Baseline,
+        saved: &str,
+        title: &str,
+        paths: &AttachmentPaths<'_>,
+        preserve: impl Fn(&Path) -> bool,
+    ) -> Result<Option<Self>, store::Error> {
+        let original = store.text_object(base.expected_local_markdown())?;
+        let Some(markdown) = move_links::relocate_later_save(
+            &original,
+            saved,
+            &base.relative_path,
+            &self.target.relative_path,
+            paths,
+            preserve,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.expected_body = Some(store.put_object(saved.as_bytes())?);
+        self.expected_title = Some(title.to_owned());
+        self.merged = Some(MergedContent {
+            markdown_digest: store.put_object(markdown.as_bytes())?,
+            title: title.to_owned(),
+            archived_resources: Vec::new(),
+        });
+        Ok(Some(self))
     }
 }

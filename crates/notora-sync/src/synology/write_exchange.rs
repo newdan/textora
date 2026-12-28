@@ -3,8 +3,8 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use reqwest::blocking::Response;
 use reqwest::blocking::multipart::{Form, Part};
+use reqwest::blocking::{RequestBuilder, Response};
 use serde_json::Value;
 use url::Url;
 
@@ -235,42 +235,16 @@ impl Session {
         source: &Source,
         notebook_id: &str,
         candidate: &CandidateRequest<'_>,
-        may_start: impl FnOnce() -> bool,
-    ) -> Result<Submission, Error> {
-        self.submit_create_request(grant, source, notebook_id, candidate, Vec::new(), may_start)
-    }
-
-    pub(crate) fn submit_multipart_create_with_gate(
-        &self,
-        grant: &WriteGrant,
-        source: &Source,
-        notebook_id: &str,
-        candidate: &CandidateRequest<'_>,
         files: Vec<WriteAttachment>,
         may_start: impl FnOnce() -> bool,
     ) -> Result<Submission, Error> {
-        if !grant.allows_create_attachments() {
+        if !files.is_empty() && !grant.allows_create_attachments() {
             return Err(Error::new(
                 ErrorKind::AccessDenied,
                 CREATE_OPERATION,
                 "write grant does not authorize multipart creation",
             ));
         }
-        if files.is_empty() {
-            return Err(Error::protocol(CREATE_OPERATION, "multipart creation requires originals"));
-        }
-        self.submit_create_request(grant, source, notebook_id, candidate, files, may_start)
-    }
-
-    fn submit_create_request(
-        &self,
-        grant: &WriteGrant,
-        source: &Source,
-        notebook_id: &str,
-        candidate: &CandidateRequest<'_>,
-        files: Vec<WriteAttachment>,
-        may_start: impl FnOnce() -> bool,
-    ) -> Result<Submission, Error> {
         if !grant.allows_create() {
             return Err(Error::new(
                 ErrorKind::AccessDenied,
@@ -335,17 +309,18 @@ impl Session {
         candidate: &CandidateRequest<'_>,
         files: Vec<WriteAttachment>,
     ) -> Result<Option<RemoteRevision>, Error> {
-        self.submit_multipart_create_with_gate(grant, source, notebook_id, candidate, files, || {
-            true
-        })
-        .and_then(|submission| match submission {
-            Submission::Revision(receipt) => Ok(Some(receipt)),
-            Submission::Acknowledged | Submission::NotSent => Ok(None),
-            Submission::BaseRejected => Err(Error::protocol(
-                CREATE_OPERATION,
-                "creation cannot report a rejected edit base",
-            )),
-        })
+        if files.is_empty() {
+            return Err(Error::protocol(CREATE_OPERATION, "multipart creation requires originals"));
+        }
+        self.submit_create_with_gate(grant, source, notebook_id, candidate, files, || true)
+            .and_then(|submission| match submission {
+                Submission::Revision(receipt) => Ok(Some(receipt)),
+                Submission::Acknowledged | Submission::NotSent => Ok(None),
+                Submission::BaseRejected => Err(Error::protocol(
+                    CREATE_OPERATION,
+                    "creation cannot report a rejected edit base",
+                )),
+            })
     }
 
     #[cfg(test)]
@@ -490,53 +465,60 @@ impl Session {
         may_start: impl FnOnce() -> bool,
         read_reply: impl FnOnce(Response) -> Result<T, Error>,
     ) -> Result<Option<T>, Error> {
-        let mut url = self.client.endpoint(location, call.operation)?;
-        let encoded = candidate
-            .parameters()
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.to_string()))
-            .collect::<Vec<_>>();
-        let fields =
-            encoded.iter().map(|(name, value)| (*name, value.as_str())).collect::<Vec<_>>();
         let file_count = files.len();
+        let request = self.write_request(location, call, candidate, files)?;
+        if !may_start() {
+            return Ok(None);
+        }
+        let exchange = || {
+            request
+                .send()
+                .map_err(|error| Error::network(call.operation, &error))
+                .and_then(read_reply)
+        };
+        match diagnostic {
+            Some(diagnostic) => self
+                .observe(diagnostic, exchange, |_| Some(DiagnosticCount::Attachments(file_count))),
+            None => exchange(),
+        }
+        .map(Some)
+    }
+
+    fn write_request(
+        &self,
+        location: &str,
+        call: Call,
+        candidate: &CandidateRequest<'_>,
+        files: Vec<WriteAttachment>,
+    ) -> Result<RequestBuilder, Error> {
+        let mut url = self.client.endpoint(location, call.operation)?;
         self.with_session_fields(call, &[], SidFormat::Plain, |session_fields, token| {
             let version = call.version.to_string();
             let base_fields =
                 [("api", call.api), ("method", call.method), ("version", version.as_str())];
             let routing = base_fields.into_iter().chain(session_fields.iter().copied());
-            let request = if files.is_empty() {
-                let form = routing.chain(fields.iter().copied()).collect::<Vec<_>>();
-                self.client.post(url, token).form(&form)
-            } else {
-                // DSM routes multipart uploads before reading their form body.
-                url.query_pairs_mut()
-                    .extend_pairs(routing.filter(|(name, _)| *name != "SynoToken"));
-                let mut form = fields.into_iter().fold(Form::new(), |form, (key, value)| {
-                    form.text(key.to_owned(), value.to_owned())
-                });
-                for (file, attachment) in candidate.files().iter().zip(files) {
-                    let part = Part::reader_with_length(attachment.reader, attachment.length)
-                        .file_name(file.filename.to_owned());
-                    form = form.part(file.field.clone(), part);
-                }
-                self.client.post(url, token).multipart(form)
-            };
-            if !may_start() {
-                return Ok(None);
+            let fields = candidate
+                .parameters()
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.to_string()));
+            if files.is_empty() {
+                let encoded = fields.collect::<Vec<_>>();
+                let form = routing
+                    .chain(encoded.iter().map(|(key, value)| (*key, value.as_str())))
+                    .collect::<Vec<_>>();
+                return Ok(self.client.post(url, token).form(&form));
             }
-            let exchange = || {
-                request
-                    .send()
-                    .map_err(|error| Error::network(call.operation, &error))
-                    .and_then(read_reply)
-            };
-            match diagnostic {
-                Some(diagnostic) => self.observe(diagnostic, exchange, |_| {
-                    Some(DiagnosticCount::Attachments(file_count))
-                }),
-                None => exchange(),
+
+            // DSM routes multipart uploads before reading their form body.
+            url.query_pairs_mut().extend_pairs(routing.filter(|(name, _)| *name != "SynoToken"));
+            let mut form =
+                fields.fold(Form::new(), |form, (key, value)| form.text(key.to_owned(), value));
+            for (file, attachment) in candidate.files().iter().zip(files) {
+                let part = Part::reader_with_length(attachment.reader, attachment.length)
+                    .file_name(file.filename.to_owned());
+                form = form.part(file.field.clone(), part);
             }
-            .map(Some)
+            Ok(self.client.post(url, token).multipart(form))
         })
     }
 }

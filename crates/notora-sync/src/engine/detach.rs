@@ -5,7 +5,7 @@ mod links;
 use std::collections::HashSet;
 
 use notora_core::NoteId;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, params};
 
 use crate::outbox::Outbox;
 use crate::store::{Error as StoreError, Source, Store, read_note_id};
@@ -106,19 +106,18 @@ pub fn confirm_detach_with_control(
     if changed != 1 {
         return Err(DetachError::StaleConfirmation);
     }
-    archive_staged_publication(&transaction, source, &baseline.object_id)?;
-    crate::conflict::archive_current_snapshot(&transaction, source, &baseline.object_id)?;
+    let source_id = source.id.to_string();
+    let key = [source_id.as_str(), baseline.object_id.as_str()];
     transaction
         .execute(
-            "DELETE FROM conflicts WHERE source_id = ?1 AND object_id = ?2",
-            params![source.id.to_string(), baseline.object_id],
+            "INSERT INTO detached_publications (source_id, object_id, record)
+         SELECT source_id, object_id, record FROM intents WHERE source_id = ?1 AND object_id = ?2",
+            key,
         )
         .map_err(StoreError::from)?;
+    Store::finish_sync_record(&transaction, source, &baseline.object_id)?;
     transaction
-        .execute(
-            "DELETE FROM bindings WHERE source_id = ?1 AND object_id = ?2",
-            params![source.id.to_string(), baseline.object_id],
-        )
+        .execute("DELETE FROM bindings WHERE source_id = ?1 AND object_id = ?2", key)
         .map_err(StoreError::from)?;
     links::finish(
         store,
@@ -134,24 +133,6 @@ pub fn confirm_detach_with_control(
         DetachOutcome::Detached,
         repair.as_ref().map(|intent| intent.published_markdown().to_owned()),
     ))
-}
-
-fn archive_staged_publication(
-    transaction: &Transaction<'_>,
-    source: &Source,
-    object_id: &str,
-) -> Result<(), StoreError> {
-    let source_id = source.id.to_string();
-    transaction.execute(
-        "INSERT INTO detached_publications (source_id, object_id, record)
-         SELECT source_id, object_id, record FROM intents WHERE source_id = ?1 AND object_id = ?2",
-        params![source_id, object_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM intents WHERE source_id = ?1 AND object_id = ?2",
-        params![source_id, object_id],
-    )?;
-    Ok(())
 }
 
 impl Store {

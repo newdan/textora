@@ -312,3 +312,48 @@ fn pulls_do_not_borrow_create_receipts_from_another_source() {
     assert_ne!(report.items[0].note_id, Some(operation.note_id));
     assert_eq!(*remote.fetched.borrow(), [CREATED, OTHER]);
 }
+
+#[test]
+fn repeated_receipts_reserve_the_remote_id_only_for_a_unique_owner() {
+    for same_owner in [true, false] {
+        let fixture = Fixture::new();
+        let queue = Outbox::open(&fixture.store).expect("打开发送队列");
+        let (operation, content, remote) = fixture.start_create(&queue);
+        let receipt = RemoteRevision {
+            notebook_id: BOOK.into(),
+            object_id: CREATED.into(),
+            version: "1".into(),
+        };
+        queue
+            .submission_response(&fixture.source, operation.id, receipt.clone())
+            .expect("保存第一条回执");
+        let mut prior = operation.clone();
+        prior.id = uuid::Uuid::new_v4();
+        if !same_owner {
+            prior.note_id = notora_core::NoteId::generate();
+        }
+        prior.phase = Phase::Confirmed { remote: receipt, content };
+        let db = rusqlite::Connection::open(
+            fixture.workspace.metadata_directory().join("sync/state.sqlite3"),
+        )
+        .expect("打开历史库");
+        let record = serde_json::to_string(&prior).expect("编码历史回执");
+        db.execute(
+            "INSERT INTO outbox_operations (operation_id, source_id, note_id, state, record)
+             VALUES (?1, ?2, ?3, 'confirmed', ?4)",
+            rusqlite::params![
+                prior.id.to_string(),
+                fixture.source.id.to_string(),
+                prior.note_id.to_string(),
+                record,
+            ],
+        )
+        .expect("模拟历史回执重复");
+        for retry in [Some(CREATED), None] {
+            let report = fixture.pull(&fixture.source, &remote, retry);
+            assert_eq!(report.items[0].state, ItemState::Deferred);
+            assert_eq!(report.items[0].note_id, same_owner.then_some(operation.note_id));
+            assert!(!remote.fetched.borrow().iter().any(|id| id == CREATED));
+        }
+    }
+}

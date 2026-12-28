@@ -32,12 +32,8 @@ pub fn enqueue_reviewed_conflict(
     policy: &VerifiedWriteCapabilities,
 ) -> Result<Operation, Box<dyn std::error::Error>> {
     let notebook = &mapping.notebook_id;
-    let mut conflict = job
-        .store
-        .conflicts(job.source)?
-        .into_iter()
-        .find(|item| item.remote.object_id == expected.object_id)
-        .ok_or("冲突已经变化，请重新核对")?;
+    let mut conflict =
+        job.store.conflict(job.source, &expected.object_id)?.ok_or("冲突已经变化，请重新核对")?;
     let base = conflict.base.as_ref().ok_or("缺少共同基线")?;
     if &base.notebook_id != notebook
         || &conflict.remote.notebook_id != notebook

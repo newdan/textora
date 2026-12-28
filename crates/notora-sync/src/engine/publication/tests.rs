@@ -10,7 +10,7 @@ use super::*;
 use crate::conflict::{ConflictError, ConflictVersion};
 use crate::engine::{
     Attachment, AttachmentGuard, ConflictRemoteState, ConflictResolution, ConflictResolutionJob,
-    Disposition, Listing, PullControl, PullItemSource, pull, recover_published,
+    Disposition, Listing, PullControl, PullItemSource, Reader, pull, recover_published,
 };
 
 const LOCAL: &str = "用户原先的正文";
@@ -147,13 +147,13 @@ impl Fixture {
 
     fn apply(&self, store: &Store, intent: &Intent) -> Result<ItemState, Error> {
         apply_intent(
-            &self.workspace,
             &self.catalog,
             store,
             &self.source,
             &PullControl::default(),
             intent,
             &|_| {},
+            attachments_match,
         )
     }
 
@@ -164,14 +164,14 @@ impl Fixture {
             }
             attachments_match(&self.workspace, &self.intent)
         };
-        conflict_path(apply_intent_checked(
-            &self.workspace,
+        conflict_path(apply_intent(
             &self.catalog,
             &self.store,
             &self.source,
             &PullControl::default(),
             &self.intent,
-            PublicationChecks { check_attachments: &check_attachments, published: &|_| {} },
+            &|_| {},
+            |_, _| check_attachments(),
         ))
     }
 
@@ -483,21 +483,18 @@ fn publish_until_body_is_exchanged(root: &Path) -> ! {
     let _lease = store.acquire_writer().expect("获取正常同步使用的写入权");
     let source = store.active_source().expect("读取当前连接").expect("合成连接已保存");
     let intent = store.intent(&source, REMOTE_OBJECT_ID).expect("读取待发布意图").expect("已暂存");
-    let outcome = apply_intent_checked(
-        &workspace,
+    let outcome = apply_intent(
         &catalog,
         &store,
         &source,
         &PullControl::default(),
         &intent,
-        PublicationChecks {
-            check_attachments: &|| {
-                if fs::read_to_string(workspace.root().join(RELATIVE_NOTE))? == REMOTE {
-                    wait_for_parent_to_kill();
-                }
-                attachments_match(&workspace, &intent)
-            },
-            published: &|_| {},
+        &|_| {},
+        |_, _| {
+            if fs::read_to_string(workspace.root().join(RELATIVE_NOTE))? == REMOTE {
+                wait_for_parent_to_kill();
+            }
+            attachments_match(&workspace, &intent)
         },
     );
     panic!("未到达进程终止检查点：{outcome:?}");
@@ -585,6 +582,55 @@ impl Reader for FixtureNote {
     ) -> io::Result<()> {
         Err(io::Error::other("测试笔记不声明任何远端附件"))
     }
+}
+
+#[test]
+fn archived_checkpoint_checks_the_original_without_falling_back_to_a_download() {
+    let mut fixture = Fixture::new();
+    let original = fixture.stage_remote_attachment();
+    let target = &fixture.intent.target;
+    let mut reader = FixtureNote::for_target(target);
+    reader.0.attachments.push(Attachment {
+        file_id: "original".into(),
+        reference: "image".into(),
+        name: original.name.clone(),
+        size: Some(original.size),
+        content_type: None,
+        sha256: None,
+        md5: None,
+    });
+    let attachment = &reader.0.attachments[0];
+    let archive =
+        Archive::from([((&attachment.file_id, &attachment.reference), original.digest.as_str())]);
+    let control = PullControl::default();
+    let context = PullContext::silent(
+        &fixture.workspace,
+        &fixture.catalog,
+        &fixture.store,
+        &fixture.source,
+        &reader,
+        &control,
+    );
+    let stage = || {
+        stage_resources(
+            &context,
+            &reader.0,
+            target.note_id,
+            Path::new("meeting"),
+            &[],
+            Some(&archive),
+        )
+    };
+    let staged = stage().expect("归档原件可直接用于恢复");
+    assert_eq!(staged.resources[0].digest, original.digest);
+    assert_eq!(staged.resources[0].size, original.size);
+
+    let object = fixture.workspace.metadata_directory().join("sync/objects").join(&original.digest);
+    fs::write(object, vec![0; UPDATED_IMAGE.len()]).expect("模拟同长度的归档损坏");
+    assert!(matches!(stage(), Err(Error::Io(cause))
+        if matches!(cause.get_ref().and_then(|e| e.downcast_ref::<StoreError>()), Some(StoreError::InvalidObject))));
+    fixture.assert_body(RELATIVE_NOTE, LOCAL);
+    assert!(fixture.baselines().is_empty());
 }
 
 #[test]

@@ -348,7 +348,7 @@ impl Fixture {
 
     fn leave_first_create_waiting_for_readback(&self) {
         self.remote().temporarily_hide_detail = true;
-        assert!(self.dispatch(&self.store, self.create_grant()).is_err());
+        assert!(self.dispatch_create().is_err());
         assert!(matches!(
             self.phase(&self.store),
             Phase::NeedsReconciliation {
@@ -502,18 +502,8 @@ impl Fixture {
         &self,
         device: &WriteDevice,
     ) -> Result<WriteDispatchOutcome, Error> {
-        run_granted_dispatch(
-            &self.store,
-            &self.catalog,
-            &self.source,
-            &self.session,
-            &PullControl::default(),
-            vec![WriteGrant::multipart_create_fixture(&self.session, &self.source, NOTEBOOK)],
-            DispatchOptions {
-                authority: DispatchAuthority::Device(device),
-                observe: WriteObserver::Silent,
-            },
-        )
+        let grant = WriteGrant::multipart_create_fixture(&self.session, &self.source, NOTEBOOK);
+        self.job(&PullControl::default()).dispatch(DispatchAuthority::Device(device), vec![grant])
     }
 
     fn restore_sync_database(self, backup: &Path) -> Self {
@@ -537,15 +527,8 @@ impl Fixture {
         control: &PullControl,
         observe: WriteObserver<'_>,
     ) -> Result<WriteDispatchOutcome, Error> {
-        run_granted_dispatch(
-            &self.store,
-            &self.catalog,
-            &self.source,
-            &self.session,
-            control,
-            vec![grant],
-            DispatchOptions { authority: DispatchAuthority::Fixture, observe },
-        )
+        WriteDispatchJob { observe, ..self.job(control) }
+            .dispatch(DispatchAuthority::Fixture, vec![grant])
     }
 }
 
@@ -1546,11 +1529,7 @@ fn assert_restored_multipart_create(fixture: &Fixture, saved: Operation) {
 }
 
 fn complete_fixture_read_only_review(fixture: &Fixture, device: &WriteDevice) -> WritebackState {
-    let WriteReview::Required(held) =
-        device.prepare_review(&fixture.store, &fixture.source).expect("检查设备及工作区备份状态")
-    else {
-        panic!("工作区必须先完成只读核对");
-    };
+    let held = fixture.required_review(device);
     let report = PullJob {
         workspace: fixture.store.workspace(),
         catalog: &fixture.catalog,
@@ -1886,7 +1865,21 @@ fn returning_a_note_before_sync_withdraws_the_unsent_directory_change() {
 
 const HISTORICAL_SECONDS: u64 = 1_600_123_456;
 
+fn preview_upload(job: &WriteDispatchJob<'_>) -> FirstUpload {
+    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
+    job.preview_first_upload(&inventory).expect("生成上传预览")
+}
+
 impl Fixture {
+    fn required_review(&self, device: &WriteDevice) -> WritebackState {
+        let WriteReview::Required(state) =
+            device.prepare_review(&self.store, &self.source).expect("检查设备")
+        else {
+            panic!("工作区必须先完成只读核对")
+        };
+        state
+    }
+
     fn first_upload_fixture() -> Self {
         let fixture = Self::in_directory(SAVED_BODY, "", "pending.md");
         let mapping = &fixture.store.mappings(&fixture.source).expect("读取映射")[0];
@@ -1907,7 +1900,7 @@ impl Fixture {
         fixture
     }
 
-    fn first_job<'a>(&'a self, control: &'a PullControl) -> WriteDispatchJob<'a> {
+    fn job<'a>(&'a self, control: &'a PullControl) -> WriteDispatchJob<'a> {
         WriteDispatchJob {
             store: &self.store,
             catalog: &self.catalog,
@@ -1923,9 +1916,8 @@ impl Fixture {
 fn first_upload_only_creates_reviewed_plain_notes_without_enabling_background_writes() {
     let fixture = Fixture::first_upload_fixture();
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
-    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
-    let plan = job.preview_first_upload(&inventory).expect("生成上传预览");
+    let job = fixture.job(&control);
+    let plan = preview_upload(&job);
     assert_eq!(plan.upload_count(), 1);
     assert_eq!(fixture.remote().create_requests, 0);
     let lease = job.store.acquire_writer().expect("锁定工作区");
@@ -1942,9 +1934,8 @@ fn first_upload_only_creates_reviewed_plain_notes_without_enabling_background_wr
 fn first_upload_rechecks_permissions_inventory_and_saved_revision() {
     let fixture = Fixture::first_upload_fixture();
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
-    let reader = SessionReader::new(job.session);
-    let plan = job.preview_first_upload(&reader.inventory().expect("读取远端")).expect("预览");
+    let job = fixture.job(&control);
+    let plan = preview_upload(&job);
     let lease = job.store.acquire_writer().expect("锁定工作区");
     fixture.remote().can_write = false;
     assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
@@ -1954,8 +1945,7 @@ fn first_upload_rechecks_permissions_inventory_and_saved_revision() {
         .notes
         .push(json!({"object_id":"other","parent_id":NOTEBOOK,"ver":1,"title":"UPLOAD"}));
     assert!(job.first_upload_locked(&plan, &[], &lease).is_err());
-    let conflict =
-        job.preview_first_upload(&reader.inventory().expect("读取同名项")).expect("预览");
+    let conflict = preview_upload(&job);
     assert_eq!(conflict.upload_count(), 0);
     assert_eq!(conflict.conflicts().len(), 1);
     assert!(job.first_upload_locked(&conflict, &[], &lease).is_err());
@@ -1971,19 +1961,14 @@ fn first_upload_requires_explicit_copy_and_never_replays_an_uncertain_create() {
     let fixture = Fixture::first_upload_fixture();
     let profile = tempfile::tempdir().expect("设备配置目录");
     let device = WriteDevice::new(profile.path().to_path_buf());
-    let WriteReview::Required(state) =
-        device.prepare_review(&fixture.store, &fixture.source).expect("检查设备")
-    else {
-        panic!("首次使用需要复核")
-    };
+    let state = fixture.required_review(&device);
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
+    let job = fixture.job(&control);
     fixture
         .remote()
         .notes
         .push(json!({"object_id":"other","parent_id":NOTEBOOK,"ver":1,"title":"upload"}));
-    let reader = SessionReader::new(job.session);
-    let plan = job.preview_first_upload(&reader.inventory().expect("读取同名笔记")).expect("预览");
+    let plan = preview_upload(&job);
     let copy = plan.conflicts()[0].note_id;
     let lease = job.store.acquire_writer().expect("锁定工作区");
     assert!(job.first_upload_locked(&plan, &[fixture.note_id], &lease).is_err());
@@ -1991,8 +1976,7 @@ fn first_upload_requires_explicit_copy_and_never_replays_an_uncertain_create() {
     fixture.remote().response = CreateResponse::Disconnected;
     assert!(job.first_upload_locked(&plan, &[copy], &lease).is_err());
     assert_eq!(fixture.remote().creations, 1);
-    let after =
-        job.preview_first_upload(&reader.inventory().expect("重新读取列表")).expect("重新预览");
+    let after = preview_upload(&job);
     assert!(after.conflicts().is_empty());
     assert_eq!(after.upload_count(), 0);
     assert!(job.first_upload_locked(&plan, &[copy], &lease).is_err());
@@ -2010,15 +1994,10 @@ fn first_upload_never_persists_background_approval() {
     let fixture = Fixture::first_upload_fixture();
     let profile = tempfile::tempdir().expect("设备配置目录");
     let device = WriteDevice::new(profile.path().to_path_buf());
-    let WriteReview::Required(state) =
-        device.prepare_review(&fixture.store, &fixture.source).expect("检查设备")
-    else {
-        panic!("首次使用需要复核")
-    };
+    let state = fixture.required_review(&device);
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
-    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
-    let plan = job.preview_first_upload(&inventory).expect("生成上传预览");
+    let job = fixture.job(&control);
+    let plan = preview_upload(&job);
     let lease = job.store.acquire_writer().expect("锁定工作区");
     job.first_upload_locked(&plan, &[], &lease).expect("上传普通笔记");
     let mut created = fixture
@@ -2038,9 +2017,8 @@ fn first_upload_excludes_unconvertible_markdown_before_queueing_and_finishes_oth
         .expect("写入无法安全转换的本地笔记");
     scan_workspace(workspace, &fixture.catalog).expect("索引笔记");
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
-    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
-    let plan = job.preview_first_upload(&inventory).expect("预览");
+    let job = fixture.job(&control);
+    let plan = preview_upload(&job);
     assert_eq!(plan.upload_count(), 1);
     let lease = job.store.acquire_writer().expect("锁定工作区");
     job.first_upload_locked(&plan, &[], &lease).expect("完成其余笔记");
@@ -2052,7 +2030,7 @@ fn first_upload_excludes_unconvertible_markdown_before_queueing_and_finishes_oth
 fn first_upload_recovers_the_same_preparing_revision_after_preview_without_replaying_the_queue() {
     let fixture = Fixture::first_upload_fixture();
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
+    let job = fixture.job(&control);
     let reader = SessionReader::new(job.session);
     let inventory = reader.inventory().expect("读取远端");
     let review = preview(job.store, job.catalog, job.source, NOTEBOOK).expect("旧版预览");
@@ -2105,9 +2083,8 @@ fn first_upload_recovers_the_same_preparing_revision_after_preview_without_repla
 fn first_upload_uses_local_modification_time_in_unix_seconds() {
     let fixture = Fixture::first_upload_fixture();
     let control = PullControl::default();
-    let job = fixture.first_job(&control);
-    let inventory = SessionReader::new(job.session).inventory().expect("读取远端");
-    let plan = job.preview_first_upload(&inventory).expect("生成预览");
+    let job = fixture.job(&control);
+    let plan = preview_upload(&job);
     let lease = job.store.acquire_writer().expect("锁定工作区");
     job.first_upload_locked(&plan, &[], &lease).expect("上传本地历史笔记");
     assert_eq!(fixture.remote().notes[0]["mtime"], HISTORICAL_SECONDS);

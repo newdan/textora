@@ -6,7 +6,7 @@ use crate::legacy_import::{self, LegacyError, LegacyPreview, ManualLegacyCandida
 use crate::store::{Error as StoreError, Source, Store};
 
 use super::publication::{prepare_at, publish_resource};
-use super::{Baseline, Error, Listing, PullContext, PullControl, Reader, verify_listing};
+use super::{Baseline, Error, Listing, PullContext, PullControl, Reader};
 
 pub struct LegacyAdoption<'a, R> {
     pub workspace: &'a Workspace,
@@ -21,10 +21,7 @@ pub struct LegacyAdoption<'a, R> {
 
 /// Bind a confirmed prototype import to its current catalog identity.
 pub fn adopt_legacy(request: &LegacyAdoption<'_, impl Reader>) -> Result<NoteId, Error> {
-    let LegacyPreview::Exact { path, digest, .. } = request.expected else {
-        return Err(LegacyError::StalePreview.into());
-    };
-    adopt_candidate(request, Selection::Exact { path, digest })
+    request.adopt(None)
 }
 
 /// Associate the user's selected note with a remote object from an unresolved preview.
@@ -32,83 +29,54 @@ pub fn adopt_legacy_manually(
     request: &LegacyAdoption<'_, impl Reader>,
     candidate: &ManualLegacyCandidate,
 ) -> Result<NoteId, Error> {
-    if !matches!(request.expected, LegacyPreview::Review { .. }) {
-        return Err(LegacyError::StalePreview.into());
-    }
-    adopt_candidate(request, Selection::Manual(candidate))
-}
-
-#[derive(Clone, Copy)]
-enum Selection<'a> {
-    Exact { path: &'a Path, digest: &'a str },
-    Manual(&'a ManualLegacyCandidate),
-}
-
-impl<'a> Selection<'a> {
-    fn file(self) -> (&'a Path, &'a str) {
-        match self {
-            Self::Exact { path, digest } => (path, digest),
-            Self::Manual(candidate) => (&candidate.path, &candidate.digest),
-        }
-    }
-
-    fn expected_baseline_digest(self) -> Option<&'a str> {
-        match self {
-            Self::Exact { digest, .. } => Some(digest),
-            Self::Manual(_) => None,
-        }
-    }
-}
-
-fn adopt_candidate(
-    request: &LegacyAdoption<'_, impl Reader>,
-    selection: Selection<'_>,
-) -> Result<NoteId, Error> {
-    let _lease = request.store.acquire_writer()?;
-    request.store.require_active(request.source)?;
-    if request.store.workspace().descriptor() != request.workspace.descriptor() {
-        return Err(StoreError::ForeignStore.into());
-    }
-    let (path, digest) = selection.file();
-    request.check_mapping(path)?;
-    let note = legacy_import::indexed_note(request.catalog, path, digest)?;
-    if let Selection::Manual(candidate) = selection {
-        candidate.recheck(request.workspace, note.note_id)?;
-    }
-    if request.store.local_conflict_copy_note_ids()?.contains(&note.note_id) {
-        return Err(LegacyError::LocalConflictCopy.into());
-    }
-    if request.store.detached_ids(request.source)?.contains(&request.listing.object_id)
-        || request.store.detached_note_ids(request.source)?.contains(&note.note_id)
-    {
-        return Err(LegacyError::AlreadyBound.into());
-    }
-    request.check_available(note.note_id)?;
-    let detail = request.reader.detail(request.listing)?;
-    verify_listing(request.listing, &detail.listing)?;
-    request.confirm_preview(&detail)?;
-    if request.already_adopted(&note, selection.expected_baseline_digest())? {
-        return Ok(note.note_id);
-    }
-
-    let context = PullContext {
-        workspace: request.workspace,
-        catalog: request.catalog,
-        store: request.store,
-        source: request.source,
-        reader: request.reader,
-        control: request.control,
-        emit: &|_| {},
-        attachment_hints: None,
-    };
-    let target = prepare_at(&context, &detail, note.note_id, path.to_owned())?;
-    request.publish_resources(&target)?;
-    request.confirm_preview(&detail)?;
-    request.commit(target, &note, selection)?;
-    Ok(note.note_id)
+    request.adopt(Some(candidate))
 }
 
 impl<R: Reader> LegacyAdoption<'_, R> {
+    fn adopt(&self, manual: Option<&ManualLegacyCandidate>) -> Result<NoteId, Error> {
+        let (path, digest) = match (self.expected, manual) {
+            (LegacyPreview::Exact { path, digest, .. }, None) => (path, digest),
+            (LegacyPreview::Review { .. }, Some(candidate)) => (&candidate.path, &candidate.digest),
+            _ => return Err(LegacyError::StalePreview.into()),
+        };
+        let _lease = self.store.acquire_writer()?;
+        self.store.require_active(self.source)?;
+        self.store.require_workspace(self.workspace)?;
+        self.check_mapping(path)?;
+        let note = legacy_import::indexed_note(self.catalog, path, digest)?;
+        if let Some(candidate) = manual {
+            candidate.recheck(self.workspace, note.note_id)?;
+        }
+        if self.store.local_conflict_copy_note_ids()?.contains(&note.note_id) {
+            return Err(LegacyError::LocalConflictCopy.into());
+        }
+        if self.store.detached_ids(self.source)?.contains(&self.listing.object_id)
+            || self.store.detached_note_ids(self.source)?.contains(&note.note_id)
+        {
+            return Err(LegacyError::AlreadyBound.into());
+        }
+        drop(self.control.publication_guard(note.note_id).ok_or(LegacyError::CandidateBusy)?);
+        let context = PullContext::silent(
+            self.workspace,
+            self.catalog,
+            self.store,
+            self.source,
+            self.reader,
+            self.control,
+        );
+        let detail = context.read_detail(self.listing)?;
+        self.confirm_preview(&detail)?;
+        if self.already_adopted(&note, manual.is_none().then_some(digest.as_str()))? {
+            return Ok(note.note_id);
+        }
+
+        let target = prepare_at(&context, &detail, note.note_id, path.to_owned())?;
+        self.publish_resources(&target)?;
+        self.confirm_preview(&detail)?;
+        self.commit(target, &note, manual)?;
+        Ok(note.note_id)
+    }
+
     fn check_mapping(&self, path: &Path) -> Result<(), Error> {
         let mappings = self.store.mappings(self.source)?;
         let Some(mapping) =
@@ -124,14 +92,6 @@ impl<R: Reader> LegacyAdoption<'_, R> {
                     .starts_with(other.directory.to_string_lossy().to_lowercase())
         }) {
             return Err(LegacyError::MappingChanged.into());
-        }
-        Ok(())
-    }
-
-    fn check_available(&self, note_id: NoteId) -> Result<(), Error> {
-        let protected = self.control.protected.read().unwrap_or_else(|error| error.into_inner());
-        if self.control.is_paused() || protected.contains(&note_id) {
-            return Err(LegacyError::CandidateBusy.into());
         }
         Ok(())
     }
@@ -173,11 +133,7 @@ impl<R: Reader> LegacyAdoption<'_, R> {
             .map_err(StoreError::from)?;
         if local_bound
             || self.store.intent(self.source, &self.listing.object_id)?.is_some()
-            || self
-                .store
-                .conflicts(self.source)?
-                .iter()
-                .any(|conflict| conflict.remote.object_id == self.listing.object_id)
+            || self.store.conflict(self.source, &self.listing.object_id)?.is_some()
         {
             return Err(LegacyError::AlreadyBound.into());
         }
@@ -198,24 +154,22 @@ impl<R: Reader> LegacyAdoption<'_, R> {
         &self,
         mut target: Baseline,
         note: &CatalogNote,
-        selection: Selection<'_>,
+        manual: Option<&ManualLegacyCandidate>,
     ) -> Result<(), Error> {
-        let protected = self.control.protected.read().unwrap_or_else(|error| error.into_inner());
-        if self.control.is_paused() || protected.contains(&note.note_id) {
-            return Err(LegacyError::CandidateBusy.into());
-        }
+        let _guard =
+            self.control.publication_guard(note.note_id).ok_or(LegacyError::CandidateBusy)?;
         if self.catalog.active_note(note.note_id)?.as_ref() != Some(note) {
             return Err(LegacyError::StalePreview.into());
         }
-        match selection {
-            Selection::Exact { .. } => {
+        match manual {
+            None => {
                 target.markdown = self.store.put_object(&legacy_import::confirmed_contents(
                     self.workspace,
                     self.expected,
                 )?)?;
                 target.local_title = (target.title != note.title).then(|| note.title.clone());
             }
-            Selection::Manual(candidate) => {
+            Some(candidate) => {
                 // Keep the remote digest so later pulls can detect the existing local edits.
                 candidate.recheck(self.workspace, note.note_id)?;
             }

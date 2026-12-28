@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Change, ChangeKind, Error, Journal, Mapping, Operation, Outbox, Phase, Source, SourceScope,
+    Change, ChangeKind, Error, Journal, Mapping, Operation, Outbox, Source, SourceScope,
     valid_digest,
 };
 
@@ -78,18 +78,13 @@ fn record_recycle(journal: &Journal<'_>, entry: RecycleQueueEntry) -> Result<Ope
         }
         [] => {
             let operation = Operation {
-                id: Uuid::new_v4(),
-                note_id: entry.note_id,
-                change: entry.change,
-                phase: Phase::Queued,
-                uploaded_attachments: Vec::new(),
-                confirmed_atomic_uploads: Vec::new(),
-                create_directory: None,
-                edit_path: None,
-                move_approval: None,
                 recycle_approval: Some(entry.approval),
-                reviewed_epoch: entry.approval_epoch,
-                modified_seconds: None,
+                ..Operation::queued(
+                    Uuid::new_v4(),
+                    entry.note_id,
+                    entry.change,
+                    entry.approval_epoch,
+                )
             };
             journal.insert(&operation)?;
             Ok(operation)

@@ -104,13 +104,37 @@ struct DraftRecord {
 }
 
 impl Store {
+    pub(crate) fn conflict(
+        &self,
+        source: &Source,
+        object_id: &str,
+    ) -> Result<Option<Conflict>, StoreError> {
+        current_conflict(self.connection(), source, object_id)
+    }
+
+    pub(crate) fn reviewed_conflict(
+        &self,
+        source: &Source,
+        expected: &ConflictVersion,
+    ) -> Result<(Conflict, ConflictSnapshot), ConflictError> {
+        self.require_active(source)?;
+        let conflict =
+            self.conflict(source, &expected.object_id)?.ok_or(ConflictError::StaleConflict)?;
+        let snapshot =
+            self.read_conflict_documents(conflict_version(&conflict)?, conflict.clone())?;
+        if snapshot.version != *expected {
+            return Err(ConflictError::StaleConflict);
+        }
+        Ok((conflict, snapshot))
+    }
+
     pub fn conflict_snapshot(
         &self,
         source: &Source,
         object_id: &str,
     ) -> Result<Option<ConflictSnapshot>, ConflictError> {
         self.require_active(source)?;
-        current_conflict(self.connection(), source, object_id)?
+        self.conflict(source, object_id)?
             .map(|conflict| self.read_conflict_documents(conflict_version(&conflict)?, conflict))
             .transpose()
     }
@@ -149,7 +173,7 @@ impl Store {
             })
             .map_err(StoreError::from)?;
         let mut versions = rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)?;
-        if let Some(conflict) = current_conflict(self.connection(), source, object_id)? {
+        if let Some(conflict) = self.conflict(source, object_id)? {
             let current = conflict_version(&conflict)?;
             // A conflict can become current again after a later snapshot was recorded.
             versions.retain(|version| version != &current);
@@ -167,8 +191,7 @@ impl Store {
         if let Some(conflict) = archived_conflict(self.connection(), source, version)? {
             return self.read_conflict_documents(version.clone(), conflict).map(Some);
         }
-        let Some(conflict) = current_conflict(self.connection(), source, &version.object_id)?
-        else {
+        let Some(conflict) = self.conflict(source, &version.object_id)? else {
             return Ok(None);
         };
         if conflict_version(&conflict)? != *version {

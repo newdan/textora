@@ -1,7 +1,7 @@
 //! Stable observations and immutable snapshots of the local files bound to a note's attachments.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use notora_core::{
@@ -219,7 +219,7 @@ fn capture_resource(
     let expected = observations.effective_digest(guard).ok_or(store::Error::InvalidObject)?;
     let size = match &guard.digest {
         Some(_) => store_attachment(store, relative, expected)?,
-        None => confirmed_object_size(store, expected)?,
+        None => store.copy_object(expected, &mut io::sink())?,
     };
     Ok(Resource {
         name: name.into(),
@@ -246,26 +246,6 @@ fn store_attachment(store: &Store, relative: &Path, expected: &str) -> Result<u6
         return Err(store::Error::InvalidObject);
     }
     Ok(size)
-}
-
-fn confirmed_object_size(store: &Store, digest: &str) -> Result<u64, store::Error> {
-    #[derive(Default)]
-    struct ByteCount(u64);
-
-    impl Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len() as u64;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut count = ByteCount::default();
-    store.copy_object(digest, &mut count)?;
-    Ok(count.0)
 }
 
 pub(super) fn verified_markdown(

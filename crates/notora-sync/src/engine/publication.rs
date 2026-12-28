@@ -20,10 +20,33 @@ use crate::store::{
 use super::local_attachments::{self, LocalAttachmentObservations};
 use super::{
     Attachment, AttachmentGuard, Baseline, Conflict, Detail, Error, Intent, ItemState,
-    LocalAttachmentAlias, LocalAttachmentSnapshot, PullContext, Reader, Resource,
+    LocalAttachmentAlias, LocalAttachmentSnapshot, PullContext, Resource,
 };
 
 mod plain_attachment_links;
+
+impl Intent {
+    pub(super) fn capture_failure(
+        &self,
+        store: &Store,
+        catalog: &Catalog,
+        source: &Source,
+        base: Option<&Baseline>,
+        error: Error,
+    ) -> Result<ItemState, Error> {
+        let Some(path) = super::conflict_path(&error, &self.target) else { return Err(error) };
+        let mut local =
+            Local::read_path(store.workspace(), catalog, self.target.note_id, path, base)?;
+        if local.digest == self.expected_body
+            && (path != self.target.relative_path
+                || matches!(error, Error::ConcurrentAttachmentEdit { .. }))
+        {
+            local.title.clone_from(&self.expected_title);
+        }
+        capture_conflict(store, source, base, &local, self.target.clone(), super::Active)?;
+        Ok(ItemState::Conflict)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Local {
@@ -34,6 +57,15 @@ pub(super) struct Local {
 }
 
 impl Local {
+    pub(super) fn intent(&self, target: Baseline) -> Intent {
+        Intent {
+            expected_body: self.digest.clone(),
+            expected_title: self.title.clone(),
+            expected_local_attachments: self.attachment_guards().to_vec(),
+            ..Intent::new(target)
+        }
+    }
+
     pub fn read(
         workspace: &Workspace,
         catalog: &Catalog,
@@ -45,24 +77,6 @@ impl Local {
             .map(|note| note.relative_path)
             .unwrap_or_else(|| base.relative_path.clone());
         Self::read_path(workspace, catalog, base.note_id, &path, Some(base))
-    }
-
-    pub fn read_after_conflict(
-        workspace: &Workspace,
-        catalog: &Catalog,
-        intent: &Intent,
-        path: &Path,
-        base: Option<&Baseline>,
-        cause: &Error,
-    ) -> Result<Self, Error> {
-        let mut local = Self::read_path(workspace, catalog, intent.target.note_id, path, base)?;
-        if local.digest == intent.expected_body
-            && (path != intent.target.relative_path
-                || matches!(cause, Error::ConcurrentAttachmentEdit { .. }))
-        {
-            local.title.clone_from(&intent.expected_title);
-        }
-        Ok(local)
     }
 
     fn read_path(
@@ -114,6 +128,13 @@ impl Local {
         self.attachments.as_ref().map_or(&[], |observed| observed.guards.as_slice())
     }
 
+    pub fn matches_conflict(&self, conflict: &Conflict) -> bool {
+        self.path.as_ref().is_none_or(|path| path == &conflict.remote.relative_path)
+            && self.digest == conflict.local
+            && self.title == conflict.local_title
+            && self.matches_attachment_snapshot(conflict.local_attachments.as_ref())
+    }
+
     pub fn matches_attachment_snapshot(&self, snapshot: Option<&LocalAttachmentSnapshot>) -> bool {
         match &self.attachments {
             Some(observed) => observed.matches_snapshot(snapshot),
@@ -122,8 +143,8 @@ impl Local {
     }
 }
 
-pub(super) fn prepare<R: Reader>(
-    context: &PullContext<'_, R>,
+pub(super) fn prepare(
+    context: &PullContext<'_>,
     detail: &Detail,
     mapping: &Mapping,
     base: Option<&Baseline>,
@@ -137,7 +158,7 @@ pub(super) fn prepare<R: Reader>(
     let aliases = base
         .filter(|base| base.object_id == detail.listing.object_id)
         .map_or(&[][..], |base| base.local_attachment_aliases.as_slice());
-    let mut target = prepare_snapshot(context, detail, note_id, relative_path, aliases)?;
+    let mut target = prepare_snapshot(context, detail, note_id, relative_path, aliases, None)?;
     if let Some(base) = base.filter(|base| local.matches(base)) {
         target.local_markdown = restore_plain_attachment_links(context.store, base, &target)?;
         if base.title == target.title {
@@ -235,24 +256,27 @@ fn load_projection(store: &Store, baseline: &Baseline) -> Option<Projection> {
         .then_some(projection)
 }
 
-pub(super) fn prepare_at<R: Reader>(
-    context: &PullContext<'_, R>,
+pub(super) fn prepare_at(
+    context: &PullContext<'_>,
     detail: &Detail,
     note_id: NoteId,
     relative_path: PathBuf,
 ) -> Result<Baseline, Error> {
-    prepare_snapshot(context, detail, note_id, relative_path, &[])
+    prepare_snapshot(context, detail, note_id, relative_path, &[], None)
 }
 
-fn prepare_snapshot<R: Reader>(
-    context: &PullContext<'_, R>,
+type Archive<'a> = BTreeMap<(&'a String, &'a String), &'a str>;
+
+pub(super) fn prepare_snapshot(
+    context: &PullContext<'_>,
     detail: &Detail,
     note_id: NoteId,
     relative_path: PathBuf,
     aliases: &[LocalAttachmentAlias],
+    archive: Option<&Archive<'_>>,
 ) -> Result<Baseline, Error> {
     let target_directory = relative_path.parent().ok_or(StoreError::InvalidDirectory)?;
-    let staged = stage_resources(context, detail, note_id, target_directory, aliases)?;
+    let staged = stage_resources(context, detail, note_id, target_directory, aliases, archive)?;
     let projection = project_html(&detail.html, &staged.links);
     Ok(Baseline {
         object_id: detail.listing.object_id.clone(),
@@ -278,30 +302,36 @@ fn prepare_snapshot<R: Reader>(
     })
 }
 
-fn allocate_path<R: Reader>(
-    context: &PullContext<'_, R>,
+fn allocate_path(
+    context: &PullContext<'_>,
     mapping: &Mapping,
     detail: &Detail,
 ) -> Result<PathBuf, Error> {
     let relative = initial_directory(mapping, &detail.metadata);
     let directory = context.store.validate_mapping_path(&relative)?;
     create_workspace_directories(context.workspace, &relative)?;
-    let occupied = context
-        .catalog
-        .active_notes()?
-        .into_iter()
-        .map(|note| note.relative_path)
-        .collect::<Vec<_>>();
-    let allocation = allocate_title_bound_file_name(
-        &directory,
-        &relative,
-        &normalize_title_file_stem(&detail.listing.title),
+    available_note_path::<Error>(context.catalog, &directory, &relative, &detail.listing.title)?
+        .ok_or(Error::NoFileName)
+}
+
+pub(super) fn available_note_path<E: From<notora_core::CatalogError> + From<io::Error>>(
+    catalog: &Catalog,
+    directory: &Path,
+    relative: &Path,
+    title: &str,
+) -> Result<Option<PathBuf>, E> {
+    let occupied =
+        catalog.active_notes()?.into_iter().map(|note| note.relative_path).collect::<Vec<_>>();
+    let stem = normalize_title_file_stem(title);
+    let name = allocate_title_bound_file_name(
+        directory,
+        relative,
+        &stem,
         DocumentKind::Markdown,
         None,
         &occupied,
-    )?
-    .ok_or(Error::NoFileName)?;
-    Ok(relative.join(allocation.file_name))
+    )?;
+    Ok(name.map(|name| relative.join(name.file_name)))
 }
 
 fn initial_directory(mapping: &Mapping, metadata: &serde_json::Value) -> PathBuf {
@@ -336,37 +366,47 @@ struct StagedResources {
     aliases: Vec<LocalAttachmentAlias>,
 }
 
-fn stage_resources<R: Reader>(
-    context: &PullContext<'_, R>,
+fn stage_resources(
+    context: &PullContext<'_>,
     detail: &Detail,
     note_id: NoteId,
     note_directory: &Path,
     aliases: &[LocalAttachmentAlias],
+    archive: Option<&Archive<'_>>,
 ) -> Result<StagedResources, Error> {
     let mut resources = Vec::new();
     let mut links = BTreeMap::new();
-    let mut by_file = BTreeMap::<&str, Resource>::new();
+    let mut by_file = BTreeMap::<&str, usize>::new();
     for attachment in &detail.attachments {
         if context.control.is_paused() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "同步已暂停").into());
         }
-        let resource = if let Some(resource) = by_file.get(attachment.file_id.as_str()) {
-            resource.clone()
+        let index = if let Some(index) = by_file.get(attachment.file_id.as_str()) {
+            *index
         } else {
-            let mut pending = context.store.stage_object()?;
-            context.download_attachment(detail, attachment, &mut pending)?;
-            let (digest, size) = context.store.commit_object(pending)?;
-            let resource = Resource {
+            let (digest, size) = if let Some(archive) = archive {
+                let digest = archive
+                    .get(&(&attachment.file_id, &attachment.reference))
+                    .ok_or(Error::RemoteChanged)?;
+                let size =
+                    context.store.copy_object(digest, &mut io::sink()).map_err(io::Error::other)?;
+                (digest.to_string(), size)
+            } else {
+                let mut pending = context.store.stage_object()?;
+                context.download_attachment(detail, attachment, &mut pending)?;
+                context.store.commit_object(pending)?
+            };
+            let index = resources.len();
+            by_file.insert(&attachment.file_id, index);
+            resources.push(Resource {
                 name: attachment.name.clone(),
                 relative_path: attachment_path(note_id, &digest, &attachment.name),
                 digest,
                 size,
-            };
-            by_file.insert(&attachment.file_id, resource.clone());
-            resources.push(resource.clone());
-            resource
+            });
+            index
         };
-        let link = relative_link(note_directory, &resource.relative_path)?;
+        let link = relative_link(note_directory, &resources[index].relative_path)?;
         if !attachment.reference.is_empty()
             && links
                 .insert(attachment.reference.clone(), link.clone())
@@ -375,7 +415,7 @@ fn stage_resources<R: Reader>(
             return Err(Error::RemoteChanged);
         }
     }
-    if !resources.is_empty() {
+    if archive.is_none() && !resources.is_empty() {
         context.confirm_downloaded_version(detail).map_err(|error| match error {
             Error::RemoteChanged => Error::AttachmentRevisionChanged,
             other => other,
@@ -389,11 +429,11 @@ fn stage_resources<R: Reader>(
             return Err(Error::RemoteChanged);
         }
     }
-    let aliases = verified_attachment_aliases(detail, aliases, &by_file);
+    let aliases = verified_attachment_aliases(detail, aliases, &by_file, &resources);
     Ok(StagedResources { resources, links, aliases })
 }
 
-impl<R: Reader> PullContext<'_, R> {
+impl PullContext<'_> {
     pub(super) fn download_attachment(
         &self,
         detail: &Detail,
@@ -430,7 +470,8 @@ impl<R: Reader> PullContext<'_, R> {
 fn verified_attachment_aliases(
     detail: &Detail,
     aliases: &[LocalAttachmentAlias],
-    by_file: &BTreeMap<&str, Resource>,
+    by_file: &BTreeMap<&str, usize>,
+    resources: &[Resource],
 ) -> Vec<LocalAttachmentAlias> {
     if aliases.is_empty() {
         return Vec::new();
@@ -446,7 +487,7 @@ fn verified_attachment_aliases(
             present.contains(&(alias.remote_file_id.as_str(), alias.remote_reference.as_str()))
                 && by_file
                     .get(alias.remote_file_id.as_str())
-                    .is_some_and(|resource| resource.digest == alias.digest)
+                    .is_some_and(|&i| resources[i].digest == alias.digest)
         })
         .cloned()
         .collect()
@@ -525,19 +566,25 @@ pub(super) fn resources_available(workspace: &Workspace, base: &Baseline) -> boo
     })
 }
 
-pub(super) fn restore_missing_resources(
-    workspace: &Workspace,
-    store: &Store,
-    baseline: &Baseline,
-    published: &dyn Fn(NoteId),
-) -> Result<(), Error> {
-    for resource in &baseline.resources {
-        let path = plain_workspace_file(workspace, &resource.relative_path)?;
-        if !path.try_exists()? && publish_resource(workspace, store, resource, baseline.note_id)? {
-            published(baseline.note_id);
+pub(super) enum Restore {
+    Missing,
+    VerifyAll,
+}
+
+impl PullContext<'_> {
+    pub(super) fn restore_resources(&self, base: &Baseline, mode: Restore) -> Result<(), Error> {
+        for resource in &base.resources {
+            if matches!(mode, Restore::Missing)
+                && plain_workspace_file(self.workspace, &resource.relative_path)?.try_exists()?
+            {
+                continue;
+            }
+            if publish_resource(self.workspace, self.store, resource, base.note_id)? {
+                self.attachment_published(base.note_id);
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Restore a verified original from an active or explicitly detached note of this source.
@@ -657,44 +704,17 @@ impl Store {
     }
 }
 
-struct PublicationChecks<'a> {
-    check_attachments: &'a dyn Fn() -> io::Result<bool>,
-    published: &'a dyn Fn(NoteId),
-}
-
 pub(super) fn apply_intent(
-    workspace: &Workspace,
     catalog: &Catalog,
     store: &Store,
     source: &Source,
     control: &super::PullControl,
     intent: &Intent,
     published: &dyn Fn(NoteId),
+    verify: impl Fn(&Workspace, &Intent) -> io::Result<bool>,
 ) -> Result<ItemState, Error> {
-    apply_intent_checked(
-        workspace,
-        catalog,
-        store,
-        source,
-        control,
-        intent,
-        PublicationChecks {
-            check_attachments: &|| attachments_match(workspace, intent),
-            published,
-        },
-    )
-}
-
-fn apply_intent_checked(
-    workspace: &Workspace,
-    catalog: &Catalog,
-    store: &Store,
-    source: &Source,
-    control: &super::PullControl,
-    intent: &Intent,
-    checks: PublicationChecks<'_>,
-) -> Result<ItemState, Error> {
-    let PublicationChecks { check_attachments, published } = checks;
+    let workspace = store.workspace();
+    let check_attachments = || verify(workspace, intent);
     let target = &intent.target;
     if control.is_paused() {
         return Ok(ItemState::Deferred);
@@ -714,7 +734,9 @@ fn apply_intent_checked(
     let body = String::from_utf8(body).map_err(io::Error::other)?;
     let state = publish_note(workspace, catalog, control, intent, body, &check_attachments)?;
     if state == ItemState::Applied {
-        check_attachments_after_swap(workspace, intent, check_attachments(), false)?;
+        if !matches!(check_attachments(), Ok(true)) {
+            attachment_conflict(workspace, intent, false)?;
+        }
         store.complete_publication(source, intent)?;
     }
     Ok(state)
@@ -778,11 +800,8 @@ pub(super) fn publication_started(
         .is_some_and(|note| note.title == intent.published_title()))
 }
 
-fn attachments_match(workspace: &Workspace, intent: &Intent) -> io::Result<bool> {
-    if intent.expected_local_attachments.is_empty() {
-        return Ok(true);
-    }
-    super::local_attachments::verify(workspace, &intent.expected_local_attachments)
+pub(super) fn attachments_match(workspace: &Workspace, intent: &Intent) -> io::Result<bool> {
+    local_attachments::verify(workspace, &intent.expected_local_attachments)
 }
 
 fn catalog_has_published(catalog: &Catalog, intent: &Intent) -> Result<bool, Error> {
@@ -806,18 +825,6 @@ fn check_attachments_before_swap(
         }
         Ok(false) | Err(_) => attachment_conflict(workspace, intent, rollback),
     }
-}
-
-fn check_attachments_after_swap(
-    workspace: &Workspace,
-    intent: &Intent,
-    checked: io::Result<bool>,
-    rollback: bool,
-) -> Result<(), Error> {
-    if matches!(checked, Ok(true)) {
-        return Ok(());
-    }
-    attachment_conflict(workspace, intent, rollback)
 }
 
 fn attachment_conflict(
@@ -874,9 +881,38 @@ pub(super) fn publish_local_links(
     control: &super::PullControl,
     intent: &Intent,
 ) -> Result<ItemState, Error> {
-    let body = String::from_utf8(store.object(intent.published_markdown())?)
-        .map_err(|_| StoreError::InvalidObject)?;
+    let body = store.text_object(intent.published_markdown())?;
     publish_note(store.workspace(), catalog, control, intent, body, &|| Ok(true))
+}
+
+pub(super) fn stage_markdown(
+    directory: &Path,
+    markdown: &str,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+    pending.write_all(markdown.as_bytes())?;
+    pending.as_file().sync_all()?;
+    Ok(pending)
+}
+
+pub(super) fn markdown_note(
+    note_id: NoteId,
+    relative_path: &Path,
+    title: &str,
+    body: &str,
+    metadata: fs::Metadata,
+) -> CatalogNote {
+    CatalogNote {
+        note_id,
+        relative_path: relative_path.to_owned(),
+        kind: DocumentKind::Markdown,
+        title: title.to_owned(),
+        excerpt: parse_note_text_summary(DocumentKind::Markdown, title, body).excerpt,
+        modified_at: metadata.modified().unwrap_or_else(|_| SystemTime::now()),
+        file_size: body.len() as u64,
+        content_hash: blake3::hash(body.as_bytes()).as_bytes().to_vec(),
+        starred: false,
+    }
 }
 
 fn publish_note(
@@ -891,58 +927,37 @@ fn publish_note(
     let recovery = workspace.root().join(recovery_path(intent)?);
     let path = plain_workspace_file(workspace, &target.relative_path)?;
     let directory = path.parent().ok_or(StoreError::InvalidDirectory)?;
-    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-    pending.write_all(body.as_bytes())?;
-    pending.as_file().sync_all()?;
-    let file_size = body.len() as u64;
-    let note = CatalogNote {
-        note_id: target.note_id,
-        relative_path: target.relative_path.clone(),
-        kind: DocumentKind::Markdown,
-        title: intent.published_title().to_owned(),
-        excerpt: parse_note_text_summary(DocumentKind::Markdown, intent.published_title(), &body)
-            .excerpt,
-        modified_at: pending.as_file().metadata()?.modified().unwrap_or_else(|_| SystemTime::now()),
-        file_size,
-        content_hash: blake3::hash(body.as_bytes()).as_bytes().to_vec(),
-        starred: false,
-    };
-    let mut publication_error = None;
-    let mut deferred = false;
+    let pending = stage_markdown(directory, &body)?;
+    let note = markdown_note(
+        target.note_id,
+        &target.relative_path,
+        intent.published_title(),
+        &body,
+        pending.as_file().metadata()?,
+    );
+    let mut interrupted = None;
     let rollback =
         !intent.expected_local_attachments.is_empty() && !catalog_has_published(catalog, intent)?;
+    let publish = || {
+        check_attachments_before_swap(workspace, intent, check_attachments(), rollback)?;
+        publish_note_file(workspace, intent, &path, &recovery, pending)?;
+        if !matches!(check_attachments(), Ok(true)) {
+            return attachment_conflict(workspace, intent, rollback);
+        }
+        Ok(())
+    };
     let outcome =
         catalog.publish_markdown_projection(&note, body, intent.expected_title.as_deref(), || {
-            let protected = control.protected.read().unwrap_or_else(|error| error.into_inner());
-            if protected.contains(&target.note_id) || control.is_paused() {
-                deferred = true;
+            let Some(_guard) = control.publication_guard(target.note_id) else {
+                interrupted = Some(Ok(ItemState::Deferred));
                 return Err(io::Error::other("编辑中的笔记等待后续同步"));
-            }
-            if let Err(error) =
-                check_attachments_before_swap(workspace, intent, check_attachments(), rollback)
-                    .and_then(|()| publish_note_file(workspace, intent, &path, &recovery, pending))
-                    .and_then(|()| {
-                        check_attachments_after_swap(
-                            workspace,
-                            intent,
-                            check_attachments(),
-                            rollback,
-                        )
-                    })
-            {
-                publication_error = Some(error);
-                return Err(io::Error::other("写入笔记正文时检测到变化"));
-            }
-            Ok(())
+            };
+            publish().map_err(|error| {
+                interrupted = Some(Err(error));
+                io::Error::other("写入笔记正文时检测到变化")
+            })
         });
-    if deferred {
-        return Ok(ItemState::Deferred);
-    }
-    if let Some(error) = publication_error {
-        return Err(error);
-    }
-    outcome?;
-    Ok(ItemState::Applied)
+    interrupted.unwrap_or_else(|| outcome.map(|_| ItemState::Applied).map_err(Error::from))
 }
 
 fn publish_note_file(

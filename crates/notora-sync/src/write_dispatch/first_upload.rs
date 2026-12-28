@@ -267,13 +267,8 @@ impl WriteDispatchJob<'_> {
             }
             let operation = plan.operation_for(&queue, saved)?;
             let dispatch = WriteDispatch {
-                store: self.store,
-                catalog: self.catalog,
-                source: self.source,
-                session: self.session,
-                control: self.control,
+                job: self,
                 lease,
-                observe: self.observe.clone(),
                 write_permit: Some(WritePermit::FirstCreate {
                     operation_id: operation.id,
                     activation: &plan.activation,

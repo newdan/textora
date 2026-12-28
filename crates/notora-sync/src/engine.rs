@@ -34,28 +34,26 @@ use std::time::SystemTime;
 use notora_core::{Catalog, NoteId, Workspace};
 
 use crate::conversion::CONVERTER_VERSION;
+use crate::legacy_import::LegacyIndex;
 use crate::outbound_projection::Manifest;
 use crate::outbox::{
-    ChangeKind, ExpectedReadBack, MoveApproval, Operation, Outbox, Phase, Reconciliation,
-    RemoteDisposition, RemoteRevision, SubmissionExpectation, UploadedAttachment,
-    matches_named_atomic_readback,
+    ChangeKind, ExpectedReadBack, Operation, Outbox, Phase, RemoteDisposition, RemoteRevision,
+    SubmissionExpectation, UploadedAttachment, matches_named_atomic_readback,
 };
 use crate::store::{Error as StoreError, Mapping, Source, Store, WriterLease};
 use crate::synology::{ArchiveEvidence, AttachmentManifestHint, Notebook, NotebookKind, RetryHint};
+use ConflictRemoteState::{Active, Recycled};
 pub(crate) use publication::relative_link;
 pub use publication::{DetachedNoteAttachments, restore_cached_attachment};
-use publication::{Local, apply_intent, capture_conflict, prepare, resources_available};
+use publication::{
+    Local, apply_intent, attachments_match, capture_conflict, prepare, resources_available,
+};
 use records::Intent;
 pub use records::{
     AttachmentGuard, Baseline, Conflict, LocalAttachmentAlias, LocalAttachmentSnapshot, Resource,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Disposition {
-    Active,
-    Encrypted,
-    Recycled,
-}
+pub use crate::synology::{Attachment, NoteDisposition as Disposition};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
@@ -64,31 +62,6 @@ pub struct Listing {
     pub version: String,
     pub title: String,
     pub disposition: Disposition,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attachment {
-    pub file_id: String,
-    pub reference: String,
-    pub name: String,
-    pub size: Option<u64>,
-    pub content_type: Option<String>,
-    pub sha256: Option<String>,
-    pub md5: Option<String>,
-}
-
-impl From<crate::synology::Attachment> for Attachment {
-    fn from(file: crate::synology::Attachment) -> Self {
-        Self {
-            file_id: file.file_id,
-            reference: file.reference,
-            name: file.name,
-            size: file.size,
-            content_type: file.content_type,
-            sha256: file.sha256,
-            md5: file.md5,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +182,14 @@ impl PullControl {
     pub fn protect(&self, notes: impl IntoIterator<Item = NoteId>) {
         *self.protected.write().unwrap_or_else(|error| error.into_inner()) =
             notes.into_iter().collect();
+    }
+
+    fn publication_guard(
+        &self,
+        note_id: NoteId,
+    ) -> Option<std::sync::RwLockReadGuard<'_, HashSet<NoteId>>> {
+        let protected = self.protected.read().unwrap_or_else(|error| error.into_inner());
+        (!self.is_paused() && !protected.contains(&note_id)).then_some(protected)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -385,19 +366,19 @@ impl<R: Reader> PullJob<'_, R> {
         &self,
         scope: &PullScope,
         lease: &WriterLease,
-        progress: impl FnMut(Progress<'_>),
+        mut progress: impl FnMut(Progress<'_>),
     ) -> Result<Report, Error> {
-        self.execute_locked(scope, true, lease, progress)
+        self.execute_locked(scope, true, lease, &mut progress)
     }
 
     fn execute(
         &self,
         scope: &PullScope,
         require_review: bool,
-        progress: impl FnMut(Progress<'_>),
+        mut progress: impl FnMut(Progress<'_>),
     ) -> Result<Report, Error> {
         let lease = self.store.acquire_writer()?;
-        self.execute_locked(scope, require_review, &lease, progress)
+        self.execute_locked(scope, require_review, &lease, &mut progress)
     }
 
     fn execute_locked(
@@ -405,49 +386,25 @@ impl<R: Reader> PullJob<'_, R> {
         scope: &PullScope,
         require_review: bool,
         lease: &WriterLease,
-        progress: impl FnMut(Progress<'_>),
+        progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<Report, Error> {
         let Self { workspace, catalog, store, source, reader, control } = *self;
-        if workspace.descriptor() != store.workspace().descriptor() {
-            return Err(StoreError::ForeignStore.into());
-        }
+        store.require_workspace(workspace)?;
         store.require_writer_lease(lease)?;
         store.require_active(source)?;
         if require_review && !store.mappings_reviewed(source)? {
             return Err(StoreError::StaleMapping.into());
         }
-        let mappings = store
-            .mappings(source)?
-            .into_iter()
-            .map(|mapping| (mapping.notebook_id.clone(), mapping))
-            .collect::<HashMap<_, _>>();
-        let mut baselines = store
-            .baselines(source)?
-            .into_iter()
-            .map(|base| (base.object_id.clone(), base))
-            .collect::<HashMap<_, _>>();
-        let operations = pull_queue_operations(store, source)?;
-        let stale_edit_versions: HashSet<_> = operations
-            .iter()
-            .filter(|operation| {
-                operation.phase == Phase::BaseChanged
-                    && matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename)
-            })
-            .filter_map(|operation| operation.change.base.as_ref())
-            .map(|base| (base.object_id.as_str(), base.version.as_str()))
-            .collect();
-        let pending_edits = pending_bound_edits(&operations, &baselines);
-        let initial_pending_moves = pending_moves(&operations, &baselines, &mappings);
-        let confirmed_creates = confirmed_multipart_creates(&operations, &baselines);
+        let mappings = index_by(store.mappings(source)?, |mapping| &mapping.notebook_id);
+        let mut baselines = index_by(store.baselines(source)?, |base| &base.object_id);
+        let operations = Outbox::existing_operations(store, source)?;
+        let mut pending = Pending::index(&operations, &baselines, &mappings);
         let detached = store.detached_ids(source)?;
         let progress = RefCell::new(progress);
         let emit = |update: Progress<'_>| (progress.borrow_mut())(update);
-        let legacy = crate::legacy_import::LegacyIndex::open(workspace, source)?;
-        let mut conflicts = store
-            .conflicts(source)?
-            .into_iter()
-            .map(|conflict| (conflict.remote.object_id.clone(), conflict))
-            .collect::<HashMap<_, _>>();
+        let legacy = LegacyIndex::open(workspace, source)?;
+        let mut conflicts =
+            index_by(store.conflicts(source)?, |conflict| &conflict.remote.object_id);
         emit(Progress::Enumerating);
         let inventory = reader.inventory()?;
         let context = PullContext {
@@ -481,35 +438,19 @@ impl<R: Reader> PullJob<'_, R> {
                 matched.push((listing, mapping));
             }
         }
-        let checkpoints = recover_confirmed_checkpoints(
-            &context,
-            lease,
-            &matched,
-            &pending_edits,
-            &initial_pending_moves,
-            &confirmed_creates,
-            &conflicts,
-        );
-        if !checkpoints.restored.is_empty() {
-            baselines = store
-                .baselines(source)?
-                .into_iter()
-                .map(|base| (base.object_id.clone(), base))
-                .collect();
+        let restored = self.restore_checkpoints(lease, &matched, &mut pending, &mut conflicts)?;
+        if !restored.is_empty() {
+            baselines = index_by(store.baselines(source)?, |base| &base.object_id);
+            // Re-evaluate moves against the updated binding. A restored edit no longer reserves a revision.
+            let mut refreshed = Pending::index(&operations, &baselines, &mappings);
+            for id in restored {
+                if let Some(entry) = pending.get_mut(id) {
+                    entry.movement = refreshed.remove(id).and_then(|write| write.movement);
+                    entry.edit = None;
+                    entry.receipt = Receipt::Missing;
+                }
+            }
         }
-        if checkpoints.refresh_conflicts {
-            conflicts = store
-                .conflicts(source)?
-                .into_iter()
-                .map(|conflict| (conflict.remote.object_id.clone(), conflict))
-                .collect();
-        }
-        let pending_creates = pending_create_receipts(&operations, &baselines);
-        let pending_moves = if checkpoints.restored.is_empty() {
-            initial_pending_moves
-        } else {
-            pending_moves(&operations, &baselines, &mappings)
-        };
         let mut report = Report {
             notebooks: inventory.notebooks,
             unavailable_mappings: unavailable_notebooks.len(),
@@ -522,73 +463,12 @@ impl<R: Reader> PullJob<'_, R> {
                 report.paused = true;
                 return Ok(report);
             }
-            let base = baselines.get(&listing.object_id);
-            let existing_conflict = conflicts.get(&listing.object_id);
-            // The write preflight can detect new content under an unchanged version.
-            let force_detail = !scope.is_full()
-                || (existing_conflict.is_none()
-                    && stale_edit_versions
-                        .contains(&(listing.object_id.as_str(), listing.version.as_str())));
-            let pending_edit = pending_edits.get(listing.object_id.as_str()).filter(|edit| {
-                !checkpoints.restored.contains(&listing.object_id)
-                    && (has_atomic_edit_attachments(edit.operation)
-                        || matches!(edit.content, PendingEditContent::Exact(_)))
-            });
-            let pending_move = pending_moves.get(listing.object_id.as_str());
-            let deferred = if let Some(failure) = checkpoints.failures.get(&listing.object_id) {
-                Some(ItemOutcome::new(
-                    base.map(|base| base.note_id),
-                    ItemState::Failed(failure.clone()),
-                ))
-            } else if let Some(movement) =
-                pending_move.filter(|movement| movement.waits_for_original_mappings(&listing))
-            {
-                Some(ItemOutcome::new(
-                    Some(movement.pending.operation.note_id),
-                    ItemState::Deferred,
-                ))
-            } else if existing_conflict.is_some() {
-                None
-            } else if checkpoints.deferred.contains(&listing.object_id) {
-                Some(ItemOutcome::new(base.map(|base| base.note_id), ItemState::Deferred))
-            } else if let Some((base, moving)) = base.zip(pending_move) {
-                pending_item(
-                    control,
-                    base.note_id,
-                    moving.pending.defers(
-                        &context,
-                        base,
-                        &listing,
-                        force_detail || !context.attachment_hint_matches(base),
-                    ),
-                )
-                .map_err(|error| error.with_partial_pull(&mut report.items))?
-            } else if let Some((base, edit)) = base.zip(pending_edit) {
-                pending_item(control, base.note_id, edit.defers(&context, base, &listing, mapping))
-                    .map_err(|error| error.with_partial_pull(&mut report.items))?
-            } else {
-                pending_creates
-                    .get(&listing.object_id)
-                    .map(|note_id| ItemOutcome::new(*note_id, ItemState::Deferred))
-            };
-            let outcome = if let Some(outcome) = deferred {
-                outcome
-            } else {
-                let item_source = if base.is_none() && legacy.has_revision(&listing) {
-                    PullItemSource::LegacyCandidate
-                } else if pending_edit
-                    .is_some_and(|edit| has_atomic_edit_attachments(edit.operation))
-                {
-                    PullItemSource::AwaitingAttachmentConfirmation
-                } else if pending_move.is_some() {
-                    PullItemSource::AwaitingMoveConfirmation
-                } else {
-                    PullItemSource::Regular
-                };
-                context
-                    .process(&listing, mapping, base, existing_conflict, item_source, force_detail)
-                    .map_err(|error| error.with_partial_pull(&mut report.items))?
-            };
+            let object_id = listing.object_id.as_str();
+            let base = baselines.get(object_id);
+            let entry = pending.remove(object_id).unwrap_or_default();
+            let outcome = entry
+                .pull(&context, (&listing, mapping), base, conflicts.get(object_id), scope, &legacy)
+                .map_err(|error| error.with_partial_pull(&mut report.items))?;
             report.items.push(Item {
                 object_id: listing.object_id,
                 notebook_id: mapping.notebook_id.clone(),
@@ -644,6 +524,81 @@ impl<R: Reader> PullJob<'_, R> {
         }
         Ok(report)
     }
+
+    fn restore_checkpoints<'a>(
+        &self,
+        lease: &WriterLease,
+        matched: &'a [(Listing, &Mapping)],
+        pending: &mut HashMap<&str, Pending<'_>>,
+        conflicts: &mut HashMap<String, Conflict>,
+    ) -> Result<HashSet<&'a str>, Error> {
+        let mut restored = HashSet::new();
+        let mut refresh_conflicts = false;
+        for (listing, mapping) in matched {
+            if self.control.is_paused() {
+                break;
+            }
+            let id = listing.object_id.as_str();
+            if conflicts.contains_key(id) {
+                continue;
+            }
+            let Some(entry) = pending.get_mut(id) else { continue };
+            let Some(operation) = entry.checkpoint(mapping) else { continue };
+            match self.restore_checkpoint(lease, operation) {
+                Ok(true) => {
+                    restored.insert(id);
+                }
+                Ok(false) | Err(ConfirmedWriteError::BindingChanged) => {}
+                Err(ConfirmedWriteError::PendingPull) => {
+                    refresh_conflicts |= operation.change.kind == ChangeKind::Move;
+                }
+                Err(ConfirmedWriteError::EditorProtected) => {
+                    entry.blocked = Some(ItemState::Deferred)
+                }
+                Err(error) => entry.blocked = Some(ItemState::Failed(error.to_string())),
+            }
+        }
+        if refresh_conflicts {
+            *conflicts = index_by(self.store.conflicts(self.source)?, |c| &c.remote.object_id);
+        }
+        Ok(restored)
+    }
+
+    fn restore_checkpoint(
+        &self,
+        lease: &WriterLease,
+        operation: &Operation,
+    ) -> Result<bool, ConfirmedWriteError> {
+        let Self { workspace, catalog, store, source, reader, control } = *self;
+        let Some(detail) = crate::write_dispatch::load_verified_snapshot(store, source, operation)?
+        else {
+            return Ok(false);
+        };
+        let request = ConfirmedWrite {
+            workspace,
+            catalog,
+            store,
+            source,
+            reader,
+            operation_id: operation.id,
+            detail: &detail,
+        };
+        advance_confirmed_write_locked(&request, lease, true, control)?;
+        Ok(true)
+    }
+}
+
+impl Store {
+    fn require_workspace(&self, workspace: &Workspace) -> Result<(), StoreError> {
+        if workspace.descriptor() != self.workspace().descriptor() {
+            return Err(StoreError::ForeignStore);
+        }
+        Ok(())
+    }
+}
+
+fn index_by<T>(items: Vec<T>, key: impl Fn(&T) -> &str) -> HashMap<String, T> {
+    items.into_iter().map(|item| (key(&item).to_owned(), item)).collect()
 }
 
 fn unavailable_mappings<'a>(
@@ -659,416 +614,298 @@ fn unavailable_mappings<'a>(
     mappings.keys().map(String::as_str).filter(|id| !visible.contains(id)).collect()
 }
 
-fn pull_queue_operations(store: &Store, source: &Source) -> Result<Vec<Operation>, Error> {
-    // A workspace that has never queued writes need not initialize an outbox to pull.
-    if Outbox::is_initialized(store)? {
-        Ok(Outbox::open(store)?.operations(source)?)
-    } else {
-        Ok(Vec::new())
-    }
+#[derive(Default)]
+struct Pending<'a> {
+    movement: Option<BoundWrite<'a>>,
+    edit: Option<BoundWrite<'a>>,
+    stale_versions: Vec<&'a str>,
+    blocked: Option<ItemState>,
+    receipt: Receipt<'a>,
 }
 
-fn pending_create_receipts(
-    operations: &[Operation],
-    baselines: &HashMap<String, Baseline>,
-) -> HashMap<String, Option<NoteId>> {
-    let mut pending = HashMap::new();
-    for operation in operations {
-        let Some(remote) = operation.create_receipt() else { continue };
-        if baselines.contains_key(&remote.object_id) {
-            continue;
+#[derive(Default)]
+enum Receipt<'a> {
+    #[default]
+    Missing,
+    Unique {
+        owner: NoteId,
+        checkpoint: Option<&'a Operation>,
+    },
+    Ambiguous,
+}
+
+impl<'a> Pending<'a> {
+    fn index(
+        operations: &'a [Operation],
+        baselines: &HashMap<String, Baseline>,
+        mappings: &HashMap<String, Mapping>,
+    ) -> HashMap<&'a str, Self> {
+        let mut pending = HashMap::<&str, Self>::new();
+        for op in operations {
+            if let Some(remote) = op.create_receipt() {
+                if !baselines.contains_key(&remote.object_id) {
+                    pending.entry(&remote.object_id).or_default().record_create(op);
+                }
+                continue;
+            }
+            let Some(origin) = &op.change.base else { continue };
+            if op.phase == Phase::BaseChanged
+                && matches!(op.change.kind, ChangeKind::Edit | ChangeKind::Rename)
+            {
+                pending.entry(&origin.object_id).or_default().stale_versions.push(&origin.version);
+            }
+            if let Some(base) = baselines.get(&origin.object_id)
+                && let Some(write) = BoundWrite::read(op, base, Some(mappings))
+            {
+                let entry = pending.entry(&origin.object_id).or_default();
+                if matches!(write.mode, Readback::Move | Readback::Remapped) {
+                    entry.movement = Some(write);
+                } else {
+                    entry.edit = Some(write);
+                }
+            }
         }
         pending
-            .entry(remote.object_id.clone())
-            .and_modify(|note_id| {
-                // Conflicting receipts still block import, but identify no unique local note.
-                if *note_id != Some(operation.note_id) {
-                    *note_id = None;
-                }
-            })
-            .or_insert(Some(operation.note_id));
     }
-    pending
+
+    fn record_create(&mut self, op: &'a Operation) {
+        let owner = op.note_id;
+        let previous = match self.receipt {
+            Receipt::Missing => None,
+            Receipt::Unique { owner: id, checkpoint } if owner == id => checkpoint,
+            _ => {
+                // Competing owners reserve the remote ID but cannot establish a binding.
+                self.receipt = Receipt::Ambiguous;
+                return;
+            }
+        };
+        let confirmed = matches!(op.phase, Phase::Confirmed { .. })
+            && !op.change.revision.attachments.is_empty();
+        self.receipt = Receipt::Unique { owner, checkpoint: confirmed.then_some(op).or(previous) };
+    }
+
+    fn checkpoint(&self, mapping: &Mapping) -> Option<&'a Operation> {
+        self.movement
+            .iter()
+            .chain(&self.edit)
+            .find(|write| {
+                !matches!(write.mode, Readback::Remapped)
+                    && matches!(write.operation.phase, Phase::Confirmed { .. })
+            })
+            .map(|write| write.operation)
+            .or_else(|| match self.receipt {
+                Receipt::Unique { checkpoint, .. } => {
+                    checkpoint.filter(|op| op.matches_create_mapping(mapping))
+                }
+                _ => None,
+            })
+    }
+
+    fn pull(
+        self,
+        context: &PullContext<'_>,
+        (listing, mapping): (&Listing, &Mapping),
+        base: Option<&Baseline>,
+        conflict: Option<&Conflict>,
+        scope: &PullScope,
+        legacy: &LegacyIndex,
+    ) -> Result<ItemOutcome, Error> {
+        let id = base.map(|base| base.note_id);
+        if let Some(state) = self.blocked {
+            return Ok(ItemOutcome::new(id, state));
+        }
+        if let Some(write) = &self.movement
+            && matches!(write.mode, Readback::Remapped)
+            && listing.disposition == Disposition::Active
+            && (listing.notebook_id == write.origin.notebook_id
+                || listing.notebook_id == write.expected.notebook_id)
+        {
+            return Ok(ItemOutcome::new(id, ItemState::Deferred));
+        }
+        let force = !scope.is_full()
+            || (conflict.is_none() && self.stale_versions.contains(&listing.version.as_str()));
+        let edit = self
+            .edit
+            .filter(|write| write.atomic_upload() || matches!(write.mode, Readback::Exact));
+        if conflict.is_none() {
+            if let Some((base, write)) = base.zip(self.movement.as_ref().or(edit.as_ref())) {
+                let matched = write.defers(context, base, listing, mapping, force);
+                if !matches!(matched, Ok(false)) {
+                    return finish_item(
+                        context.control,
+                        id,
+                        matched.map(|_| (id, ItemState::Deferred)),
+                    );
+                }
+            } else if !matches!(self.receipt, Receipt::Missing) {
+                let owner = match self.receipt {
+                    Receipt::Unique { owner, .. } => Some(owner),
+                    _ => None,
+                };
+                return Ok(ItemOutcome::new(owner, ItemState::Deferred));
+            }
+        }
+        let source = if base.is_none() && legacy.has_revision(listing) {
+            PullItemSource::LegacyCandidate
+        } else if edit.is_some_and(|write| write.atomic_upload()) {
+            PullItemSource::AwaitingAttachmentConfirmation
+        } else if self.movement.is_some() {
+            PullItemSource::AwaitingMoveConfirmation
+        } else {
+            PullItemSource::Regular
+        };
+        context.process(listing, mapping, base, conflict, source, force)
+    }
 }
 
-fn confirmed_multipart_creates<'a>(
-    operations: &'a [Operation],
-    baselines: &HashMap<String, Baseline>,
-) -> HashMap<&'a str, &'a Operation> {
-    let owners = pending_create_receipts(operations, baselines);
-    operations
-        .iter()
-        .filter_map(|operation| {
-            let Phase::Confirmed { remote, .. } = &operation.phase else { return None };
-            (operation.change.kind == ChangeKind::Create
-                && !operation.change.revision.attachments.is_empty()
-                && owners.get(&remote.object_id) == Some(&Some(operation.note_id)))
-            .then_some((remote.object_id.as_str(), operation))
-        })
-        .collect()
+enum Readback {
+    Move,
+    Remapped,
+    Atomic,
+    Exact,
+    Confirmed,
 }
 
-pub(crate) struct PendingMove<'a> {
+struct BoundWrite<'a> {
     operation: &'a Operation,
     origin: &'a RemoteRevision,
-    target: Option<&'a RemoteRevision>,
+    receipt: Option<&'a RemoteRevision>,
     expected: &'a ExpectedReadBack,
-    approval: &'a MoveApproval,
+    mode: Readback,
 }
 
-struct PullMove<'a> {
-    pending: PendingMove<'a>,
-    approved_mappings_current: bool,
+pub(crate) fn pending_move(op: &Operation, base: &Baseline) -> bool {
+    op.change.kind == ChangeKind::Move && BoundWrite::read(op, base, None).is_some()
 }
 
-impl PullMove<'_> {
-    fn waits_for_original_mappings(&self, listing: &Listing) -> bool {
-        !self.approved_mappings_current
-            && listing.disposition == Disposition::Active
-            && (listing.notebook_id == self.pending.approval.origin.notebook_id
-                || listing.notebook_id == self.pending.approval.destination.notebook_id)
-    }
-}
-
-fn pending_moves<'a>(
-    operations: &'a [Operation],
-    baselines: &HashMap<String, Baseline>,
-    mappings: &HashMap<String, Mapping>,
-) -> HashMap<&'a str, PullMove<'a>> {
-    operations
-        .iter()
-        .filter_map(|operation| {
-            let origin = operation.change.base.as_ref()?;
-            let binding = baselines.get(&origin.object_id)?;
-            let pending = PendingMove::for_binding(operation, binding)?;
-            let approved_mappings_current =
-                [&pending.approval.origin, &pending.approval.destination]
-                    .into_iter()
-                    .all(|approved| mappings.get(&approved.notebook_id) == Some(approved));
-            Some((origin.object_id.as_str(), PullMove { pending, approved_mappings_current }))
-        })
-        .collect()
-}
-
-impl<'a> PendingMove<'a> {
-    pub(crate) fn for_binding(operation: &'a Operation, binding: &Baseline) -> Option<Self> {
-        if operation.change.kind != ChangeKind::Move {
-            return None;
-        }
-        let origin = operation.change.base.as_ref()?;
-        let approval = operation.move_approval.as_ref()?;
-        if binding.note_id != operation.note_id
-            || binding.object_id != origin.object_id
-            || binding.notebook_id != origin.notebook_id
-            || binding.version != origin.version
-            || approval.origin.notebook_id != origin.notebook_id
-            || approval.destination.notebook_id != operation.change.notebook_id
-            || !approval.origin.contains_note_path(&binding.relative_path)
+impl<'a> BoundWrite<'a> {
+    fn read(
+        operation: &'a Operation,
+        base: &Baseline,
+        mappings: Option<&HashMap<String, Mapping>>,
+    ) -> Option<Self> {
+        let change = &operation.change;
+        let origin = change.base.as_ref()?;
+        if base.note_id != operation.note_id
+            || base.object_id != origin.object_id
+            || base.notebook_id != origin.notebook_id
+            || base.version != origin.version
         {
             return None;
         }
-        let (expected, target) = match &operation.phase {
-            Phase::Submitting { expected: SubmissionExpectation::Exact(expected) } => {
-                (expected, None)
-            }
-            Phase::AwaitingReadBack {
-                expected: SubmissionExpectation::Exact(expected),
-                response,
-            } => (expected, Some(response)),
-            Phase::NeedsReconciliation {
-                pending:
-                    Reconciliation::Submission {
-                        expected: SubmissionExpectation::Exact(expected),
-                        response,
-                    },
-                ..
-            } => (expected, response.as_ref()),
-            Phase::Confirmed { remote, content } => (content, Some(remote)),
-            _ => return None,
+        let (expected, receipt, mode) = match &operation.phase {
+            Phase::Confirmed { remote, content } => (content, Some(remote), Readback::Confirmed),
+            _ => match operation.in_flight_submission()? {
+                (SubmissionExpectation::Exact(content), receipt) => {
+                    (content, receipt, Readback::Exact)
+                }
+                (SubmissionExpectation::WithAttachments { retained, .. }, receipt) => {
+                    (retained, receipt, Readback::Atomic)
+                }
+                _ => return None,
+            },
         };
-        if expected.body_digest != binding.html
-            || publication::note_title(&expected.title) != binding.title
-            || expected.notebook_id != operation.change.notebook_id
-            || expected.notebook_id == origin.notebook_id
-            || expected.disposition != RemoteDisposition::Active
-            || target.is_some_and(|target| {
-                target.object_id != origin.object_id || target.notebook_id != expected.notebook_id
-            })
+        let mut write = Self { operation, origin, receipt, expected, mode };
+        if receipt
+            .is_some_and(|r| r.object_id != origin.object_id || r.notebook_id != change.notebook_id)
         {
             return None;
         }
-        Some(Self { operation, origin, target, expected, approval })
+        match change.kind {
+            ChangeKind::Move => {
+                let approval = operation.move_approval.as_ref()?;
+                if matches!(write.mode, Readback::Atomic)
+                    || approval.origin.notebook_id != origin.notebook_id
+                    || approval.destination.notebook_id != change.notebook_id
+                    || !approval.origin.contains_note_path(&base.relative_path)
+                    || expected.body_digest != base.html
+                    || publication::note_title(&expected.title) != base.title
+                    || expected.notebook_id != change.notebook_id
+                    || expected.notebook_id == origin.notebook_id
+                    || expected.disposition != RemoteDisposition::Active
+                {
+                    return None;
+                }
+                write.mode = if mappings.is_some_and(|current| {
+                    [&approval.origin, &approval.destination]
+                        .iter()
+                        .any(|m| current.get(&m.notebook_id) != Some(m))
+                }) {
+                    Readback::Remapped
+                } else {
+                    Readback::Move
+                };
+            }
+            ChangeKind::Edit | ChangeKind::Rename
+                if change.notebook_id == origin.notebook_id
+                    && (!matches!(write.mode, Readback::Atomic) || write.atomic_upload()) => {}
+            _ => return None,
+        }
+        Some(write)
+    }
+
+    fn atomic_upload(&self) -> bool {
+        let op = self.operation;
+        op.change.kind == ChangeKind::Edit
+            && !op.change.revision.attachments.is_empty()
+            && op.uploaded_attachments.is_empty()
     }
 
     fn defers(
         &self,
-        context: &PullContext<'_, impl Reader>,
+        context: &PullContext<'_>,
         base: &Baseline,
         listing: &Listing,
-        force_detail: bool,
+        mapping: &Mapping,
+        force: bool,
     ) -> Result<bool, Error> {
-        if listing.disposition != Disposition::Active || listing.title != self.expected.title {
+        let expected = self.expected;
+        let moving = matches!(self.mode, Readback::Move | Readback::Remapped);
+        let force = force || (moving && !context.attachment_hint_matches(base));
+        if listing.disposition != Disposition::Active || listing.title != expected.title {
             return Ok(false);
         }
         let origin = listing.notebook_id == self.origin.notebook_id
             && listing.version == self.origin.version;
-        if origin && !force_detail {
+        if moving && origin && !force {
             return Ok(true);
         }
-        let destination = listing.notebook_id == self.expected.notebook_id
-            && self.target.is_none_or(|target| target.version == listing.version);
-        if !origin && !destination {
-            return Ok(false);
-        }
-
-        let detail = context.read_detail(listing)?;
-        verify_listing(listing, &detail.listing)?;
-        if blake3::hash(detail.html.as_bytes()).to_hex().as_str() != self.expected.body_digest {
-            return Ok(false);
-        }
-        Ok(pending_attachment_manifest(context, base, &detail)? == self.expected.attachments)
-    }
-}
-
-struct PendingBoundEdit<'a> {
-    operation: &'a Operation,
-    origin: &'a RemoteRevision,
-    receipt: Option<&'a RemoteRevision>,
-    content: PendingEditContent<'a>,
-}
-
-enum PendingEditContent<'a> {
-    Atomic(&'a ExpectedReadBack),
-    Exact(&'a ExpectedReadBack),
-    Confirmed(&'a ExpectedReadBack),
-}
-
-#[derive(Default)]
-struct CheckpointRecovery {
-    restored: HashSet<String>,
-    deferred: HashSet<String>,
-    failures: HashMap<String, String>,
-    refresh_conflicts: bool,
-}
-
-enum ConfirmedCheckpoint {
-    Restored,
-    Deferred,
-    RefreshConflicts,
-    Unavailable,
-}
-
-fn recover_confirmed_checkpoints<R: Reader>(
-    context: &PullContext<'_, R>,
-    lease: &WriterLease,
-    matched: &[(Listing, &Mapping)],
-    edits: &HashMap<&str, PendingBoundEdit<'_>>,
-    moves: &HashMap<&str, PullMove<'_>>,
-    creates: &HashMap<&str, &Operation>,
-    conflicts: &HashMap<String, Conflict>,
-) -> CheckpointRecovery {
-    let mut recovery = CheckpointRecovery::default();
-    for (listing, mapping) in matched {
-        if context.control.is_paused() {
-            break;
-        }
-        if conflicts.contains_key(&listing.object_id) {
-            continue;
-        }
-        let object_id = listing.object_id.as_str();
-        let confirmed = |operation: &&Operation| matches!(operation.phase, Phase::Confirmed { .. });
-        let operation = moves
-            .get(object_id)
-            .filter(|movement| movement.approved_mappings_current)
-            .map(|movement| movement.pending.operation)
-            .filter(confirmed)
-            .or_else(|| edits.get(object_id).map(|pending| pending.operation).filter(confirmed))
-            .or_else(|| {
-                creates
-                    .get(object_id)
-                    .copied()
-                    .filter(|operation| operation.matches_create_mapping(mapping))
-            });
-        let Some(operation) = operation else { continue };
-        match recover_confirmed_checkpoint(context, lease, operation) {
-            Ok(ConfirmedCheckpoint::Restored) => {
-                recovery.restored.insert(listing.object_id.clone());
+        let target = listing.notebook_id == expected.notebook_id
+            && self.receipt.map_or(moving || !origin, |receipt| listing.version == receipt.version);
+        if moving {
+            if !origin && !target {
+                return Ok(false);
             }
-            Ok(ConfirmedCheckpoint::Deferred) => {
-                recovery.deferred.insert(listing.object_id.clone());
-            }
-            Ok(ConfirmedCheckpoint::RefreshConflicts) => recovery.refresh_conflicts = true,
-            Ok(ConfirmedCheckpoint::Unavailable) => {}
-            Err(error) => {
-                recovery.failures.insert(listing.object_id.clone(), error);
-            }
-        }
-    }
-    recovery
-}
-
-fn recover_confirmed_checkpoint(
-    context: &PullContext<'_, impl Reader>,
-    lease: &WriterLease,
-    operation: &Operation,
-) -> Result<ConfirmedCheckpoint, String> {
-    let snapshot =
-        crate::write_dispatch::load_verified_snapshot(context.store, context.source, operation);
-    let Some(detail) = snapshot.map_err(|error| error.to_string())? else {
-        return Ok(ConfirmedCheckpoint::Unavailable);
-    };
-    let request = ConfirmedWrite {
-        workspace: context.workspace,
-        catalog: context.catalog,
-        store: context.store,
-        source: context.source,
-        operation_id: operation.id,
-        reader: context.reader,
-        detail: &detail,
-    };
-    match advance_confirmed_write_locked(&request, lease, true, context.control) {
-        Ok(_) => Ok(ConfirmedCheckpoint::Restored),
-        Err(ConfirmedWriteError::EditorProtected) => Ok(ConfirmedCheckpoint::Deferred),
-        Err(ConfirmedWriteError::PendingPull) if operation.change.kind == ChangeKind::Move => {
-            // A competing local save can cause publishing the confirmed move to record a conflict.
-            Ok(ConfirmedCheckpoint::RefreshConflicts)
-        }
-        Err(ConfirmedWriteError::PendingPull | ConfirmedWriteError::BindingChanged) => {
-            Ok(ConfirmedCheckpoint::Unavailable)
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn pending_bound_edits<'a>(
-    operations: &'a [Operation],
-    baselines: &HashMap<String, Baseline>,
-) -> HashMap<&'a str, PendingBoundEdit<'a>> {
-    operations
-        .iter()
-        .filter_map(|operation| {
-            if !matches!(operation.change.kind, ChangeKind::Edit | ChangeKind::Rename) {
-                return None;
-            }
-            let origin = operation.change.base.as_ref()?;
-            let binding = baselines.get(&origin.object_id)?;
-            if binding.note_id != operation.note_id
-                || binding.notebook_id != origin.notebook_id
-                || binding.version != origin.version
-                || operation.change.notebook_id != origin.notebook_id
-            {
-                return None;
-            }
-            let atomic = has_atomic_edit_attachments(operation);
-            let (content, receipt) = match &operation.phase {
-                Phase::Submitting {
-                    expected: SubmissionExpectation::WithAttachments { retained, .. },
-                } if atomic => (PendingEditContent::Atomic(retained), None),
-                Phase::AwaitingReadBack {
-                    expected: SubmissionExpectation::WithAttachments { retained, .. },
-                    response,
-                } if atomic => (PendingEditContent::Atomic(retained), Some(response)),
-                Phase::NeedsReconciliation {
-                    pending:
-                        Reconciliation::Submission {
-                            expected: SubmissionExpectation::WithAttachments { retained, .. },
-                            response,
-                        },
-                    ..
-                } if atomic => (PendingEditContent::Atomic(retained), response.as_ref()),
-                Phase::Submitting { expected: SubmissionExpectation::Exact(expected) } => {
-                    (PendingEditContent::Exact(expected), None)
-                }
-                Phase::AwaitingReadBack {
-                    expected: SubmissionExpectation::Exact(expected),
-                    response,
-                } => (PendingEditContent::Exact(expected), Some(response)),
-                Phase::NeedsReconciliation {
-                    pending:
-                        Reconciliation::Submission {
-                            expected: SubmissionExpectation::Exact(expected),
-                            response,
-                        },
-                    ..
-                } => (PendingEditContent::Exact(expected), response.as_ref()),
-                Phase::Confirmed { remote, content } => {
-                    (PendingEditContent::Confirmed(content), Some(remote))
-                }
-                _ => return None,
-            };
-            if receipt.is_some_and(|receipt| {
-                receipt.object_id != origin.object_id || receipt.notebook_id != origin.notebook_id
-            }) {
-                return None;
-            }
-            Some((
-                origin.object_id.as_str(),
-                PendingBoundEdit { operation, origin, receipt, content },
-            ))
-        })
-        .collect()
-}
-
-fn has_atomic_edit_attachments(operation: &Operation) -> bool {
-    operation.change.kind == ChangeKind::Edit
-        && !operation.change.revision.attachments.is_empty()
-        && operation.uploaded_attachments.is_empty()
-}
-
-impl PendingBoundEdit<'_> {
-    fn defers(
-        &self,
-        context: &PullContext<'_, impl Reader>,
-        base: &Baseline,
-        listing: &Listing,
-        mapping: &Mapping,
-    ) -> Result<bool, Error> {
-        let expected = match self.content {
-            PendingEditContent::Atomic(expected)
-            | PendingEditContent::Exact(expected)
-            | PendingEditContent::Confirmed(expected) => expected,
-        };
-        let matches_revision = self.receipt.map_or_else(
-            || listing.version != self.origin.version,
-            |receipt| listing.version == receipt.version,
-        );
-        if listing.disposition != Disposition::Active
-            || listing.notebook_id != expected.notebook_id
+        } else if !target
             || listing.notebook_id != self.origin.notebook_id
-            || listing.title != expected.title
-            || !matches_revision
-        {
-            return Ok(false);
-        }
-        if matches!(self.content, PendingEditContent::Exact(_))
-            && self.operation.expected_path_tags(context.store, base, mapping)?.is_none()
+            || (matches!(self.mode, Readback::Exact)
+                && self.operation.expected_path_tags(context.store, base, mapping)?.is_none())
         {
             return Ok(false);
         }
         let detail = context.read_detail(listing)?;
-        verify_listing(listing, &detail.listing)?;
         let body_digest = blake3::hash(detail.html.as_bytes()).to_hex().to_string();
         if body_digest != expected.body_digest {
             return Ok(false);
         }
-        let mut observed = ExpectedReadBack {
+        let snapshot =
+            publication::prepare_at(context, &detail, base.note_id, base.relative_path.clone())?;
+        let attachments =
+            Manifest::load(&detail.metadata, &snapshot).map_err(|_| Error::RemoteChanged)?.retained;
+        if !matches!(self.mode, Readback::Atomic) {
+            return Ok(expected.disposition == RemoteDisposition::Active
+                && expected.attachments == attachments);
+        }
+        let observed = ExpectedReadBack {
             notebook_id: listing.notebook_id.clone(),
             title: listing.title.clone(),
             body_digest,
-            attachments: pending_attachment_manifest(context, base, &detail)?,
+            attachments: atomic_attachment_rows(&detail, attachments)?,
             disposition: RemoteDisposition::Active,
         };
-        Ok(match self.content {
-            PendingEditContent::Atomic(expected) => {
-                observed.attachments = atomic_attachment_rows(&detail, observed.attachments)?;
-                let names = crate::synology::read_attachment_names(&detail.metadata)
-                    .map_err(io::Error::other)?;
-                matches_named_atomic_readback(self.operation, expected, &observed, &names)
-            }
-            PendingEditContent::Exact(expected) | PendingEditContent::Confirmed(expected) => {
-                expected == &observed
-            }
-        })
+        let names =
+            crate::synology::read_attachment_names(&detail.metadata).map_err(io::Error::other)?;
+        Ok(matches_named_atomic_readback(self.operation, expected, &observed, &names))
     }
 }
 
@@ -1097,17 +934,6 @@ fn atomic_attachment_rows(
         .collect()
 }
 
-fn pending_attachment_manifest(
-    context: &PullContext<'_, impl Reader>,
-    base: &Baseline,
-    detail: &Detail,
-) -> Result<Vec<UploadedAttachment>, Error> {
-    let snapshot =
-        publication::prepare_at(context, detail, base.note_id, base.relative_path.clone())?;
-    let observed = Manifest::load(&detail.metadata, &snapshot).map_err(|_| Error::RemoteChanged)?;
-    Ok(observed.retained)
-}
-
 struct ItemOutcome {
     note_id: Option<NoteId>,
     state: ItemState,
@@ -1128,21 +954,6 @@ impl ItemOutcome {
     }
 }
 
-fn pending_item(
-    control: &PullControl,
-    note_id: NoteId,
-    matching: Result<bool, Error>,
-) -> Result<Option<ItemOutcome>, Error> {
-    let state = match matching {
-        Ok(false) => return Ok(None),
-        Ok(true) => ItemState::Deferred,
-        Err(error) if auth_required(&error) => return Err(error),
-        Err(_) if control.is_paused() => ItemState::Deferred,
-        Err(error) => return Ok(Some(ItemOutcome::failure(Some(note_id), &error))),
-    };
-    Ok(Some(ItemOutcome::new(Some(note_id), state)))
-}
-
 /// Finish only already-published intents, before the workspace scanner can assign another ID.
 pub fn recover_published(workspace: &Workspace, catalog: &Catalog) -> Result<usize, Error> {
     if !Store::exists(workspace) {
@@ -1161,45 +972,29 @@ pub fn recover_published(workspace: &Workspace, catalog: &Catalog) -> Result<usi
         if !publication::publication_started(workspace, catalog, &intent)? {
             continue;
         }
-        match apply_intent(workspace, catalog, &store, &source, &control, &intent, &|_| {}) {
-            Ok(ItemState::Applied) => completed += 1,
-            Err(error) if conflict_path(&error, &intent.target).is_some() => {
-                let base = store
-                    .baselines(&source)?
-                    .into_iter()
-                    .find(|base| base.object_id == intent.target.object_id);
-                let path =
-                    conflict_path(&error, &intent.target).expect("matching error provides a path");
-                let local = Local::read_after_conflict(
-                    workspace,
-                    catalog,
-                    &intent,
-                    path,
-                    base.as_ref(),
-                    &error,
-                )?;
-                capture_conflict(
-                    &store,
-                    &source,
-                    base.as_ref(),
-                    &local,
-                    intent.target,
-                    ConflictRemoteState::Active,
-                )?;
+        let published =
+            apply_intent(catalog, &store, &source, &control, &intent, &|_| {}, attachments_match);
+        let state = published.or_else(|error| {
+            if conflict_path(&error, &intent.target).is_none() {
+                return Err(error);
             }
-            Err(error) => return Err(error),
-            Ok(_) => {}
-        }
+            let base = store
+                .baselines(&source)?
+                .into_iter()
+                .find(|base| base.object_id == intent.target.object_id);
+            intent.capture_failure(&store, catalog, &source, base.as_ref(), error)
+        })?;
+        completed += usize::from(state == ItemState::Applied);
     }
     Ok(completed)
 }
 
-struct PullContext<'a, R> {
+struct PullContext<'a> {
     workspace: &'a Workspace,
     catalog: &'a Catalog,
     store: &'a Store,
     source: &'a Source,
-    reader: &'a R,
+    reader: &'a dyn Reader,
     control: &'a PullControl,
     emit: &'a dyn Fn(Progress<'_>),
     attachment_hints: Option<&'a HashMap<String, AttachmentManifestHint>>,
@@ -1211,9 +1006,34 @@ enum PullItemSource {
     LegacyCandidate,
     AwaitingAttachmentConfirmation,
     AwaitingMoveConfirmation,
+    ActiveConflict { unchanged: bool },
 }
 
-impl<R: Reader> PullContext<'_, R> {
+impl<'a> PullContext<'a> {
+    fn silent(
+        workspace: &'a Workspace,
+        catalog: &'a Catalog,
+        store: &'a Store,
+        source: &'a Source,
+        reader: &'a dyn Reader,
+        control: &'a PullControl,
+    ) -> Self {
+        Self {
+            workspace,
+            catalog,
+            store,
+            source,
+            reader,
+            control,
+            emit: &|_| {},
+            attachment_hints: None,
+        }
+    }
+
+    fn report_note(&self, notebook_id: &str, title: &str, stage: NoteStage) {
+        (self.emit)(Progress::Note { notebook_id, title, stage });
+    }
+
     fn attachment_published(&self, note_id: NoteId) {
         (self.emit)(Progress::AttachmentPublished { note_id });
     }
@@ -1223,15 +1043,11 @@ impl<R: Reader> PullContext<'_, R> {
         else {
             return true;
         };
-        self.store
-            .object(&baseline.metadata)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .is_some_and(|metadata| {
-                hint.matches_confirmed(&metadata, |index, evidence| {
-                    self.verify_archived_attachment(&baseline.resources, index, evidence)
-                })
-            })
+        let Ok(bytes) = self.store.object(&baseline.metadata) else { return false };
+        let Ok(metadata) = serde_json::from_slice(&bytes) else { return false };
+        hint.matches_confirmed(&metadata, |index, evidence| {
+            self.verify_archived_attachment(&baseline.resources, index, evidence)
+        })
     }
 
     fn verify_archived_attachment(
@@ -1254,11 +1070,7 @@ impl<R: Reader> PullContext<'_, R> {
         mapping: &Mapping,
         conflict: Option<&Conflict>,
     ) -> Result<ItemOutcome, Error> {
-        (self.emit)(Progress::Note {
-            notebook_id: &base.notebook_id,
-            title: &base.title,
-            stage: NoteStage::Reading,
-        });
+        self.report_note(&base.notebook_id, &base.title, NoteStage::Reading);
         let note_id = Some(base.note_id);
         match self.reader.recycled_listing(&base.object_id) {
             Ok(None) => Ok(ItemOutcome::new(note_id, ItemState::MissingRemote)),
@@ -1283,13 +1095,11 @@ impl<R: Reader> PullContext<'_, R> {
         }
     }
 
-    fn read_detail(&self, listing: &Listing) -> io::Result<Detail> {
-        (self.emit)(Progress::Note {
-            notebook_id: &listing.notebook_id,
-            title: &listing.title,
-            stage: NoteStage::Reading,
-        });
-        self.reader.detail(listing)
+    fn read_detail(&self, listing: &Listing) -> Result<Detail, Error> {
+        self.report_note(&listing.notebook_id, &listing.title, NoteStage::Reading);
+        let detail = self.reader.detail(listing)?;
+        verify_listing(listing, &detail.listing)?;
+        Ok(detail)
     }
 
     fn process(
@@ -1301,72 +1111,45 @@ impl<R: Reader> PullContext<'_, R> {
         item_source: PullItemSource,
         force_detail: bool,
     ) -> Result<ItemOutcome, Error> {
-        let has_legacy = item_source == PullItemSource::LegacyCandidate;
-        let legacy_decision = if has_legacy {
-            self.store.legacy_decision(self.source, &listing.object_id)?
-        } else {
-            None
-        };
-        if conflict.is_none()
-            && has_legacy
-            && listing.disposition == Disposition::Active
-            && legacy_decision != Some(crate::store::LegacyDecision::ImportSeparately)
-        {
-            let state = if legacy_decision.is_some() {
-                ItemState::LegacyIgnored
-            } else {
-                ItemState::LegacyReview
-            };
-            return Ok(ItemOutcome::new(None, state));
-        }
-        let outcome = match self.process_candidate(
-            listing,
-            mapping,
-            base,
-            conflict,
-            item_source,
-            force_detail,
-        ) {
-            Err(Error::AttachmentRevisionChanged)
-                if !self.control.is_paused()
-                    && matches!(
-                        item_source,
-                        PullItemSource::Regular | PullItemSource::LegacyCandidate
-                    ) =>
+        if item_source == PullItemSource::LegacyCandidate {
+            let decision = self.store.legacy_decision(self.source, &listing.object_id)?;
+            if conflict.is_none()
+                && listing.disposition == Disposition::Active
+                && decision != Some(crate::store::LegacyDecision::ImportSeparately)
             {
-                self.retry_after_attachment_change(listing, mapping, base, conflict, item_source)
+                let state = if decision.is_some() {
+                    ItemState::LegacyIgnored
+                } else {
+                    ItemState::LegacyReview
+                };
+                return Ok(ItemOutcome::new(None, state));
             }
-            result => result,
-        };
-        let note_id = base.map(|base| base.note_id);
-        finish_item(self.control, note_id, outcome)
-    }
-
-    fn process_candidate(
-        &self,
-        listing: &Listing,
-        mapping: &Mapping,
-        base: Option<&Baseline>,
-        conflict: Option<&Conflict>,
-        item_source: PullItemSource,
-        force_detail: bool,
-    ) -> Result<(Option<NoteId>, ItemState), Error> {
-        if let Some(conflict) = conflict {
-            return self
-                .process_conflict(listing, mapping, conflict, force_detail)
-                .map(|state| (Some(conflict.remote.note_id), state));
         }
-        self.process_one(listing, mapping, base, item_source, force_detail)
+        let process = |context: &PullContext<'_>, listing: &Listing, force_detail| {
+            if let Some(conflict) = conflict {
+                return context
+                    .process_conflict(listing, mapping, conflict, force_detail)
+                    .map(|state| (Some(conflict.remote.note_id), state));
+            }
+            context.process_one(listing, mapping, base, item_source, force_detail)
+        };
+        let mut outcome = process(self, listing, force_detail);
+        if matches!(outcome, Err(Error::AttachmentRevisionChanged))
+            && !self.control.is_paused()
+            && matches!(item_source, PullItemSource::Regular | PullItemSource::LegacyCandidate)
+        {
+            outcome = self.retry_after_attachment_change(listing, |context, fresh| {
+                process(context, fresh, true)
+            });
+        }
+        finish_item(self.control, base.map(|base| base.note_id), outcome)
     }
 
-    fn retry_after_attachment_change(
+    fn retry_after_attachment_change<T>(
         &self,
         previous: &Listing,
-        mapping: &Mapping,
-        base: Option<&Baseline>,
-        conflict: Option<&Conflict>,
-        item_source: PullItemSource,
-    ) -> Result<(Option<NoteId>, ItemState), Error> {
+        retry: impl FnOnce(&PullContext<'_>, &Listing) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let inventory = self.reader.inventory()?;
         if self.control.is_paused() {
             return Err(Error::AttachmentRevisionChanged);
@@ -1383,7 +1166,7 @@ impl<R: Reader> PullContext<'_, R> {
         }
         let refreshed =
             PullContext { attachment_hints: Some(&inventory.attachment_hints), ..*self };
-        refreshed.process_candidate(listing, mapping, base, conflict, item_source, true)
+        retry(&refreshed, listing)
     }
 
     fn process_conflict(
@@ -1398,16 +1181,6 @@ impl<R: Reader> PullContext<'_, R> {
         {
             return self.apply_staged(&intent, conflict.base.as_ref());
         }
-        self.refresh_conflict(listing, mapping, conflict, force_detail)
-    }
-
-    fn refresh_conflict(
-        &self,
-        listing: &Listing,
-        mapping: &Mapping,
-        conflict: &Conflict,
-        force_detail: bool,
-    ) -> Result<ItemState, Error> {
         if listing.disposition == Disposition::Encrypted {
             return Ok(ItemState::Conflict);
         }
@@ -1417,64 +1190,55 @@ impl<R: Reader> PullContext<'_, R> {
         let local =
             Local::read(self.workspace, self.catalog, conflict.base.as_ref().or(Some(remote)))?;
         let same_path = local.path.as_ref().is_none_or(|path| path == &remote.relative_path);
-        let same_local = same_path
-            && local.digest == conflict.local
-            && local.title == conflict.local_title
-            && local.matches_attachment_snapshot(conflict.local_attachments.as_ref());
+        let same_local = local.matches_conflict(conflict);
         if listing.disposition == Disposition::Recycled {
-            if same_remote && same_local && conflict.remote_state == ConflictRemoteState::Recycled {
+            if same_remote && same_local && conflict.remote_state == Recycled {
                 return Ok(ItemState::Conflict);
             }
             self.record_recycled_conflict(listing, conflict.base.as_ref(), remote, &local)?;
             return Ok(ItemState::Conflict);
         }
-        let same_active_remote = same_remote
-            && conflict.remote_state == ConflictRemoteState::Active
-            && remote.converter_version == CONVERTER_VERSION
-            && publication::note_title(&listing.title) == remote.title
-            && self.attachment_hint_matches(remote);
-        let cached = same_active_remote && same_path && !force_detail;
-        let mut remote = if cached {
+        let cached = conflict.remote_state == Active
+            && same_path
+            && !force_detail
+            && self.matches_listing(remote, listing);
+        let remote = if cached {
             remote.clone()
         } else {
             let detail = self.read_detail(listing)?;
-            verify_listing(listing, &detail.listing)?;
             prepare(self, &detail, mapping, Some(remote), &local)?
         };
         if let Some(base) = &conflict.base
             && local.digest.is_some()
             && local.path.as_ref() == Some(&base.relative_path)
             && mapping.contains_note_path(&base.relative_path)
-            && conflict.remote_state == ConflictRemoteState::Active
+            && conflict.remote_state == Active
         {
-            if same_remote_content(base, &remote) {
-                return self.advance_metadata(base, &remote, &local);
-            }
-            if publication::adopt_matching_save(
-                self.store,
-                &mapping.directory,
-                base,
-                &mut remote,
-                &local,
-                false,
-            )? {
-                let proof =
-                    crate::outbox::prove_matching_save(self.store, self.source, base, &remote)?;
-                return self.publish_download(Some(base), &local, remote, proof);
-            }
+            let source = PullItemSource::ActiveConflict { unchanged: cached && same_local };
+            return self.apply_target(mapping, Some(base), &local, remote, source);
         }
         if cached && same_local {
             return Ok(ItemState::Conflict);
         }
-        capture_conflict(
-            self.store,
-            self.source,
-            conflict.base.as_ref(),
-            &local,
-            remote,
-            ConflictRemoteState::Active,
-        )?;
+        self.active_conflict(conflict.base.as_ref(), &local, remote)
+    }
+
+    fn active_conflict(
+        &self,
+        base: Option<&Baseline>,
+        local: &Local,
+        remote: Baseline,
+    ) -> Result<ItemState, Error> {
+        capture_conflict(self.store, self.source, base, local, remote, Active)?;
         Ok(ItemState::Conflict)
+    }
+
+    fn matches_listing(&self, base: &Baseline, listing: &Listing) -> bool {
+        base.version == listing.version
+            && base.notebook_id == listing.notebook_id
+            && base.converter_version == CONVERTER_VERSION
+            && base.title == publication::note_title(&listing.title)
+            && self.attachment_hint_matches(base)
     }
 
     fn advance_metadata(
@@ -1483,9 +1247,7 @@ impl<R: Reader> PullContext<'_, R> {
         target: &Baseline,
         local: &Local,
     ) -> Result<ItemState, Error> {
-        publication::restore_missing_resources(self.workspace, self.store, target, &|note_id| {
-            self.attachment_published(note_id)
-        })?;
+        self.restore_resources(target, publication::Restore::Missing)?;
         // Preserve accepted local Markdown spellings, titles and paths, even during a local edit.
         let mut refreshed = base.clone();
         refreshed.version.clone_from(&target.version);
@@ -1510,14 +1272,7 @@ impl<R: Reader> PullContext<'_, R> {
         let mut remote = last_remote.clone();
         remote.version.clone_from(&listing.version);
         remote.notebook_id.clone_from(&listing.notebook_id);
-        capture_conflict(
-            self.store,
-            self.source,
-            base,
-            local,
-            remote,
-            ConflictRemoteState::Recycled,
-        )
+        capture_conflict(self.store, self.source, base, local, remote, Recycled)
     }
 
     fn process_one(
@@ -1549,27 +1304,10 @@ impl<R: Reader> PullContext<'_, R> {
         }
         if let Some(base) = base
             && !force_detail
-            && base.version == listing.version
-            && base.converter_version == CONVERTER_VERSION
-            && base.notebook_id == listing.notebook_id
-            && base.title == publication::note_title(&listing.title)
-            && self.attachment_hint_matches(base)
+            && self.matches_listing(base, listing)
         {
             let healthy = resources_available(self.workspace, base);
-            let repair = || {
-                base.resources.iter().try_for_each(|resource| {
-                    if publication::publish_resource(
-                        self.workspace,
-                        self.store,
-                        resource,
-                        base.note_id,
-                    )? {
-                        self.attachment_published(base.note_id);
-                    }
-                    Ok::<(), Error>(())
-                })
-            };
-            if healthy || repair().is_ok() {
+            if healthy || self.restore_resources(base, publication::Restore::VerifyAll).is_ok() {
                 let state =
                     if local.matches(base) && mapping.contains_note_path(&base.relative_path) {
                         if healthy { ItemState::Unchanged } else { ItemState::Applied }
@@ -1601,11 +1339,7 @@ impl<R: Reader> PullContext<'_, R> {
         let can_reuse = !force_detail
             && (base.is_some()
                 || publication::matches_initial_directory(self.store, mapping, target)?)
-            && target.notebook_id == listing.notebook_id
-            && target.version == listing.version
-            && target.converter_version == CONVERTER_VERSION
-            && target.title == publication::note_title(&listing.title)
-            && self.attachment_hint_matches(target);
+            && self.matches_listing(target, listing);
         if !can_reuse {
             self.store.discard_intent(self.source, &listing.object_id)?;
             return Ok(None);
@@ -1614,15 +1348,8 @@ impl<R: Reader> PullContext<'_, R> {
             && (!mapping.contains_note_path(&target.relative_path)
                 || local.path.as_ref().is_some_and(|path| path != &target.relative_path))
         {
-            capture_conflict(
-                self.store,
-                self.source,
-                base,
-                local,
-                intent.target,
-                ConflictRemoteState::Active,
-            )?;
-            return Ok(Some((note_id, ItemState::Conflict)));
+            let state = self.active_conflict(base, local, intent.target)?;
+            return Ok(Some((note_id, state)));
         }
         Ok(Some((note_id, self.apply_staged(&intent, base)?)))
     }
@@ -1636,119 +1363,71 @@ impl<R: Reader> PullContext<'_, R> {
         item_source: PullItemSource,
     ) -> Result<(Option<NoteId>, ItemState), Error> {
         let detail = self.read_detail(listing)?;
-        verify_listing(listing, &detail.listing)?;
-        let mut target = prepare(self, &detail, mapping, base, local)?;
+        let target = prepare(self, &detail, mapping, base, local)?;
         let note_id = Some(target.note_id);
-        let target_in_scope = mapping.contains_note_path(&target.relative_path);
-        if let Some(base) = base
-            && target_in_scope
-            && local.path.as_ref() == Some(&base.relative_path)
-            && local.digest.is_some()
-            && same_remote_content(base, &target)
-            && (base.version != target.version || base.metadata != target.metadata)
-        {
-            return Ok((note_id, self.advance_metadata(base, &target, local)?));
-        }
-        let matched_queued_save =
-            if let Some(base) = base.filter(|base| !target_in_scope || !local.matches(base)) {
-                if same_remote_content(base, &target)
-                    && base.version == target.version
-                    && base.metadata == target.metadata
-                {
-                    publication::restore_missing_resources(
-                        self.workspace,
-                        self.store,
-                        &target,
-                        &|note_id| {
-                            self.attachment_published(note_id);
-                        },
-                    )?;
-                    return Ok((note_id, ItemState::LocalOnly));
-                }
-                if !target_in_scope
-                    || !publication::adopt_matching_save(
-                        self.store,
-                        &mapping.directory,
-                        base,
-                        &mut target,
-                        local,
-                        item_source != PullItemSource::AwaitingAttachmentConfirmation,
-                    )?
-                {
-                    capture_conflict(
-                        self.store,
-                        self.source,
-                        Some(base),
-                        local,
-                        target,
-                        ConflictRemoteState::Active,
-                    )?;
-                    return Ok((note_id, ItemState::Conflict));
-                }
-                crate::outbox::prove_matching_save(self.store, self.source, base, &target)?
-            } else {
-                None
-            };
-        Ok((note_id, self.publish_download(base, local, target, matched_queued_save)?))
+        Ok((note_id, self.apply_target(mapping, base, local, target, item_source)?))
     }
 
-    fn publish_download(
+    fn apply_target(
         &self,
+        mapping: &Mapping,
         base: Option<&Baseline>,
         local: &Local,
-        target: Baseline,
-        matched_queued_save: Option<crate::outbox::QueuedSaveProof>,
+        mut target: Baseline,
+        source: PullItemSource,
     ) -> Result<ItemState, Error> {
-        let intent = Intent {
-            expected_body: local.digest.clone(),
-            expected_title: local.title.clone(),
-            expected_local_attachments: local.attachment_guards().to_vec(),
-            target,
-            merged: None,
-            matched_queued_save,
-            discarded_queued_saves: Vec::new(),
+        let publish = |target, matched_queued_save| {
+            let intent = Intent { matched_queued_save, ..local.intent(target) };
+            self.store.stage(self.source, &intent)?;
+            self.apply_staged(&intent, base)
         };
-        self.store.stage(self.source, &intent)?;
-        self.apply_staged(&intent, base)
+        let Some(base) = base else { return publish(target, None) };
+        let conflict = matches!(source, PullItemSource::ActiveConflict { .. });
+        let in_scope = mapping.contains_note_path(&target.relative_path);
+        let divergent = conflict || !in_scope || !local.matches(base);
+        if same_remote_content(base, &target) {
+            let unchanged = base.version == target.version && base.metadata == target.metadata;
+            if (conflict || !unchanged)
+                && in_scope
+                && local.digest.is_some()
+                && local.path.as_ref() == Some(&base.relative_path)
+            {
+                return self.advance_metadata(base, &target, local);
+            }
+            if divergent && unchanged {
+                self.restore_resources(&target, publication::Restore::Missing)?;
+                return Ok(ItemState::LocalOnly);
+            }
+        }
+        if !divergent {
+            return publish(target, None);
+        }
+        let allow_new = !conflict && source != PullItemSource::AwaitingAttachmentConfirmation;
+        if in_scope
+            && publication::adopt_matching_save(
+                self.store,
+                &mapping.directory,
+                base,
+                &mut target,
+                local,
+                allow_new,
+            )?
+        {
+            let proof = crate::outbox::prove_matching_save(self.store, self.source, base, &target)?;
+            return publish(target, proof);
+        }
+        if matches!(source, PullItemSource::ActiveConflict { unchanged: true }) {
+            return Ok(ItemState::Conflict);
+        }
+        self.active_conflict(Some(base), local, target)
     }
 
     fn apply_staged(&self, intent: &Intent, base: Option<&Baseline>) -> Result<ItemState, Error> {
-        (self.emit)(Progress::Note {
-            notebook_id: &intent.target.notebook_id,
-            title: &intent.target.title,
-            stage: NoteStage::Applying,
-        });
-        match apply_intent(
-            self.workspace,
-            self.catalog,
-            self.store,
-            self.source,
-            self.control,
-            intent,
-            &|note_id| self.attachment_published(note_id),
-        ) {
-            Ok(state) => Ok(state),
-            Err(error) => {
-                let Some(path) = conflict_path(&error, &intent.target) else { return Err(error) };
-                let local = Local::read_after_conflict(
-                    self.workspace,
-                    self.catalog,
-                    intent,
-                    path,
-                    base,
-                    &error,
-                )?;
-                capture_conflict(
-                    self.store,
-                    self.source,
-                    base,
-                    &local,
-                    intent.target.clone(),
-                    ConflictRemoteState::Active,
-                )?;
-                Ok(ItemState::Conflict)
-            }
-        }
+        self.report_note(&intent.target.notebook_id, &intent.target.title, NoteStage::Applying);
+        let Self { catalog, store, source, control, .. } = *self;
+        let on_publish = |id| self.attachment_published(id);
+        apply_intent(catalog, store, source, control, intent, &on_publish, attachments_match)
+            .or_else(|error| intent.capture_failure(store, catalog, source, base, error))
     }
 }
 

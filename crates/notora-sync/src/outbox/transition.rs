@@ -97,7 +97,7 @@ pub(super) fn record_attachment(
     Ok(())
 }
 
-pub(super) enum SubmissionMode {
+pub(crate) enum SubmissionMode {
     Separate,
     Atomic,
     ReceiptCreate,
@@ -145,31 +145,25 @@ fn submission_expectation(
     let requested = &operation.change.revision.attachments;
     let uploaded = &operation.uploaded_attachments;
     match mode {
-        SubmissionMode::ReceiptCreate => {
+        SubmissionMode::ReceiptCreate | SubmissionMode::ReceiptCreateWithAttachments => {
+            let plain_create = matches!(mode, SubmissionMode::ReceiptCreate);
             if operation.change.kind != ChangeKind::Create
-                || !requested.is_empty()
+                || requested.is_empty() != plain_create
                 || !uploaded.is_empty()
                 || !expected.attachments.is_empty()
             {
                 return Err(Error::InvalidChange);
             }
-            Ok(SubmissionExpectation::ReceiptCreate(expected))
-        }
-        SubmissionMode::Separate if requested.len() == uploaded.len() => {
-            Ok(SubmissionExpectation::Exact(expected))
-        }
-        SubmissionMode::ReceiptCreateWithAttachments => {
-            if operation.change.kind != ChangeKind::Create
-                || requested.is_empty()
-                || !uploaded.is_empty()
-                || !expected.attachments.is_empty()
-            {
-                return Err(Error::InvalidChange);
+            if plain_create {
+                return Ok(SubmissionExpectation::ReceiptCreate(expected));
             }
             Ok(SubmissionExpectation::ReceiptCreateWithAttachments {
                 retained: expected,
                 new_attachment_digests: attachment_digests(requested),
             })
+        }
+        SubmissionMode::Separate if requested.len() == uploaded.len() => {
+            Ok(SubmissionExpectation::Exact(expected))
         }
         SubmissionMode::Atomic if uploaded.is_empty() => {
             Ok(SubmissionExpectation::WithAttachments {

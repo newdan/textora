@@ -42,6 +42,13 @@ fn login(fixture: &HttpsFixture) -> Session {
     }
 }
 
+fn authorized_edit(fixture: &HttpsFixture) -> (Session, Source, WriteGrant) {
+    let session = login(fixture);
+    let source = source(fixture);
+    let grant = grant(&session, &source);
+    (session, source, grant)
+}
+
 fn checked_edit() -> CandidateRequest<'static> {
     edit(
         &NoteRevision::new("existing", json!("opaque-ver")).expect("fixture revision"),
@@ -89,9 +96,7 @@ fn authenticates_against_the_pinned_ca_and_sends_the_opaque_version_as_a_form_fi
 #[test]
 fn a_cancelled_request_gate_never_hands_a_candidate_to_the_http_client() {
     let fixture = HttpsFixture::start(|_| panic!("cancelled write must not reach the server"));
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let sent = session
         .submit_conditional_edit_with_gate(
             &grant,
@@ -124,9 +129,7 @@ fn write_diagnostics_record_transmitted_results_without_exporting_document_value
             Reply::json(json!({"success": true, "data": {"object_id": PRIVATE_NOTE}}))
         }
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = edit(
         &NoteRevision::new(PRIVATE_NOTE, json!(PRIVATE_VERSION)).expect("创建合成笔记修订"),
         NoteEdit { title: Some(PRIVATE_TITLE), html: Some(PRIVATE_BODY), ..NoteEdit::default() },
@@ -227,9 +230,7 @@ fn passes_the_matching_multipart_fields_and_binary_attachments_to_reqwest() {
         }
         Reply::json(json!({"success": true}))
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = edit(
         &NoteRevision::new("existing", json!(77)).expect("fixture revision"),
         NoteEdit { html: Some("<p>正文</p>"), ..NoteEdit::default() },
@@ -263,9 +264,7 @@ fn the_fixture_can_reject_a_stale_version_when_the_candidate_carries_the_version
         observed.fetch_add(1, Ordering::Relaxed);
         Reply::json(json!({"success": true}))
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = edit(
         &NoteRevision::new("existing", json!(77)).expect("a previous revision"),
         NoteEdit { title: Some("旧版本上的标题"), ..NoteEdit::default() },
@@ -282,9 +281,7 @@ fn the_fixture_can_reject_a_stale_version_when_the_candidate_carries_the_version
 #[test]
 fn attachment_manifest_without_its_parts_never_reaches_the_server() {
     let fixture = HttpsFixture::start(|_| panic!("the fixture must receive no candidate write"));
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = edit(
         &NoteRevision::new("existing", json!(77)).expect("fixture revision"),
         NoteEdit { html: Some("<img ref='inline'>"), ..NoteEdit::default() },
@@ -304,9 +301,7 @@ fn permissions_are_classified_without_returning_sensitive_response_text() {
             "success": false, "error": {"code": 105, "message": "untrusted secret fixture-write-session"},
         }))
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = checked_edit();
     let error = session
         .submit_conditional_edit(&grant, &source, NOTEBOOK, &request, vec![])
@@ -325,9 +320,7 @@ fn a_create_candidate_is_rejected_without_sending() {
         observed.fetch_add(1, Ordering::Relaxed);
         Reply::Disconnect
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let request = create("book", "周会", "<p>待核对</p>").expect("valid candidate");
     let error = session
         .submit_conditional_edit(&grant, &source, NOTEBOOK, &request, vec![])
@@ -370,9 +363,7 @@ fn a_grant_cannot_cross_sessions_and_redirects_do_not_forward_credentials_or_wri
 #[test]
 fn a_grant_cannot_authorize_a_different_account_base_or_notebook() {
     let fixture = HttpsFixture::start(|_| panic!("unauthorized write reached the fixture"));
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let edit = checked_edit();
 
     let wrong_account = Source { account: "another-reader".into(), ..source.clone() };
@@ -432,9 +423,7 @@ fn a_fallback_or_old_note_api_does_not_authorize_a_write() {
         let fixture = HttpsFixture::start_with_registry(registry, |_| {
             panic!("unadvertised write reached the fixture")
         });
-        let session = login(&fixture);
-        let source = source(&fixture);
-        let grant = grant(&session, &source);
+        let (session, source, grant) = authorized_edit(&fixture);
         let error = session
             .submit_conditional_edit(&grant, &source, NOTEBOOK, &checked_edit(), vec![])
             .expect_err("write capability must be advertised for the checked version");
@@ -451,9 +440,7 @@ fn losing_a_conditional_edit_response_sends_only_once() {
         observed.fetch_add(1, Ordering::Relaxed);
         Reply::Disconnect
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
     let error = session
         .submit_conditional_edit(&grant, &source, NOTEBOOK, &checked_edit(), vec![])
         .expect_err("the grant obtains no acknowledgement after a connection drop");
@@ -473,9 +460,7 @@ fn retryable_http_status_does_not_retry_or_acknowledge_a_conditional_write() {
         observed.fetch_add(1, Ordering::Relaxed);
         Reply::Status { line: "503 Service Unavailable", retry_after: "15" }
     });
-    let session = login(&fixture);
-    let source = source(&fixture);
-    let grant = grant(&session, &source);
+    let (session, source, grant) = authorized_edit(&fixture);
 
     let error = session
         .submit_conditional_edit(&grant, &source, NOTEBOOK, &checked_edit(), vec![])

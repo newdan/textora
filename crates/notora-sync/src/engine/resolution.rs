@@ -18,7 +18,7 @@ use super::publication::{Local, note_title};
 use super::records::{Intent, MergedContent};
 use super::{
     Conflict, ConflictRemoteState, Detail, Disposition, Error, ItemState, Listing, PullContext,
-    PullControl, Reader, Resource, verify_listing,
+    PullControl, Reader, Resource,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,16 +40,7 @@ pub struct ConflictResolutionJob<'a, R> {
 impl<R: Reader> ConflictResolutionJob<'_, R> {
     /// Recheck the selected remote state before publishing a new, local-only sibling.
     pub fn preserve_copy(&self, expected: &ConflictVersion) -> Result<ConflictCopy, Error> {
-        self.require_workspace()?;
-        preserve_checked_copy(self.store, self.catalog, self.source, expected, None, |conflict| {
-            self.require_unpaused()?;
-            self.require_current_scope(conflict)?;
-            match conflict.remote_state {
-                ConflictRemoteState::Active => self.verify_remote(&self.context(), conflict)?,
-                ConflictRemoteState::Recycled => self.verify_recycled(conflict)?,
-            }
-            self.require_unpaused()
-        })
+        self.preserve(expected, None)
     }
 
     pub(crate) fn publish_outbound_copy(
@@ -57,24 +48,36 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         expected: &ConflictVersion,
         mapping: &crate::store::Mapping,
     ) -> Result<ConflictCopy, Error> {
-        self.require_workspace()?;
+        self.preserve(expected, Some(mapping))
+    }
+
+    fn preserve(
+        &self,
+        expected: &ConflictVersion,
+        outbound: Option<&crate::store::Mapping>,
+    ) -> Result<ConflictCopy, Error> {
+        self.store.require_workspace(self.workspace)?;
         preserve_checked_copy(
             self.store,
             self.catalog,
             self.source,
             expected,
-            Some(mapping),
+            outbound,
             |conflict| {
                 self.require_unpaused()?;
                 self.require_current_scope(conflict)?;
-                if conflict.remote_state != ConflictRemoteState::Active
-                    || conflict.remote.notebook_id != mapping.notebook_id
-                    || !mapping.contains_note_path(&conflict.remote.relative_path)
-                    || !self.store.writeback_enabled(self.source, mapping)?
+                if let Some(mapping) = outbound
+                    && (conflict.remote_state != ConflictRemoteState::Active
+                        || conflict.remote.notebook_id != mapping.notebook_id
+                        || !mapping.contains_note_path(&conflict.remote.relative_path)
+                        || !self.store.writeback_enabled(self.source, mapping)?)
                 {
                     return Err(Error::ConflictOutsideMapping);
                 }
-                self.verify_remote(&self.context(), conflict)?;
+                match conflict.remote_state {
+                    ConflictRemoteState::Active => self.verify_remote(&self.context(), conflict)?,
+                    ConflictRemoteState::Recycled => self.verify_recycled(conflict)?,
+                }
                 self.require_unpaused()
             },
         )
@@ -85,16 +88,13 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         expected: &ConflictVersion,
         choice: ConflictResolution,
     ) -> Result<ItemState, Error> {
-        self.require_workspace()?;
+        self.store.require_workspace(self.workspace)?;
         let _lease = self.store.acquire_writer()?;
         let conflict = self.current_conflict(expected)?;
         let remote = &conflict.remote;
-        let protected = self.control.protected.read().unwrap_or_else(|error| error.into_inner());
-        if self.control.is_paused() || protected.contains(&remote.note_id) {
+        if self.control.publication_guard(remote.note_id).is_none() {
             return Ok(ItemState::Deferred);
         }
-        drop(protected);
-
         if let Some(block) =
             local_resolution_block(self.catalog, remote.note_id, Some(&remote.relative_path))?
         {
@@ -110,14 +110,12 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         }
         let local =
             Local::read(self.workspace, self.catalog, conflict.base.as_ref().or(Some(remote)))?;
-        let captured = local.digest == conflict.local
-            && local.title == conflict.local_title
-            && local.path.as_ref().is_none_or(|path| path == &remote.relative_path)
-            && local.matches_attachment_snapshot(conflict.local_attachments.as_ref());
-        if !captured && (conflict.local_attachments.is_some() || !local.matches(remote)) {
-            return Err(Error::ConflictLocalChanged);
-        }
-        if choice == ConflictResolution::UseLocalSnapshot && !captured {
+        let captured = local.matches_conflict(&conflict);
+        if !captured
+            && (choice == ConflictResolution::UseLocalSnapshot
+                || conflict.local_attachments.is_some()
+                || !local.matches(remote))
+        {
             return Err(Error::ConflictLocalChanged);
         }
         let merged = self.merge_content(expected, choice, &conflict)?;
@@ -128,28 +126,13 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
             ) => crate::outbox::prove_conflict_adoption(self.store, self.source, base)?,
             _ => Vec::new(),
         };
-        let intent = Intent {
-            expected_local_attachments: local.attachment_guards().to_vec(),
-            expected_body: local.digest,
-            expected_title: local.title,
-            target: conflict.remote,
-            merged,
-            matched_queued_save: None,
-            discarded_queued_saves,
-        };
+        let intent = Intent { merged, discarded_queued_saves, ..local.intent(conflict.remote) };
         self.store.stage(self.source, &intent)?;
         let state = context.apply_staged(&intent, conflict.base.as_ref())?;
         if state == ItemState::Deferred {
             self.store.discard_intent(self.source, &intent.target.object_id)?;
         }
         Ok(state)
-    }
-
-    fn require_workspace(&self) -> Result<(), Error> {
-        if self.workspace.descriptor() != self.store.workspace().descriptor() {
-            return Err(StoreError::ForeignStore.into());
-        }
-        Ok(())
     }
 
     fn require_unpaused(&self) -> Result<(), Error> {
@@ -161,35 +144,22 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         Ok(())
     }
 
-    fn context(&self) -> PullContext<'_, R> {
-        PullContext {
-            workspace: self.workspace,
-            catalog: self.catalog,
-            store: self.store,
-            source: self.source,
-            reader: self.reader,
-            control: self.control,
-            emit: &|_| {},
-            attachment_hints: None,
-        }
+    fn context(&self) -> PullContext<'_> {
+        PullContext::silent(
+            self.workspace,
+            self.catalog,
+            self.store,
+            self.source,
+            self.reader,
+            self.control,
+        )
     }
 
     fn current_conflict(&self, expected: &ConflictVersion) -> Result<Conflict, Error> {
-        self.store.require_active(self.source)?;
-        let snapshot = self
-            .store
-            .conflict_snapshot(self.source, &expected.object_id)?
-            .filter(|snapshot| snapshot.version == *expected)
-            .ok_or(ConflictError::StaleConflict)?;
+        let (conflict, snapshot) = self.store.reviewed_conflict(self.source, expected)?;
         if snapshot.remote_state != ConflictRemoteState::Active {
             return Err(Error::RemoteChanged);
         }
-        let conflict = self
-            .store
-            .conflicts(self.source)?
-            .into_iter()
-            .find(|conflict| conflict.remote.object_id == expected.object_id)
-            .ok_or(ConflictError::StaleConflict)?;
         if conflict.remote.converter_version != CONVERTER_VERSION {
             return Err(ConflictError::StaleConflict.into());
         }
@@ -236,11 +206,7 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
         Ok(())
     }
 
-    fn verify_remote(
-        &self,
-        context: &PullContext<'_, R>,
-        conflict: &Conflict,
-    ) -> Result<(), Error> {
+    fn verify_remote(&self, context: &PullContext<'_>, conflict: &Conflict) -> Result<(), Error> {
         let remote = &conflict.remote;
         let expected = Listing {
             object_id: remote.object_id.clone(),
@@ -250,7 +216,6 @@ impl<R: Reader> ConflictResolutionJob<'_, R> {
             disposition: Disposition::Active,
         };
         let detail = context.read_detail(&expected)?;
-        verify_listing(&expected, &detail.listing)?;
         let metadata: serde_json::Value =
             serde_json::from_slice(&self.store.object(&remote.metadata)?)
                 .map_err(StoreError::from)?;
@@ -320,7 +285,7 @@ fn matches_snapshot_header(detail: &Detail, title: &str, metadata: &serde_json::
 }
 
 fn verify_attachment_contents(
-    context: &PullContext<'_, impl Reader>,
+    context: &PullContext<'_>,
     detail: &Detail,
     captured: &[Resource],
 ) -> Result<(), Error> {

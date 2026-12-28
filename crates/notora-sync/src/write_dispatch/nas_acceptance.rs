@@ -286,8 +286,14 @@ fn verify_writes(
     let title = begin_run(journal)?;
     let initial_html = fixture_html(ORIGINAL_TEXT);
     let create = write_contract::create(&notebook.object_id, &title, &initial_html)?;
-    let result =
-        session.submit_create_with_gate(&grant, source, &notebook.object_id, &create, || true)?;
+    let result = session.submit_create_with_gate(
+        &grant,
+        source,
+        &notebook.object_id,
+        &create,
+        vec![],
+        || true,
+    )?;
     let Submission::Revision(created) = result else {
         return Err("新建响应没有可核实的对象 ID 和版本，验收停止以避免重复创建".into());
     };

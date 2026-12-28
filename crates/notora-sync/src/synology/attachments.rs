@@ -46,7 +46,7 @@ impl Session {
         &self,
         note: &NoteDetail,
         attachment: &Attachment,
-        destination: &mut impl Write,
+        destination: &mut dyn Write,
     ) -> Result<AttachmentTransfer, Error> {
         self.check_detail_source(note, DOWNLOAD)?;
         if !note.attachments.contains(attachment) {
@@ -118,7 +118,7 @@ fn stream_attachment(
     mut response: Response,
     call: Call,
     attachment: &Attachment,
-    destination: &mut impl Write,
+    destination: &mut dyn Write,
 ) -> Result<AttachmentTransfer, Error> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(transfer_error("expected a complete HTTP response"));
@@ -140,32 +140,48 @@ fn stream_attachment(
     if attachment.size.zip(declared_size).is_some_and(|(expected, received)| expected != received) {
         return Err(transfer_error("HTTP attachment length differs from the manifest"));
     }
-    let reader: Box<dyn Read> = match inspected {
+    let mut reader: Box<dyn Read> = match inspected {
         Some(staged) => Box::new(staged),
         None => match inspect_html_response(&prefix, &mut response, attachment)? {
             Some(staged) => Box::new(staged),
             None => Box::new(prefix.as_slice().chain(response)),
         },
     };
-    transfer_original(reader, attachment.size.or(declared_size), attachment, destination)
+    transfer_original(&mut *reader, attachment.size.or(declared_size), attachment, destination)
 }
 
 fn transfer_original(
-    mut reader: impl Read,
+    reader: &mut dyn Read,
     expected_size: Option<u64>,
     attachment: &Attachment,
-    destination: &mut impl Write,
+    destination: &mut dyn Write,
 ) -> Result<AttachmentTransfer, Error> {
-    let mut transfer = TransferState::new(expected_size, attachment);
+    let mut bytes = 0_u64;
+    let mut digest = blake3::Hasher::new();
+    let mut manifest =
+        ManifestDigests::new(attachment.sha256.as_deref(), attachment.md5.as_deref());
     let mut buffer = vec![0; TRANSFER_BUFFER_BYTES];
     loop {
         let count = reader.read(&mut buffer).map_err(attachment_read_error)?;
         if count == 0 {
             break;
         }
-        transfer.write_chunk(&buffer[..count], destination)?;
+        bytes = bytes
+            .checked_add(count as u64)
+            .ok_or_else(|| transfer_error("attachment byte count overflowed"))?;
+        if expected_size.is_some_and(|expected| bytes > expected) {
+            return Err(transfer_error("attachment exceeds the expected length"));
+        }
+        let chunk = &buffer[..count];
+        destination.write_all(chunk).map_err(attachment_staging_error)?;
+        digest.update(chunk);
+        manifest.update(chunk);
     }
-    transfer.finish(attachment)
+    if expected_size.is_some_and(|expected| bytes != expected) {
+        return Err(transfer_error("attachment stream ended before the expected length"));
+    }
+    manifest.verify()?;
+    Ok(AttachmentTransfer { bytes, digest: digest.finalize().to_hex().to_string() })
 }
 
 fn inspect_json_response(
@@ -402,69 +418,51 @@ fn transfer_error(reason: &'static str) -> Error {
     Error::new(ErrorKind::Transfer, DOWNLOAD, reason)
 }
 
-struct TransferState {
-    bytes: u64,
-    expected_size: Option<u64>,
-    digest: blake3::Hasher,
-    sha256: Option<Sha256>,
-    md5: Option<md5::Context>,
+pub(crate) struct ManifestDigests<'a> {
+    sha256: Option<(&'a str, Sha256)>,
+    md5: Option<(&'a str, md5::Context)>,
 }
 
-impl TransferState {
-    fn new(expected_size: Option<u64>, attachment: &Attachment) -> Self {
+impl<'a> ManifestDigests<'a> {
+    pub(super) fn new(sha256: Option<&'a str>, md5: Option<&'a str>) -> Self {
         Self {
-            bytes: 0,
-            expected_size,
-            digest: blake3::Hasher::new(),
-            sha256: attachment.sha256.as_ref().map(|_| Sha256::new()),
-            md5: attachment.md5.as_ref().map(|_| md5::Context::new()),
+            sha256: sha256.map(|expected| (expected, Sha256::new())),
+            md5: md5.map(|expected| (expected, md5::Context::new())),
         }
     }
 
-    fn write_chunk(&mut self, chunk: &[u8], destination: &mut impl Write) -> Result<(), Error> {
-        self.bytes = self
-            .bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| transfer_error("attachment byte count overflowed"))?;
-        if self.expected_size.is_some_and(|expected| self.bytes > expected) {
-            return Err(transfer_error("attachment exceeds the expected length"));
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some((_, digest)) = &mut self.sha256 {
+            digest.update(bytes);
         }
-        destination.write_all(chunk).map_err(attachment_staging_error)?;
-        self.digest.update(chunk);
-        if let Some(digest) = &mut self.sha256 {
-            digest.update(chunk);
+        if let Some((_, digest)) = &mut self.md5 {
+            digest.consume(bytes);
         }
-        if let Some(digest) = &mut self.md5 {
-            digest.consume(chunk);
+    }
+
+    pub(super) fn verify(self) -> Result<(), Error> {
+        let mismatch = |reason| Error::new(ErrorKind::AttachmentDigestMismatch, DOWNLOAD, reason);
+        if let Some((expected, digest)) = self.sha256
+            && format!("{:x}", digest.finalize()) != expected
+        {
+            return Err(mismatch("attachment SHA-256 differs from the manifest"));
+        }
+        if let Some((expected, digest)) = self.md5
+            && format!("{:x}", digest.finalize()) != expected
+        {
+            return Err(mismatch("attachment MD5 differs from the manifest"));
         }
         Ok(())
     }
+}
 
-    fn finish(self, attachment: &Attachment) -> Result<AttachmentTransfer, Error> {
-        if self.expected_size.is_some_and(|expected| self.bytes != expected) {
-            return Err(transfer_error("attachment stream ended before the expected length"));
-        }
-        if let Some((digest, expected)) = self.sha256.zip(attachment.sha256.as_deref())
-            && format!("{:x}", digest.finalize()) != expected
-        {
-            return Err(Error::new(
-                ErrorKind::AttachmentDigestMismatch,
-                DOWNLOAD,
-                "attachment SHA-256 differs from the manifest",
-            ));
-        }
-        if let Some((digest, expected)) = self.md5.zip(attachment.md5.as_deref())
-            && format!("{:x}", digest.finalize()) != expected
-        {
-            return Err(Error::new(
-                ErrorKind::AttachmentDigestMismatch,
-                DOWNLOAD,
-                "attachment MD5 differs from the manifest",
-            ));
-        }
-        Ok(AttachmentTransfer {
-            bytes: self.bytes,
-            digest: self.digest.finalize().to_hex().to_string(),
-        })
+impl Write for ManifestDigests<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

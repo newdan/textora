@@ -521,11 +521,7 @@ impl LifecycleRequest<'_> {
                 return Ok(Some(DeferredReason::WritebackDisabled));
             }
         }
-        let unresolved = self
-            .store
-            .conflicts(self.source)?
-            .iter()
-            .any(|conflict| conflict.remote.object_id == self.baseline.object_id);
+        let unresolved = self.store.conflict(self.source, &self.baseline.object_id)?.is_some();
         Ok(unresolved.then_some(DeferredReason::ExistingConflict))
     }
 
