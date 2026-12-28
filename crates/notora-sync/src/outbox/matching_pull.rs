@@ -118,6 +118,32 @@ fn discardable_edit(operation: &Operation) -> bool {
         && operation.uploaded_attachments.is_empty()
 }
 
+/// A metadata-only revision may move an unsent edit forward without renewing approval.
+pub(crate) fn advance_unchanged_content(
+    transaction: &Transaction<'_>,
+    source: &Source,
+    base: &Baseline,
+    latest: &Baseline,
+) -> Result<(), Error> {
+    let source_id = source.id.to_string();
+    for mut operation in Journal::pending_for_note_in(transaction, &source_id, base.note_id)? {
+        if !discardable_edit(&operation) || operation.change.notebook_id != base.notebook_id {
+            continue;
+        }
+        let Some(origin) = &mut operation.change.base else { continue };
+        if origin.object_id != base.object_id
+            || origin.notebook_id != base.notebook_id
+            || origin.version != base.version
+        {
+            continue;
+        }
+        origin.version.clone_from(&latest.version);
+        operation.phase = Phase::Queued;
+        Journal::update_in(transaction, &source_id, &operation)?;
+    }
+    Ok(())
+}
+
 fn eligible_head(
     connection: &Connection,
     source_id: &str,

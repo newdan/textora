@@ -38,6 +38,7 @@ mod first_pull_tests;
 pub(super) mod center;
 mod configuration;
 mod existing_notes;
+mod issues;
 mod review_navigation;
 
 pub(super) const CATEGORY_ID: WidgetId = WidgetId(0x6e73_796e_0000_0001);
@@ -107,6 +108,7 @@ impl FirstSyncChoice {
 
 #[derive(Default)]
 pub(super) struct SyncDraft {
+    issues: issues::IssueDraft,
     first_choice: FirstSyncChoice,
     review: Option<review_navigation::ReviewPage>,
     password: Option<SensitiveText>,
@@ -1321,6 +1323,11 @@ impl NotoraSettingsView {
     }
 
     pub(super) fn sync_control(&mut self, action: ControlAction) -> Option<SettingsOverlayAction> {
+        if self.center.as_ref().is_some_and(|center| center.page == center::CenterPage::Issues)
+            && let Some(result) = self.issue_event(&action)
+        {
+            return Some(result);
+        }
         let sync_action = match action {
             ControlAction::Activated { id } => return self.activate_sync_control(id),
             ControlAction::Toggled { id: REMEMBER_ID, checked } => {
@@ -1467,6 +1474,11 @@ impl NotoraSettingsView {
                 .or_else(|| self.sync_draft.legacy_actions.get(&id))?
                 .clone(),
         };
+        if let SyncAction::InspectConflict(id) = &action
+            && self.open_active_issue(id)
+        {
+            return Some(SettingsOverlayAction::NoteStation(action));
+        }
         self.track_review(&action);
         if matches!(action, SyncAction::PreviewLocalChanges(_) | SyncAction::PreviewRecycleBatch) {
             self.sync_draft.result_pages = 0;
@@ -2527,6 +2539,7 @@ mod tests {
         let mut input = SettingsOverlayInput::default();
         input.sync.workspace_open = true;
         input.sync.conflict_review = Some(ConflictReview {
+            comparison: None,
             title: "周会".into(),
             latest: version,
             state: crate::note_station::ConflictReviewState::Current(ConflictRemoteState::Active),

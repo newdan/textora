@@ -18,6 +18,8 @@ path = "src/main.rs"
 ci-no-fonts = ["appkit-shell/ci-no-fonts"]
 
 [dependencies]
+similar = "2"
+serde_json = "1"
 appkit-core = { path = "../appkit-core", package = "textora-appkit-core" }
 appkit-shell = { path = "../appkit-shell", package = "textora-appkit-shell" }
 textora_core.workspace = true
@@ -45,7 +47,6 @@ notora-sync = { path = "../notora-sync", features = ["test-support"] }
 rcgen = { version = "0.14.7", default-features = false, features = ["ring"] }
 rusqlite.workspace = true
 rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
-serde_json = "1"
 sha2 = "0.10"
 url.workspace = true
 

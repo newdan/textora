@@ -4385,6 +4385,155 @@ fn conflict_center_requires_local_restore_before_adopting_the_remote_version() {
 }
 
 #[test]
+fn unified_review_only_applies_one_and_retains_other_selections() {
+    exercise_two_conflicts(false);
+}
+
+#[test]
+fn unified_review_skips_a_changed_note_without_blocking_the_rest_of_the_batch() {
+    exercise_two_conflicts(true);
+}
+
+fn exercise_two_conflicts(batch: bool) {
+    use crate::note_station::review::Decision;
+    use issues::Command;
+    let directory = tempfile::tempdir().expect("创建测试工作区");
+    let (mut desktop, _fixture, replay) = setup_for_reauthentication(directory.path());
+    let first = desktop.baseline(FIRST_NOTE).clone();
+    let second = desktop.baseline(SECOND_NOTE).clone();
+    for base in [&first, &second] {
+        std::fs::write(directory.path().join(&base.relative_path), LOCAL_TEXT)
+            .expect("编辑同名笔记");
+    }
+    {
+        let mut remote = replay.lock().expect("制造两个冲突");
+        remote.first_revision = Some(2);
+        remote.second_revision = Some(2);
+    }
+    desktop.click(PULL_ID);
+    desktop.overview_labels();
+    desktop.click(center::ISSUES_ID);
+    desktop.review_action(|action| matches!(action,Command::Select(ids) if ids.len()==2));
+    desktop.review_action(|action| matches!(action, Command::Bulk(Decision::Remote)));
+    if batch {
+        desktop.review_action(|action| matches!(action, Command::Selected));
+        replay.lock().expect("第一篇在预览后更新").first_revision = Some(3);
+    } else {
+        desktop
+            .review_action(|action| matches!(action,Command::Inspect(id) if *id==second.note_id));
+        desktop.review_action(|action| matches!(action, Command::Single));
+    }
+    desktop.review_action(|action| matches!(action, Command::Approve));
+    desktop.review_action(|action| matches!(action, Command::Apply));
+    desktop.review_action(|action| matches!(action, Command::List));
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    if batch {
+        let report = desktop.runtime.view().review.report.as_ref().expect("批量结果");
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(
+            report.outcomes.iter().any(|o| o.note_id == first.note_id && o.result.is_err()),
+            "{report:?}"
+        );
+        assert!(
+            report.outcomes.iter().any(|o| o.note_id == second.note_id && o.result.is_ok()),
+            "{report:?}"
+        );
+    } else {
+        assert!(labels.iter().any(|s| s == "预览所选 1 篇"), "{labels:?}");
+    }
+    assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::Applied);
+    assert_eq!(desktop.item_state(FIRST_NOTE), &ItemState::Conflict);
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(first.relative_path)).expect("保留本机版"),
+        LOCAL_TEXT
+    );
+}
+
+#[test]
+fn unified_review_keeps_conflicts_out_of_the_activity_log_entry() {
+    use issues::Command;
+    let directory = tempfile::tempdir().expect("创建测试工作区");
+    let (mut desktop, _fixture, replay) = setup_for_reauthentication(directory.path());
+    let path = desktop.baseline(SECOND_NOTE).relative_path.clone();
+    std::fs::write(directory.path().join(path), LOCAL_TEXT).expect("本机保存");
+    replay.lock().expect("创建并发版本").second_revision = Some(2);
+    desktop.click(PULL_ID);
+    let labels = desktop.overview_labels();
+    assert!(labels.iter().any(|label| label == "处理问题"), "{labels:?}");
+    assert!(labels.iter().any(|label| label == "查看记录"), "{labels:?}");
+    desktop.records_labels();
+    let inspect = desktop
+        .settings
+        .sync_draft
+        .result_actions
+        .iter()
+        .find_map(|(id, action)| {
+            matches!(action, SyncAction::InspectConflict(object) if object == SECOND_NOTE)
+                .then_some(*id)
+        })
+        .expect("记录可直接进入同一比较页");
+    desktop.click(inspect);
+    assert!(desktop.settings.shows_sync_issues());
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert!(labels.iter().any(|s| s == "仅处理这篇"), "{labels:?}");
+    desktop.settings.navigate_back();
+    desktop.overview_labels();
+    desktop.click(center::ISSUES_ID);
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert!(labels.iter().any(|s| s == "比较版本"), "{labels:?}");
+    desktop.review_action(|action| matches!(action, Command::Inspect(_)));
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert!(labels.iter().any(|s| s.contains("周会正文第 2 版")), "{labels:?}");
+    desktop.review_action(|action| matches!(action, Command::Base));
+    desktop.review_action(|action| {
+        matches!(action, Command::Decide(crate::note_station::review::Decision::Remote))
+    });
+    desktop.review_action(|action| matches!(action, Command::Single));
+    desktop.review_action(|action| matches!(action, Command::Approve));
+    replay.lock().expect("确认前更新群晖").second_revision = Some(3);
+    desktop.review_action(|action| matches!(action, Command::Apply));
+    assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::Conflict);
+    let report = desktop.runtime.view().review.report.as_ref().expect("处理结果");
+    assert!(report.outcomes[0].result.is_err());
+    desktop.review_action(|action| matches!(action, Command::Inspect(_)));
+    let labels = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert!(labels.iter().any(|s| s.contains("周会正文第 3 版")), "{labels:?}");
+    desktop.review_action(|action| matches!(action, Command::Add));
+    desktop.review_action(|action| matches!(action, Command::Selected));
+    desktop.review_action(|action| matches!(action, Command::Apply));
+    let report = desktop.runtime.view().review.report.as_ref().expect("处理结果");
+    assert!(report.outcomes[0].result.is_ok(), "{report:?}");
+    assert_eq!(desktop.item_state(SECOND_NOTE), &ItemState::Applied);
+    assert_eq!(desktop.runtime.view().review.history.len(), 2);
+    desktop.review_action(|action| matches!(action, Command::List));
+    desktop.review_action(|action| matches!(action, Command::History));
+    let history = super::tests::painted_sync_form_labels(&mut desktop.settings);
+    assert!(history.iter().any(|label| label == "处理前的本机版"), "{history:?}");
+    assert!(history.iter().any(|label| label == "处理前的群晖版"), "{history:?}");
+}
+
+impl DesktopSetup {
+    fn review_action(&mut self, matches: impl Fn(&issues::Command) -> bool) {
+        let labels = super::tests::painted_sync_form_labels(&mut self.settings);
+        let (id, action) = self
+            .settings
+            .sync_draft
+            .issues
+            .controls
+            .iter()
+            .find(|(_, command)| matches(command))
+            .unwrap_or_else(|| panic!("未找到处理入口 {labels:?}"));
+        let event = match action {
+            issues::Command::Approve | issues::Command::Select(_) => {
+                ControlAction::Toggled { id: *id, checked: true }
+            }
+            _ => ControlAction::Activated { id: *id },
+        };
+        self.control(event);
+    }
+}
+
+#[test]
 fn connected_conflict_copy_rechecks_the_selected_remote_version() {
     let directory = tempfile::tempdir().expect("创建测试工作区");
     let (mut desktop, _fixture, replay) = setup_for_reauthentication(directory.path());

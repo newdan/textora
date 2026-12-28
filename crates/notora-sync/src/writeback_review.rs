@@ -1,7 +1,7 @@
 //! Explicit review of existing local saves before enabling a mapping's outbound work.
 
 mod conflict_write;
-pub use conflict_write::{ConflictWrite, enqueue_conflict_write};
+pub use conflict_write::{ConflictWrite, enqueue_conflict_write, enqueue_reviewed_conflict};
 pub(crate) mod files;
 mod observed;
 pub(crate) use observed::enable_observed_writeback_locked;
@@ -319,8 +319,21 @@ fn enqueue_review(
     selected: &[NoteId],
     scope: ReviewScope,
 ) -> Result<Vec<QueuedSelection>, Error> {
+    let lease = store.acquire_writer()?;
+    enqueue_review_locked(store, catalog, source, review, selected, scope, &lease)
+}
+
+fn enqueue_review_locked(
+    store: &Store,
+    catalog: &Catalog,
+    source: &Source,
+    review: &WritebackReview,
+    selected: &[NoteId],
+    scope: ReviewScope,
+    lease: &store::WriterLease,
+) -> Result<Vec<QueuedSelection>, Error> {
+    store.require_writer_lease(lease)?;
     let candidates = reviewed_entries(review, selected)?;
-    let _lease = store.acquire_writer()?;
     store.require_active(source)?;
     let approval_epoch = store.writeback_state(source)?.map(|state| state.approval_epoch);
     if review.workspace_id != store.workspace().manifest().workspace_id

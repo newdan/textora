@@ -3,9 +3,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use notora_core::{Catalog, Workspace};
-use notora_sync::conflict::{ConflictSide, ConflictVersion, MergeDraft};
+use notora_sync::conflict::{ConflictDocument, ConflictSide, ConflictVersion, MergeDraft};
 use notora_sync::engine::ConflictRemoteState;
 use notora_sync::store::{Source, Store};
+use similar::{DiffTag, TextDiff};
 
 use super::{ConflictDocumentKind, ConflictReview, ConflictReviewState};
 
@@ -19,6 +20,45 @@ pub(super) struct ConflictEditor<'a> {
     pub workspace: &'a Workspace,
     pub store: &'a Store,
     pub source: &'a Source,
+}
+
+fn description(doc: &ConflictDocument) -> String {
+    let mut lines =
+        vec![doc.title.as_deref().unwrap_or("未命名笔记").to_owned(), doc.markdown.clone()];
+    for file in &doc.resources {
+        lines.push(format!("附件 · {}（{} 字节）", file.name, file.size));
+    }
+    lines.join("\n")
+}
+
+fn changed_lines(local: &ConflictDocument, remote: &ConflictDocument) -> Vec<(String, String)> {
+    let left = description(local);
+    let right = description(remote);
+    let diff = TextDiff::from_lines(&left, &right);
+    let mut pairs = Vec::new();
+    for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+        let a = &diff.old_slices()[op.old_range()];
+        let b = &diff.new_slices()[op.new_range()];
+        for index in 0..a.len().max(b.len()) {
+            let value = |lines: &[&str]| {
+                lines.get(index).map_or("—", |s| s.trim_end_matches(['\n', '\r'])).to_owned()
+            };
+            pairs.push((value(a), value(b)));
+        }
+    }
+    for file in &local.resources {
+        if let Some(other) = remote
+            .resources
+            .iter()
+            .find(|f| f.name == file.name && f.digest != file.digest && f.size == file.size)
+        {
+            pairs.push((
+                format!("{} · 本机附件", file.name),
+                format!("{} · 文件内容不同", other.name),
+            ));
+        }
+    }
+    pairs
 }
 
 impl ConflictEditor<'_> {
@@ -42,9 +82,15 @@ impl ConflictEditor<'_> {
                 None
             };
         let path = self.store.conflict_draft_path(self.source, &snapshot)?;
-        let latest = snapshot.version;
+        let latest = snapshot.version.clone();
         let draft = self.store.merge_draft(self.source, &latest)?;
+        let comparison = if active && let Some(local) = &snapshot.local {
+            Some(std::sync::Arc::new(self.compare(&snapshot, local, draft.as_ref())?))
+        } else {
+            None
+        };
         Ok(Some(ConflictReview {
+            comparison,
             title: snapshot.remote.title.unwrap_or_else(|| "未命名笔记".to_owned()),
             history,
             state: if active {
@@ -60,6 +106,40 @@ impl ConflictEditor<'_> {
             working_file: path.is_file().then_some(path),
             latest,
         }))
+    }
+
+    fn compare(
+        &self,
+        snapshot: &notora_sync::conflict::ConflictSnapshot,
+        local: &ConflictDocument,
+        draft: Option<&MergeDraft>,
+    ) -> Result<super::review::Comparison, Failure> {
+        let local_modified = local
+            .relative_path
+            .as_deref()
+            .and_then(|path| self.workspace.resolve_relative_path(path).ok())
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .filter(|file| file.is_file())
+            .and_then(|file| file.modified().ok());
+        let remote_modified = self
+            .store
+            .conflicts(self.source)?
+            .into_iter()
+            .find(|conflict| conflict.remote.object_id == snapshot.version.object_id)
+            .and_then(|conflict| self.store.object(&conflict.remote.metadata).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|record| record.get("mtime")?.as_u64())
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+            });
+        Ok(super::review::Comparison {
+            base: snapshot.base.as_ref().map(description),
+            differences: changed_lines(local, &snapshot.remote),
+            local_modified,
+            remote_modified,
+            merge_start: draft.map_or(&local.markdown, |d| &d.markdown).clone(),
+        })
     }
 
     pub fn open(

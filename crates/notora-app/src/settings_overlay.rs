@@ -13,6 +13,12 @@ use crate::settings::ProductSettings;
 
 pub(super) const PANEL_CORNER_RADIUS_LOGICAL: f32 = 12.0;
 pub(super) const PANEL_HEADER_HEIGHT_LOGICAL: f32 = 48.0;
+const ISSUE_LAYOUT: ui::core::OverlayLayout = ui::core::OverlayLayout::CenteredWithinBounds {
+    preferred_size: (700.0, 640.0),
+    min_margin: 18.0,
+    max_width_ratio: 0.94,
+    max_height_ratio: 0.92,
+};
 const CENTER_LAYOUT: ui::core::OverlayLayout = ui::core::OverlayLayout::CenteredWithinBounds {
     preferred_size: (580.0, 440.0),
     min_margin: 18.0,
@@ -202,7 +208,13 @@ impl SettingsOverlay {
     }
 
     pub fn set_rect(&mut self, overlay_rect: Rect, context: &mut LayoutCtx<'_>) {
-        let layout = if self.view.center_is_open() { CENTER_LAYOUT } else { SETTINGS_PANEL_LAYOUT };
+        let layout = if self.view.shows_sync_issues() {
+            ISSUE_LAYOUT
+        } else if self.view.center_is_open() {
+            CENTER_LAYOUT
+        } else {
+            SETTINGS_PANEL_LAYOUT
+        };
         self.panel_rect = layout.resolve(overlay_rect, context.dpi);
         self.view.set_rect(Rect::new(0.0, 0.0, self.panel_rect.w, self.panel_rect.h), context);
         self.close_button.set_style(close_button_style(context.theme));

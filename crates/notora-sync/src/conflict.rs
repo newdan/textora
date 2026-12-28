@@ -418,7 +418,7 @@ pub(crate) fn archive_snapshot(
     Ok(())
 }
 
-fn conflict_version(conflict: &Conflict) -> Result<ConflictVersion, StoreError> {
+pub fn conflict_version(conflict: &Conflict) -> Result<ConflictVersion, StoreError> {
     let serialized = serde_json::to_string(conflict)?;
     Ok(ConflictVersion {
         object_id: conflict.remote.object_id.clone(),

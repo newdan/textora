@@ -32,6 +32,7 @@ use crate::settings_overlay::{
 };
 
 const CONTROL_HEIGHT_LOGICAL: f32 = 32.0;
+const ISSUE_ROW_HEIGHT_LOGICAL: f32 = 44.0;
 const SETTINGS_FORM_LAYOUT: SettingsFormLayout = SettingsFormLayout::new(240.0);
 const TEXT_BOX_WIDTH_LOGICAL: f32 = 200.0;
 #[cfg(test)]
@@ -306,6 +307,9 @@ impl NotoraSettingsView {
     }
 
     pub(super) fn set_rect(&mut self, rect: Rect, context: &mut LayoutCtx<'_>) {
+        if self.shows_sync_issues() && (self.rect.w != rect.w || self.dpi != context.dpi) {
+            self.form_needs_layout = true;
+        }
         self.rect = Rect::new(0.0, 0.0, rect.w.max(0.0), rect.h.max(0.0));
         self.dpi = context.dpi;
         let next_theme = context.theme.settings_theme();
@@ -614,6 +618,9 @@ impl NotoraSettingsView {
     }
 
     fn row_height_logical(&self) -> f32 {
+        if self.shows_sync_issues() {
+            return ISSUE_ROW_HEIGHT_LOGICAL;
+        }
         SETTINGS_FORM_LAYOUT.row_height(self.form_rect.w / self.dpi)
     }
 

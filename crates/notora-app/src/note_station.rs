@@ -3,6 +3,7 @@
 mod conflict_editor;
 mod credential_vault;
 mod existing_notes;
+pub(crate) mod review;
 mod worker;
 
 pub(crate) use conflict_editor::image_resource_directory;
@@ -112,6 +113,7 @@ pub enum SyncAction {
     ExportConflict(String),
     InspectConflict(String),
     DismissConflict,
+    ApplyReview(Arc<review::Batch>),
     PreserveConflictCopy(ConflictVersion),
     ReviewDetach(String),
     ConfirmDetach(Box<DetachIntent>),
@@ -174,6 +176,7 @@ pub enum ConflictDocumentKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictReview {
+    pub comparison: Option<Arc<review::Comparison>>,
     pub title: String,
     pub latest: ConflictVersion,
     pub state: ConflictReviewState,
@@ -333,6 +336,7 @@ pub struct SyncView {
     pub last_success: Option<SystemTime>,
     pub(crate) full_pull_failure: Option<String>,
     pub conflict_review: Option<ConflictReview>,
+    pub(crate) review: review::ReviewState,
     pub(crate) active_conflict_ids: Arc<HashSet<String>>,
     pub conflict_history_ids: Arc<Vec<String>>,
     pub detach_preview: Option<DetachIntent>,
@@ -1510,6 +1514,9 @@ impl SyncRuntime {
 }
 
 fn requires_server(action: &SyncAction) -> bool {
+    if let SyncAction::ApplyReview(batch) = action {
+        return batch.entries.iter().any(|entry| !matches!(entry.task, review::Task::Restore(_)));
+    }
     matches!(
         action,
         SyncAction::Connect { .. }

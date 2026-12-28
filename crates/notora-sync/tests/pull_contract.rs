@@ -600,6 +600,50 @@ fn retrying_a_missing_attachment_keeps_a_local_only_body_edit() {
 }
 
 #[test]
+fn changing_only_remote_timestamps_preserves_local_edits_and_refreshes_metadata() {
+    struct ActivatedNote(StoragePressureReader);
+    impl Reader for ActivatedNote {
+        fn list(&self) -> io::Result<Vec<Listing>> {
+            self.0.list()
+        }
+
+        fn detail(&self, listing: &Listing) -> io::Result<Detail> {
+            let mut detail = self.0.detail(listing)?;
+            detail.metadata["mtime"] = serde_json::json!(1767000123);
+            detail.metadata["last_access_time"] = serde_json::json!(1767011111);
+            Ok(detail)
+        }
+
+        fn download(
+            &self,
+            note: &Detail,
+            attachment: &Attachment,
+            output: &mut dyn Write,
+        ) -> io::Result<()> {
+            self.0.download(note, attachment, output)
+        }
+    }
+    let fixture = AttachmentFixture::new();
+    let AttachmentFixture { workspace, catalog, store, source, control, .. } = &fixture;
+    let original = StoragePressureReader::new(StoragePressureRevision::Original);
+    assert_eq!(fixture.pull_note(&original), ItemState::Applied);
+    let baseline = || store.baselines(source).expect("读取共同基线").remove(0);
+    let before = baseline();
+    let path = workspace.root().join(&before.relative_path);
+    let edit = "本地保存的正文\n";
+    fs::write(&path, edit).expect("保存本机编辑");
+    let reader = ActivatedNote(original);
+    let job = PullJob { workspace, catalog, store, source, reader: &reader, control };
+    let report = job.retry(ATTACHED_NOTE, |_| {}).expect("强制重新读取详情");
+    assert_eq!(report.items[0].state, ItemState::LocalOnly);
+    let after = baseline();
+    assert_ne!(after.metadata, before.metadata);
+    assert_eq!(after, Baseline { metadata: after.metadata.clone(), ..before });
+    assert!(store.conflicts(source).expect("检查冲突").is_empty());
+    assert_eq!(fs::read_to_string(path).expect("读取本机正文"), edit);
+}
+
+#[test]
 fn resolving_an_attachment_conflict_rejects_a_same_version_replacement() {
     use notora_sync::engine::{ConflictResolution, Error};
 
@@ -1191,6 +1235,15 @@ fn identical_markdown_does_not_adopt_a_different_standalone_attachment() {
 
 #[test]
 fn identical_saved_content_advances_the_baseline_without_rewriting_local_markdown() {
+    exercise_saved_content(false);
+}
+
+#[test]
+fn activation_only_revision_preserves_the_local_edit_and_advances_its_queue() {
+    exercise_saved_content(true);
+}
+
+fn exercise_saved_content(activation_only: bool) {
     use notora_sync::outbox::{Change, ChangeKind, Outbox, RemoteRevision, SavedRevision};
     let directory = tempfile::tempdir().expect("创建临时工作区");
     let workspace = Workspace::open_or_initialize(directory.path()).expect("打开工作区");
@@ -1247,6 +1300,34 @@ fn identical_saved_content_advances_the_baseline_without_rewriting_local_markdow
     };
     let queued = queue(&base, local_markdown);
     reader.version.set(2);
+    if activation_only {
+        assert_eq!(run().items[0].state, ItemState::LocalOnly);
+        assert!(store.conflicts(&source).expect("读取冲突").is_empty());
+        let refreshed = store.baselines(&source).expect("刷新远端版本").remove(0);
+        assert_eq!(refreshed.version, "2");
+        assert_eq!(refreshed.markdown, base.markdown);
+        let pending = outbox.operations(&source).expect("保留本地保存").remove(0);
+        assert_eq!(pending.id, queued.id);
+        assert_eq!(pending.change.base.expect("新版本").version, "2");
+        assert_eq!(fs::read_to_string(&path).expect("本机正文"), local_markdown);
+        reader.version.set(3);
+        reader.body.replace("<p>真正的远端编辑</p>".into());
+        assert_eq!(run().items[0].state, ItemState::Conflict);
+        reader.version.set(4);
+        reader.body.replace("<p>旧正文</p>".into());
+        assert_eq!(run().items[0].state, ItemState::LocalOnly);
+        assert!(store.conflicts(&source).expect("误报不再保留").is_empty());
+        reader.version.set(5);
+        reader.body.replace("<p>又一处远端编辑</p>".into());
+        assert_eq!(run().items[0].state, ItemState::Conflict);
+        reader.version.set(6);
+        reader.body.replace("<p>两端都保存的 <strong>加粗</strong> 正文</p>".into());
+        assert_eq!(run().items[0].state, ItemState::Applied);
+        assert!(store.conflicts(&source).expect("内容一致后解除冲突").is_empty());
+        assert!(outbox.operations(&source).expect("结清相同内容").is_empty());
+        assert_eq!(fs::read_to_string(&path).expect("保留 Markdown 写法"), local_markdown);
+        return;
+    }
     let remote_html = "<p>两端都保存的 <strong>加粗</strong> 正文</p>";
     reader.body.replace(remote_html.into());
     control.protect([base.note_id]);

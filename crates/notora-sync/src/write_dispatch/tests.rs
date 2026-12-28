@@ -1441,6 +1441,22 @@ fn bound_edits_and_renames_are_never_submitted_after_permission_changes_during_p
 }
 
 #[test]
+fn unified_review_metadata_refresh_retries_a_blocked_save_against_the_new_version() {
+    let fixture = Fixture::enabled();
+    fixture.remote().version = 2;
+    assert_eq!(
+        fixture.run_with_grant().expect("旧版本不能直接覆盖群晖"),
+        WriteDispatchOutcome::RemoteChanged(fixture.queued)
+    );
+    assert_eq!(fixture.phase(), Phase::BaseChanged);
+    assert_eq!(fixture.pull(), ItemState::LocalOnly);
+    assert_eq!(fixture.binding().version, "2");
+    assert_eq!(fixture.phase(), Phase::Queued);
+    fixture.assert_edit_advanced(fixture.queued);
+    assert_eq!(fixture.remote().submitted, 1);
+}
+
+#[test]
 fn a_same_version_remote_body_change_prevents_the_conditional_post() {
     let fixture = Fixture::enabled();
     fixture.remote().html = "<p>远端先改了正文</p>".to_owned();
@@ -2474,6 +2490,73 @@ fn an_already_sent_edit_can_reconcile_without_a_new_device_marker() {
         submitted
     );
     assert_eq!(fixture.remote().submitted, 1);
+}
+
+#[test]
+fn unified_review_sends_only_the_selected_merge_and_preserves_unrelated_queue_entries() {
+    use crate::engine::ConflictResolutionJob;
+    use crate::writeback_review::{ConflictWrite, enqueue_reviewed_conflict};
+    let fixture = Fixture::new();
+    let profile = tempfile::tempdir().expect("设备目录");
+    let device = WriteDevice::new(profile.path().into());
+    fixture.verify_device(&device);
+    {
+        let mut remote = fixture.remote();
+        remote.version = 2;
+        remote.html = "<p>第二版</p>".into();
+    }
+    assert_eq!(fixture.pull(), ItemState::Conflict);
+    let source = &fixture.source;
+    let store = &fixture.store;
+    let snapshot = store.conflict_snapshot(source, OBJECT).expect("读取冲突").expect("存在冲突");
+    let draft = store
+        .save_merge_draft(source, &snapshot.version, None, "合并后的正文\n")
+        .expect("记录合并稿");
+    let job = ConflictResolutionJob {
+        workspace: store.workspace(),
+        catalog: &fixture.catalog,
+        store,
+        source,
+        reader: &SessionReader::new(&fixture.session),
+        control: &fixture.control,
+    };
+    let mut grant = fixture.grant();
+    grant.acknowledged_create = Some(AttachmentCapability::Atomic);
+    let policy = VerifiedWriteCapabilities { grants: vec![grant] };
+    let choose = |choice| {
+        enqueue_reviewed_conflict(&job, &fixture.mapping, &snapshot.version, choice, &policy)
+    };
+    let copy = choose(ConflictWrite::SaveCopy).expect("独立排队的另一篇笔记").id;
+    let selected = choose(ConflictWrite::Merge(draft.revision)).expect("合并稿排队");
+    let queue = Outbox::open(store).expect("打开队列");
+    let send = |expected: &Operation| {
+        run_granted_dispatch(
+            store,
+            &fixture.catalog,
+            source,
+            &fixture.session,
+            &fixture.control,
+            vec![fixture.grant()],
+            DispatchOptions {
+                authority: DispatchAuthority::Reviewed(&device, expected),
+                observe: WriteObserver::Silent,
+            },
+        )
+        .expect("只发送所选记录")
+    };
+    let mut stale = selected.clone();
+    stale.change.revision.markdown_digest = store.put_object(b"earlier draft").expect("旧稿");
+    assert_eq!(send(&stale), WriteDispatchOutcome::Idle);
+    assert_eq!(fixture.remote().submitted, 0);
+    assert_eq!(send(&selected), WriteDispatchOutcome::Advanced(selected.id));
+    assert!(
+        queue
+            .operations(source)
+            .expect("读取副本")
+            .iter()
+            .any(|op| op.id == copy && op.phase == Phase::Queued)
+    );
+    assert!(fixture.remote().html.contains("合并后的正文"));
 }
 
 #[test]
